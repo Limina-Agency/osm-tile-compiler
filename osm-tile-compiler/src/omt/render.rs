@@ -215,6 +215,8 @@ fn snap_tile_slice(float_groups: Vec<WorldRingGroup>) -> Option<Option<TileGeome
             })
             .collect(),
     );
+    #[cfg(feature = "benchmark-profiling")]
+    super::store::snap_dump::record("groups", &input);
     if let Some(fixed) = super::jts_buffer::snap_and_fix(&input) {
         let groups = super::store::from_grid_polygons(fixed);
         return Some((!groups.is_empty()).then_some(TileGeometry::Polygon(groups)));
@@ -599,6 +601,8 @@ fn clip_valid_shell(ring: &ColumnRing, rect: WorldRect, y: i32) -> Option<Option
             geo_types::LineString::from(local.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>()),
             vec![],
         )]);
+        #[cfg(feature = "benchmark-profiling")]
+        super::store::snap_dump::record("shell", &input);
         if let Some(fixed) = super::jts_buffer::snap_and_fix(&input) {
             let groups = super::store::from_grid_polygons(fixed);
             return Some((!groups.is_empty()).then_some(TileGeometry::Polygon(groups)));

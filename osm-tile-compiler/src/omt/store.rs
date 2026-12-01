@@ -5736,6 +5736,44 @@ pub(super) mod merge_dump {
     }
 }
 
+/// With the `benchmark-profiling` feature and `OTC_SNAP_DUMP=<path>`, every
+/// tile slice the renderer hands to `snap_and_fix` is appended to that file
+/// as one JSON line of coordinate bits, for the offline replay
+/// (`snap_replay` in `jts_buffer`).
+#[cfg(feature = "benchmark-profiling")]
+pub(super) mod snap_dump {
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+
+    static FILE: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
+
+    pub(in crate::omt) fn record(site: &str, input: &geo_types::MultiPolygon<f64>) {
+        let Some(file) = FILE.get_or_init(|| {
+            std::env::var_os("OTC_SNAP_DUMP").map(|p| {
+                Mutex::new(std::io::BufWriter::new(
+                    std::fs::File::create(p).expect("snap dump file"),
+                ))
+            })
+        }) else {
+            return;
+        };
+        let polygons: Vec<Vec<Vec<[u64; 2]>>> = input
+            .0
+            .iter()
+            .map(|polygon| {
+                std::iter::once(polygon.exterior())
+                    .chain(polygon.interiors())
+                    .map(|r| r.0.iter().map(|c| [c.x.to_bits(), c.y.to_bits()]).collect())
+                    .collect()
+            })
+            .collect();
+        let line = serde_json::json!({ "site": site, "polygons": polygons });
+        let mut f = file.lock().unwrap();
+        writeln!(f, "{line}").unwrap();
+        f.flush().unwrap();
+    }
+}
+
 /// Offline replay of dissolve groups dumped with `OTC_MERGE_DUMP`:
 /// `OTC_BENCH_GROUPS=<file> [OTC_BENCH_LAYER=building] cargo test --release
 /// --lib merge_replay -- --ignored --nocapture`.
