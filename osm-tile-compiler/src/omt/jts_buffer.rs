@@ -274,6 +274,50 @@ pub(super) fn buffer_union_unbuffer(
     Some(merged)
 }
 
+/// [`buffer_union_unbuffer`] with the seconds each stage took: offset curves
+/// and bound, member buffers, union, unbuffer. `None` stages were skipped.
+#[cfg(test)]
+pub(super) fn buffer_union_unbuffer_timed(
+    cluster: &[MultiPolygon<f64>],
+    distance: f64,
+    drop_below: f64,
+    times: &mut [f64; 4],
+) -> Option<MultiPolygon<f64>> {
+    use std::time::Instant;
+    let t0 = Instant::now();
+    let curves = cluster
+        .iter()
+        .map(|g| offset_curves(g, distance))
+        .collect::<Vec<_>>();
+    if drop_below > 0.0 && distance > 1.0 {
+        let points = curves
+            .iter()
+            .flatten()
+            .flat_map(|c| c.points.iter().copied())
+            .collect();
+        if eroded_hull_area(points, distance - 0.8) <= drop_below {
+            times[0] += t0.elapsed().as_secs_f64();
+            return Some(MultiPolygon(vec![]));
+        }
+    }
+    let t1 = Instant::now();
+    let expanded = cluster
+        .iter()
+        .zip(curves)
+        .map(|(g, c)| buffer_curves(g, distance, c))
+        .collect::<Option<Vec<_>>>()?;
+    let t2 = Instant::now();
+    let u = union(&expanded)?;
+    let t3 = Instant::now();
+    let merged = buffer(&u, -distance)?;
+    let t4 = Instant::now();
+    times[0] += (t1 - t0).as_secs_f64();
+    times[1] += (t2 - t1).as_secs_f64();
+    times[2] += (t3 - t2).as_secs_f64();
+    times[3] += (t4 - t3).as_secs_f64();
+    Some(merged)
+}
+
 /// The bound `buffer_union_unbuffer` compares with the minimum area, from
 /// the members' offset curves before buffering.
 #[cfg(test)]

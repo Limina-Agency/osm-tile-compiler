@@ -6394,6 +6394,216 @@ mod merge_replay {
         assert_eq!((above_before, above_after, wrong), (0, 0, 0));
     }
 
+    /// The production dissolve per layer and zoom on one thread: proximity
+    /// alone, then the whole dissolve with the early-out, snapping and the
+    /// area filter, with a digest of the kept rings.
+    #[test]
+    #[ignore]
+    fn merge_replay_layers() {
+        use std::hash::{Hash, Hasher};
+        #[derive(Deserialize)]
+        struct Full {
+            layer: String,
+            zoom: u8,
+            distance: f64,
+            geoms: Vec<Vec<Vec<Vec<[i32; 2]>>>>,
+        }
+        let Ok(path) = std::env::var("OTC_BENCH_GROUPS") else {
+            return;
+        };
+        let only = std::env::var("OTC_BENCH_LAYER").ok();
+        let text = fs::read_to_string(path).unwrap();
+        #[derive(Default)]
+        struct Row {
+            groups: usize,
+            members: usize,
+            clusters: usize,
+            kept: usize,
+            proximity: f64,
+            total: f64,
+        }
+        let mut rows: BTreeMap<(String, u8), Row> = BTreeMap::new();
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
+        for line in text.lines() {
+            let g: Full = serde_json::from_str(line).unwrap();
+            if only.as_ref().is_some_and(|l| *l != g.layer) {
+                continue;
+            }
+            let PolygonMerge::Dissolve {
+                min_area,
+                min_hole_area,
+                distance,
+            } = polygon_merge_policy(&g.layer, g.zoom, 14)
+            else {
+                continue;
+            };
+            assert_eq!(distance, g.distance);
+            let geoms: Vec<MultiPolygon<f64>> = g.geoms.iter().map(|m| to_geo(m)).collect();
+            let row = rows.entry((g.layer.clone(), g.zoom)).or_default();
+            row.groups += 1;
+            row.members += geoms.len();
+            let started = Instant::now();
+            let collected = merge_nearby_collect(&geoms, distance * 16.);
+            row.proximity += started.elapsed().as_secs_f64();
+            drop(collected);
+            let started = Instant::now();
+            DROP_BELOW.with(|d| d.set(min_area * 256.));
+            let clusters = merge_nearby(geoms, distance * 16.);
+            DROP_BELOW.with(|d| d.set(0.));
+            let mut result = Vec::new();
+            for (members, merged, jts) in clusters {
+                if members.len() == 1 {
+                    continue;
+                }
+                row.clusters += 1;
+                let rings = if distance > 0. || jts {
+                    let envelope = merged
+                        .bounding_rect()
+                        .map_or(0., |r| r.width() * r.height());
+                    if envelope < min_area * 256. {
+                        vec![]
+                    } else {
+                        super::super::jts_buffer::snap_and_fix(&merged)
+                            .map(from_grid_polygons)
+                            .unwrap_or_else(|| from_polygons(merged))
+                    }
+                } else {
+                    from_polygons(merged)
+                };
+                let filtered =
+                    filter_tile_polygon_areas(rings, min_area * 256., min_hole_area * 256.);
+                if !filtered.is_empty() {
+                    row.kept += 1;
+                }
+                result.extend(filtered);
+            }
+            row.total += started.elapsed().as_secs_f64();
+            for group in &result {
+                for ring in std::iter::once(&group.exterior).chain(&group.holes) {
+                    ring.len().hash(&mut digest);
+                    for p in ring {
+                        (p.x, p.y).hash(&mut digest);
+                    }
+                }
+            }
+        }
+        println!("layer zoom groups members merged_clusters kept proximity_s total_s");
+        let (mut proximity, mut total) = (0., 0.);
+        for ((layer, zoom), r) in &rows {
+            println!(
+                "{layer} z{zoom} {} {} {} {} {:.2} {:.2}",
+                r.groups, r.members, r.clusters, r.kept, r.proximity, r.total
+            );
+            proximity += r.proximity;
+            total += r.total;
+        }
+        println!(
+            "all: proximity {proximity:.2}s, total {total:.2}s, digest {:016x}",
+            digest.finish()
+        );
+    }
+
+    /// Stage seconds of the positive-distance dissolve as production runs it
+    /// (with the early-out), per layer, cluster size and kept or dropped.
+    #[test]
+    #[ignore]
+    fn merge_replay_stage_table() {
+        #[derive(Deserialize)]
+        struct Full {
+            layer: String,
+            zoom: u8,
+            distance: f64,
+            geoms: Vec<Vec<Vec<Vec<[i32; 2]>>>>,
+        }
+        let Ok(path) = std::env::var("OTC_BENCH_GROUPS") else {
+            return;
+        };
+        let text = fs::read_to_string(path).unwrap();
+        // (layer, bucket, state) -> (clusters, vertices, [curves, buffers, union, unbuffer], snap)
+        let mut rows: BTreeMap<(String, usize, usize), (usize, usize, [f64; 4], f64)> =
+            BTreeMap::new();
+        for line in text.lines() {
+            let g: Full = serde_json::from_str(line).unwrap();
+            let PolygonMerge::Dissolve {
+                min_area,
+                min_hole_area,
+                distance,
+            } = polygon_merge_policy(&g.layer, g.zoom, 14)
+            else {
+                continue;
+            };
+            if distance <= 0. {
+                continue;
+            }
+            let geoms: Vec<MultiPolygon<f64>> = g.geoms.iter().map(|m| to_geo(m)).collect();
+            for (members, ..) in merge_nearby_collect(&geoms, distance * 16.) {
+                if members.len() == 1 {
+                    continue;
+                }
+                let cluster: Vec<MultiPolygon<f64>> =
+                    members.iter().map(|&i| geoms[i].clone()).collect();
+                let vertices: usize = cluster
+                    .iter()
+                    .flat_map(|g| &g.0)
+                    .map(|p| p.exterior().0.len())
+                    .sum();
+                let mut times = [0.; 4];
+                let Some(merged) = super::super::jts_buffer::buffer_union_unbuffer_timed(
+                    &cluster,
+                    distance * 16.,
+                    min_area * 256.,
+                    &mut times,
+                ) else {
+                    continue;
+                };
+                let skipped = times[1] == 0.;
+                let started = Instant::now();
+                let envelope = merged
+                    .bounding_rect()
+                    .map_or(0., |r| r.width() * r.height());
+                let rings = if envelope < min_area * 256. {
+                    vec![]
+                } else {
+                    super::super::jts_buffer::snap_and_fix(&merged)
+                        .map(from_grid_polygons)
+                        .unwrap_or_else(|| from_polygons(merged))
+                };
+                let kept =
+                    !filter_tile_polygon_areas(rings, min_area * 256., min_hole_area * 256.)
+                        .is_empty();
+                let snap = started.elapsed().as_secs_f64();
+                let bucket = match members.len() {
+                    2 => 0,
+                    3..=5 => 1,
+                    6..=20 => 2,
+                    21..=100 => 3,
+                    _ => 4,
+                };
+                let state = if skipped { 0 } else { 1 + usize::from(kept) };
+                let row = rows.entry((g.layer.clone(), bucket, state)).or_default();
+                row.0 += 1;
+                row.1 += vertices;
+                for k in 0..4 {
+                    row.2[k] += times[k];
+                }
+                row.3 += snap;
+            }
+        }
+        println!("layer members state clusters vertices | curves+bound buffers union unbuffer snap");
+        for ((layer, bucket, state), (n, v, t, snap)) in &rows {
+            println!(
+                "{layer} {:>6} {:>8} {n:>7} {v:>9} | {:6.2} {:6.2} {:6.2} {:6.2} {:6.2}",
+                ["2", "3-5", "6-20", "21-100", ">100"][*bucket],
+                ["skipped", "dropped", "kept"][*state],
+                t[0],
+                t[1],
+                t[2],
+                t[3],
+                snap
+            );
+        }
+    }
+
     /// The proximity clusters' members, without merging them.
     fn merge_nearby_collect(
         geoms: &[MultiPolygon<f64>],
