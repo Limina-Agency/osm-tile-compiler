@@ -6440,6 +6440,12 @@ mod merge_replay {
         };
         let only = std::env::var("OTC_BENCH_LAYER").ok();
         let text = fs::read_to_string(path).unwrap();
+        // OTC_TRACE: 0 the graph build only, 1 tracing (default), 2 tracing
+        // with every traced result compared with the graph build's.
+        let trace_mode: u8 = std::env::var("OTC_TRACE")
+            .ok()
+            .map_or(1, |v| v.parse().unwrap());
+        super::super::jts_buffer::TRACE_MODE.with(|m| m.set(trace_mode));
         #[derive(Default)]
         struct Row {
             groups: usize,
@@ -6528,6 +6534,18 @@ mod merge_replay {
             "all: proximity {proximity:.2}s, total {total:.2}s, digest {:016x}",
             digest.finish()
         );
+        println!(
+            "trace mode {trace_mode}: (calls, traced) {:?}, mismatches {}",
+            super::super::jts_buffer::trace_stats(),
+            super::super::jts_buffer::TRACE_MISMATCHES.with(std::cell::Cell::get)
+        );
+        println!(
+            "sites (calls, traced, tracer seconds): buffer {:?}, unbuffer {:?}, union {:?}",
+            super::super::jts_buffer::TRACE_SITES.with(std::cell::Cell::get)[0],
+            super::super::jts_buffer::TRACE_SITES.with(std::cell::Cell::get)[1],
+            super::super::jts_buffer::TRACE_SITES.with(std::cell::Cell::get)[2]
+        );
+        super::super::jts_buffer::TRACE_MODE.with(|m| m.set(1));
     }
 
     /// Stage seconds of the positive-distance dissolve as production runs it
@@ -6539,16 +6557,17 @@ mod merge_replay {
         struct Full {
             layer: String,
             zoom: u8,
-            distance: f64,
             geoms: Vec<Vec<Vec<Vec<[i32; 2]>>>>,
         }
+        /// Clusters, vertices, seconds in [curves, buffers, union,
+        /// unbuffer], seconds in the snap.
+        type Row = (usize, usize, [f64; 4], f64);
         let Ok(path) = std::env::var("OTC_BENCH_GROUPS") else {
             return;
         };
         let text = fs::read_to_string(path).unwrap();
-        // (layer, bucket, state) -> (clusters, vertices, [curves, buffers, union, unbuffer], snap)
-        let mut rows: BTreeMap<(String, usize, usize), (usize, usize, [f64; 4], f64)> =
-            BTreeMap::new();
+        // By (layer, bucket, state).
+        let mut rows: BTreeMap<(String, usize, usize), Row> = BTreeMap::new();
         for line in text.lines() {
             let g: Full = serde_json::from_str(line).unwrap();
             let PolygonMerge::Dissolve {
@@ -6595,9 +6614,8 @@ mod merge_replay {
                         .map(from_grid_polygons)
                         .unwrap_or_else(|| from_polygons(merged))
                 };
-                let kept =
-                    !filter_tile_polygon_areas(rings, min_area * 256., min_hole_area * 256.)
-                        .is_empty();
+                let kept = !filter_tile_polygon_areas(rings, min_area * 256., min_hole_area * 256.)
+                    .is_empty();
                 let snap = started.elapsed().as_secs_f64();
                 let bucket = match members.len() {
                     2 => 0,
@@ -6610,13 +6628,15 @@ mod merge_replay {
                 let row = rows.entry((g.layer.clone(), bucket, state)).or_default();
                 row.0 += 1;
                 row.1 += vertices;
-                for k in 0..4 {
-                    row.2[k] += times[k];
+                for (sum, time) in row.2.iter_mut().zip(times) {
+                    *sum += time;
                 }
                 row.3 += snap;
             }
         }
-        println!("layer members state clusters vertices | curves+bound buffers union unbuffer snap");
+        println!(
+            "layer members state clusters vertices | curves+bound buffers union unbuffer snap"
+        );
         for ((layer, bucket, state), (n, v, t, snap)) in &rows {
             println!(
                 "{layer} {:>6} {:>8} {n:>7} {v:>9} | {:6.2} {:6.2} {:6.2} {:6.2} {:6.2}",

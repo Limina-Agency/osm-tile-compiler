@@ -43,7 +43,92 @@ use geo::Orientation;
 use geo::kernels::{Kernel, RobustKernel};
 use geo_types::{Coord, LineString, MultiPolygon, Polygon};
 
+#[path = "jts_trace.rs"]
+mod trace;
+
 type Point = [f64; 2];
+
+#[cfg(test)]
+thread_local! {
+    /// How `polygonize` and `build_curves` use the tracing builder in tests:
+    /// 0 not at all, 1 as the build does, 2 also comparing each traced
+    /// result with the graph build's.
+    pub(super) static TRACE_MODE: std::cell::Cell<u8> = const { std::cell::Cell::new(1) };
+    /// (calls, traced, seconds in the tracer) for member and negative
+    /// buffers and for unions.
+    pub(super) static TRACE_SITES: std::cell::Cell<[(usize, usize, f64); 3]> =
+        const { std::cell::Cell::new([(0, 0, 0.0); 3]) };
+    /// Traced results that differed from the graph build's, in mode 2.
+    pub(super) static TRACE_MISMATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn trace_stats() -> ((usize, usize), [usize; 8]) {
+    (
+        trace::STATS.with(std::cell::Cell::get),
+        trace::REASONS.with(std::cell::Cell::get),
+    )
+}
+
+fn trace_enabled() -> bool {
+    #[cfg(test)]
+    {
+        TRACE_MODE.with(std::cell::Cell::get) != 0
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("OTC_NO_TRACE").is_none())
+    }
+}
+
+/// The traced polygons of `curves`, where they are in general position.
+fn traced(curves: &[Curve], mode: Mode, site: usize) -> Option<MultiPolygon<f64>> {
+    if !trace_enabled() {
+        return None;
+    }
+    #[cfg(test)]
+    let started = std::time::Instant::now();
+    let result = trace::trace(curves, mode);
+    #[cfg(test)]
+    TRACE_SITES.with(|s| {
+        let mut sites = s.get();
+        sites[site].0 += 1;
+        sites[site].1 += usize::from(result.is_some());
+        sites[site].2 += started.elapsed().as_secs_f64();
+        s.set(sites);
+    });
+    #[cfg(not(test))]
+    let _ = site;
+    let result = result?;
+    #[cfg(test)]
+    if TRACE_MODE.with(std::cell::Cell::get) == 2 {
+        let reference = node_float(curves).and_then(|noded| build(noded, mode));
+        if reference.as_ref() != Some(&result) {
+            let count = TRACE_MISMATCHES.with(|m| {
+                m.set(m.get() + 1);
+                m.get()
+            });
+            if count <= 3 {
+                println!(
+                    "TRACE MISMATCH ({}): curves {:?}\n traced {:?}\n built {:?}",
+                    if mode == Mode::Buffer {
+                        "buffer"
+                    } else {
+                        "overlay"
+                    },
+                    curves
+                        .iter()
+                        .map(|c| (c.delta, c.points.clone()))
+                        .collect::<Vec<_>>(),
+                    result,
+                    reference
+                );
+            }
+        }
+    }
+    Some(result)
+}
 
 const MITRE_LIMIT: f64 = 5.0;
 const SIMPLIFY_FACTOR: f64 = 0.01;
@@ -130,6 +215,12 @@ fn build_curves(
     distance: f64,
     scale: Option<f64>,
 ) -> Option<MultiPolygon<f64>> {
+    if scale.is_none()
+        && distance != 0.0
+        && let Some(result) = traced(&curves, Mode::Buffer, usize::from(distance < 0.0))
+    {
+        return Some(result);
+    }
     let noded = match scale {
         None => node_float(&curves)?,
         Some(scale) => node_snap_round(&curves, scale, true)?,
@@ -1816,6 +1907,9 @@ enum Mode {
 }
 
 fn polygonize(curves: Vec<Curve>, mode: Mode) -> Option<MultiPolygon<f64>> {
+    if let Some(result) = traced(&curves, mode, 2) {
+        return Some(result);
+    }
     build(node_float(&curves)?, mode)
 }
 
@@ -2639,7 +2733,32 @@ fn build(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> {
             free_holes.extend(minimal);
         }
     }
-    // placeFreeHoles with findEdgeRingContaining.
+    place_free_holes(&mut shells, free_holes)?;
+    let line = |ring: Vec<Point>| {
+        LineString::new(
+            ring.into_iter()
+                .map(|p| Coord { x: p[0], y: p[1] })
+                .collect(),
+        )
+    };
+    Some(MultiPolygon(
+        shells
+            .into_iter()
+            .map(|(shell, holes)| Polygon::new(line(shell), holes.into_iter().map(line).collect()))
+            .collect(),
+    ))
+}
+
+/// `PolygonBuilder.placeFreeHoles` with `findEdgeRingContaining`: each hole
+/// goes to the smallest shell that contains it. `None` where JTS cannot
+/// assign a hole.
+fn place_free_holes(
+    shells: &mut [(Vec<Point>, Vec<Vec<Point>>)],
+    free_holes: Vec<Vec<Point>>,
+) -> Option<()> {
+    if free_holes.is_empty() {
+        return Some(());
+    }
     let envelope = |ring: &[Point]| {
         let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         for p in ring {
@@ -2675,19 +2794,7 @@ fn build(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> {
         // "unable to assign hole to a shell".
         shells[best?].1.push(hole);
     }
-    let line = |ring: Vec<Point>| {
-        LineString::new(
-            ring.into_iter()
-                .map(|p| Coord { x: p[0], y: p[1] })
-                .collect(),
-        )
-    };
-    Some(MultiPolygon(
-        shells
-            .into_iter()
-            .map(|(shell, holes)| Polygon::new(line(shell), holes.into_iter().map(line).collect()))
-            .collect(),
-    ))
+    Some(())
 }
 
 /// The (left, right) depths of each JTS directed edge of an overlay's
@@ -3350,5 +3457,59 @@ mod tests {
             }
         }
         assert!(applied >= 8, "the fast path ran {applied} times");
+    }
+
+    #[test]
+    fn traced_builds_equal_graph_builds() {
+        // Pseudo-random quadrilaterals a few units apart, at odd
+        // coordinates so that nothing is collinear: the buffers, the unions
+        // and most unbuffers only ever cross properly.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |range: f64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64 * range
+        };
+        let mut clusters = Vec::new();
+        for _ in 0..200 {
+            let mut cluster = Vec::new();
+            for member in 0..2 + (random(4.0) as usize) {
+                let (x, y) = (member as f64 * 19.0 + random(9.0), random(30.0));
+                let (w, h) = (9.0 + random(12.0), 9.0 + random(12.0));
+                let mut corner = |x: f64, y: f64| (x + random(3.0), y + random(3.0));
+                let ring = vec![
+                    corner(x, y),
+                    corner(x, y + h),
+                    corner(x + w, y + h),
+                    corner(x + w, y),
+                ];
+                cluster.push(MultiPolygon(vec![Polygon::new(
+                    LineString::from(ring),
+                    vec![],
+                )]));
+            }
+            clusters.push(cluster);
+        }
+        let run = |mode: u8| {
+            TRACE_MODE.with(|m| m.set(mode));
+            let merged = clusters
+                .iter()
+                .map(|cluster| buffer_union_unbuffer(cluster, 8.0, 0.0))
+                .collect::<Vec<_>>();
+            TRACE_MODE.with(|m| m.set(1));
+            merged
+        };
+        let (_, traced_before) = trace::STATS.with(std::cell::Cell::get);
+        let traced = run(2);
+        let (_, traced_after) = trace::STATS.with(std::cell::Cell::get);
+        assert!(
+            traced_after - traced_before >= 400,
+            "traced {} builds",
+            traced_after - traced_before
+        );
+        assert_eq!(TRACE_MISMATCHES.with(std::cell::Cell::get), 0);
+        assert_eq!(traced, run(0));
+        assert!(traced.iter().flatten().any(|merged| merged.0.len() == 1));
     }
 }
