@@ -693,7 +693,52 @@ pub(super) fn snap_and_fix(input: &MultiPolygon<f64>) -> Option<MultiPolygon<f64
             curves.push(area_curve(points, shell));
         }
     }
-    build(node_snap_round(&curves, PIXEL, false)?, Mode::Overlay)
+    build_noded(node_snap_round(&curves, PIXEL, false)?, Mode::Overlay)
+}
+
+/// `build` of noded strings, traced where every string is a closed ring that
+/// meets no other: noding leaves such rings as they are, so they are the
+/// curves and the noding at once.
+fn build_noded(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> {
+    let closed =
+        |string: &Noded| string.points.len() >= 4 && string.points.first() == string.points.last();
+    if !trace_enabled() || !noded.iter().all(closed) {
+        return build(noded, mode);
+    }
+    let curves = noded
+        .into_iter()
+        .map(|Noded { points, delta }| Curve { points, delta })
+        .collect::<Vec<_>>();
+    #[cfg(test)]
+    let started = std::time::Instant::now();
+    let traced = trace::trace_apart_only(&curves, mode);
+    #[cfg(test)]
+    TRACE_SITES.with(|s| {
+        let mut sites = s.get();
+        sites[2].0 += 1;
+        sites[2].1 += usize::from(traced.is_some());
+        sites[2].2 += started.elapsed().as_secs_f64();
+        s.set(sites);
+    });
+    #[cfg(test)]
+    let verify = traced.is_some() && TRACE_MODE.with(std::cell::Cell::get) == 2;
+    #[cfg(not(test))]
+    let verify = false;
+    if let Some(result) = &traced
+        && !verify
+    {
+        return Some(result.clone());
+    }
+    let noded = curves
+        .into_iter()
+        .map(|Curve { points, delta }| Noded { points, delta })
+        .collect();
+    let built = build(noded, mode);
+    #[cfg(test)]
+    if verify && built != traced {
+        TRACE_MISMATCHES.with(|m| m.set(m.get() + 1));
+    }
+    built
 }
 
 /// Offline replay of the tile slices dumped with `OTC_SNAP_DUMP`:
@@ -2446,27 +2491,29 @@ fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> Option<Vec<
         true
     });
     let round = |p: Point| p.map(java_round);
-    // HotPixelIndex: a pixel added more than once, or for an intersection,
-    // is a node.
-    let mut counts = HashMap::<(u64, u64), usize>::default();
-    for &p in strings.iter().flat_map(|(points, _)| points) {
-        *counts.entry(key(round(p))).or_default() += 1;
-    }
-    let mut node_pixels = counts
-        .iter()
-        .filter(|(_, n)| **n > 1)
-        .map(|(k, _)| *k)
-        .collect::<HashSet<_>>();
-    node_pixels.extend(pixels.iter().map(|&p| key(round(p))));
-    let mut hot = pixels.iter().map(|&p| round(p)).collect::<Vec<_>>();
-    hot.extend(
+    // HotPixelIndex: every rounded vertex and intersection is a pixel, and
+    // one added more than once, or for an intersection, is a node. `hot` is
+    // the pixels by x, then y; `hot_node` says which are nodes.
+    let mut added = Vec::with_capacity(pixels.len() + segments.len() + strings.len());
+    added.extend(pixels.iter().map(|&p| (round(p), true)));
+    added.extend(
         strings
             .iter()
             .flat_map(|(points, _)| points)
-            .map(|&p| round(p)),
+            .map(|&p| (round(p), false)),
     );
-    hot.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-    hot.dedup();
+    let by_x_then_y = |a: &Point, b: &Point| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1]));
+    added.sort_unstable_by(|a, b| by_x_then_y(&a.0, &b.0));
+    let mut hot = Vec::<Point>::with_capacity(added.len());
+    let mut hot_node = Vec::<bool>::with_capacity(added.len());
+    for (pixel, intersection) in added {
+        if hot.last() == Some(&pixel) {
+            *hot_node.last_mut()? = true;
+        } else {
+            hot.push(pixel);
+            hot_node.push(intersection);
+        }
+    }
     // computeSegmentSnaps
     let mut by_string = vec![Vec::new(); strings.len()];
     for (segment, mut extra) in segments.iter().zip(nodes) {
@@ -2478,6 +2525,7 @@ fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> Option<Vec<
         by_string[segment.string].push(extra);
     }
     let mut snapped_strings = Vec::new();
+    let mut through = Vec::<Point>::new();
     for pieces in by_string {
         // getNodedCoordinates
         let mut noded = Vec::<Point>::new();
@@ -2505,21 +2553,23 @@ fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> Option<Vec<
             }
             // snapSegment: hot pixels the unrounded segment passes through
             // become nodes.
-            let mut through = Vec::new();
+            through.clear();
             let lo = p0[0].min(p1[0]) - 1.0;
             let hi = p0[0].max(p1[0]) + 1.0;
             let start = hot.partition_point(|h| h[0] < lo);
-            for &pixel in hot[start..].iter().take_while(|h| h[0] <= hi) {
+            for (offset, &pixel) in hot[start..].iter().enumerate() {
+                if pixel[0] > hi {
+                    break;
+                }
                 if pixel != r0 && pixel != r1 && hot_pixel_intersects(pixel, p0, p1) {
                     through.push(pixel);
+                    hot_node[start + offset] = true;
                 }
             }
-
             let from = current?;
             through.sort_by(|p, q| along(from, r1, *p, *q));
             through.dedup();
-            for pixel in through {
-                node_pixels.insert(key(pixel));
+            for &pixel in &through {
                 if snapped.last().map(|e| e.0) != Some(pixel) {
                     snapped.push((pixel, true, false));
                 }
@@ -2541,7 +2591,11 @@ fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> Option<Vec<
         // addVertexNodeSnaps, and the string's own end.
         let last = snapped.len() - 1;
         for (i, entry) in snapped.iter_mut().enumerate() {
-            if i == last || node_pixels.contains(&key(entry.0)) {
+            let node = || {
+                hot.binary_search_by(|pixel| by_x_then_y(pixel, &entry.0))
+                    .is_ok_and(|at| hot_node[at])
+            };
+            if i == last || node() {
                 entry.1 = true;
             }
         }

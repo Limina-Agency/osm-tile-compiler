@@ -176,7 +176,19 @@ thread_local! {
 }
 
 pub(super) fn trace(curves: &[Curve], mode: Mode) -> Option<MultiPolygon<f64>> {
-    let result = SCRATCH.with(|scratch| trace_inner(curves, mode, &mut scratch.borrow_mut()));
+    trace_counted(curves, mode, false)
+}
+
+/// [`trace`] for curves that never meet, and `None` for any that cross:
+/// for strings that are already noded, where a crossing would mean that
+/// they are not.
+pub(super) fn trace_apart_only(curves: &[Curve], mode: Mode) -> Option<MultiPolygon<f64>> {
+    trace_counted(curves, mode, true)
+}
+
+fn trace_counted(curves: &[Curve], mode: Mode, apart_only: bool) -> Option<MultiPolygon<f64>> {
+    let result =
+        SCRATCH.with(|scratch| trace_inner(curves, mode, apart_only, &mut scratch.borrow_mut()));
     #[cfg(test)]
     STATS.with(|s| {
         let (calls, traced) = s.get();
@@ -290,7 +302,12 @@ fn trace_apart(curves: &[Curve], mode: Mode, boxes: &[Envelope]) -> Option<Multi
     to_polygons(shells, free_holes)
 }
 
-fn trace_inner(curves: &[Curve], mode: Mode, scratch: &mut Scratch) -> Option<MultiPolygon<f64>> {
+fn trace_inner(
+    curves: &[Curve],
+    mode: Mode,
+    apart_only: bool,
+    scratch: &mut Scratch,
+) -> Option<MultiPolygon<f64>> {
     if curves.is_empty() {
         return None;
     }
@@ -417,6 +434,9 @@ fn trace_inner(curves: &[Curve], mode: Mode, scratch: &mut Scratch) -> Option<Mu
     }
     if crossings.is_empty() {
         return trace_apart(curves, mode, boxes);
+    }
+    if apart_only {
+        return refuse(7);
     }
     // A crossing at a coordinate that a vertex or another crossing has
     // would share its node.
