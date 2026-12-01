@@ -241,7 +241,12 @@ pub(super) fn encode_varint(mut value: u64, bytes: &mut [u8; 10]) -> usize {
     len + 1
 }
 
+#[inline]
 pub(super) fn put_varint(out: &mut Vec<u8>, value: u64) {
+    if value < 0x80 {
+        out.push(value as u8);
+        return;
+    }
     let mut bytes = [0; 10];
     let len = encode_varint(value, &mut bytes);
     out.extend_from_slice(&bytes[..len]);
@@ -283,7 +288,24 @@ impl<'a> Reader<'a> {
         Ok(taken)
     }
 
+    #[inline]
     pub(super) fn varint(&mut self) -> Result<u64, String> {
+        // Most varints are one or two bytes.
+        match *self.0 {
+            [first, ref rest @ ..] if first < 0x80 => {
+                self.0 = rest;
+                return Ok(u64::from(first));
+            }
+            [first, second, ref rest @ ..] if second < 0x80 => {
+                self.0 = rest;
+                return Ok(u64::from(first & 0x7f) | u64::from(second) << 7);
+            }
+            _ => {}
+        }
+        self.varint_slow()
+    }
+
+    fn varint_slow(&mut self) -> Result<u64, String> {
         let mut value = 0u64;
         for shift in (0..64).step_by(7) {
             let byte = self.u8()?;
@@ -305,7 +327,16 @@ impl<'a> Reader<'a> {
 
     /// Reads a varint and appends it to `out` as `put_varint` would: its own
     /// bytes when they are already the shortest form.
+    #[inline]
     fn copy_varint(&mut self, out: &mut Vec<u8>) -> Result<u64, String> {
+        // One byte is its own shortest form.
+        if let [first, rest @ ..] = self.0
+            && *first < 0x80
+        {
+            out.push(*first);
+            self.0 = rest;
+            return Ok(u64::from(*first));
+        }
         let before = self.0;
         let value = self.varint()?;
         let used = before.len() - self.0.len();
@@ -572,15 +603,26 @@ fn read_geometry(reader: &mut Reader) -> Result<TileGeometry, String> {
 fn read_attrs(reader: &mut Reader) -> Result<AttrMap, String> {
     let count = reader.length()?;
     let mut attrs = Vec::with_capacity(count);
+    // Keys from the table, each after the one before: the table is in key
+    // order, so the keys are too, without comparing the names.
+    let mut ascending = true;
+    let mut previous = 0u8;
     for _ in 0..count {
         let key = match reader.u8()? {
-            KEY_VERBATIM => AttrKey::Owned(reader.str()?.to_owned()),
-            id => AttrKey::Borrowed(
-                ATTR_KEYS
-                    .get(usize::from(id) - 1)
-                    .copied()
-                    .ok_or("Unknown OMT record attribute key")?,
-            ),
+            KEY_VERBATIM => {
+                ascending = false;
+                AttrKey::Owned(reader.str()?.to_owned())
+            }
+            id => {
+                ascending &= id > previous;
+                previous = id;
+                AttrKey::Borrowed(
+                    ATTR_KEYS
+                        .get(usize::from(id) - 1)
+                        .copied()
+                        .ok_or("Unknown OMT record attribute key")?,
+                )
+            }
         };
         let value = match reader.u8()? {
             VALUE_STRING => AttrValue::String(reader.str()?.to_owned()),
@@ -607,6 +649,9 @@ fn read_attrs(reader: &mut Reader) -> Result<AttrMap, String> {
             _ => return Err("Unknown OMT record attribute value".into()),
         };
         attrs.push((key, value));
+    }
+    if ascending {
+        return Ok(AttrMap::from_sorted(attrs));
     }
     // Encoded in key order, so this is a bulk build of an already sorted map.
     Ok(attrs.into_iter().collect())
@@ -830,9 +875,7 @@ fn join_path(
     let coords = &mut streams[COORDS];
     let (mut x, mut y) = (0i64, 0i64);
     for point in 0..count - u64::from(closed) {
-        let (dx, dy) = (coords.varint()?, coords.varint()?);
-        put_varint(out, dx);
-        put_varint(out, dy);
+        let (dx, dy) = (coords.copy_varint(out)?, coords.copy_varint(out)?);
         if point > 0 {
             x = x.wrapping_add(unzigzag(dx));
             y = y.wrapping_add(unzigzag(dy));
@@ -843,6 +886,84 @@ fn join_path(
         put_zigzag(out, y.wrapping_neg());
     }
     Ok(())
+}
+
+/// Offline timing of the codec on payloads dumped with `OTC_PAYLOAD_DUMP`:
+/// `OTC_BENCH_PAYLOADS=<file> cargo test --release --features
+/// benchmark-profiling --lib codec_replay -- --ignored --nocapture`.
+#[cfg(test)]
+mod codec_replay {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore]
+    fn codec_replay_stages() {
+        let Ok(path) = std::env::var("OTC_BENCH_PAYLOADS") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut payloads = Vec::<(u64, &[u8])>::new();
+        let mut at = 0;
+        while at + 12 <= bytes.len() {
+            let tile = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            let len = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap()) as usize;
+            if at + 12 + len > bytes.len() {
+                break;
+            }
+            payloads.push((tile, &bytes[at + 12..at + 12 + len]));
+            at += 12 + len;
+        }
+        let total: usize = payloads.iter().map(|p| p.1.len()).sum();
+        let mut best = [f64::INFINITY; 3];
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for round in 0..5 {
+            let started = Instant::now();
+            let mut streams: [Vec<u8>; PAYLOAD_STREAMS] = Default::default();
+            for (_, payload) in &payloads {
+                split_payload(payload, &mut streams).unwrap();
+            }
+            best[0] = best[0].min(started.elapsed().as_secs_f64());
+            let started = Instant::now();
+            let mut readers = streams.each_ref().map(|s| Reader::new(s));
+            let mut joined = Vec::with_capacity(payloads.len());
+            for _ in &payloads {
+                let mut out = Vec::new();
+                join_payload(&mut readers, &mut out).unwrap();
+                joined.push(out);
+            }
+            best[1] = best[1].min(started.elapsed().as_secs_f64());
+            let started = Instant::now();
+            let mut points = 0usize;
+            for ((tile, payload), joined) in payloads.iter().zip(&joined) {
+                assert_eq!(payload, joined);
+                let record = decode_payload(joined, *tile, AttrKey::Borrowed(""), 0, 0).unwrap();
+                points += record.attrs.len();
+                points += match &record.geometry {
+                    TileGeometry::Point(p) => p.len(),
+                    TileGeometry::Line { paths, .. } => paths.iter().map(Vec::len).sum(),
+                    TileGeometry::Polygon(groups) => groups.iter().map(|g| g.exterior.len()).sum(),
+                    _ => 0,
+                };
+            }
+            best[2] = best[2].min(started.elapsed().as_secs_f64());
+            if round == 0 {
+                for stream in &streams {
+                    for &byte in stream {
+                        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+                hash ^= points as u64;
+            }
+        }
+        println!(
+            "payloads {}, bytes {total}, split {:.3}s, join {:.3}s, decode {:.3}s, digest {hash:016x}",
+            payloads.len(),
+            best[0],
+            best[1],
+            best[2]
+        );
+    }
 }
 
 #[cfg(test)]
