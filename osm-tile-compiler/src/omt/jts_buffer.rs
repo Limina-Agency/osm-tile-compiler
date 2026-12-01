@@ -43,7 +43,92 @@ use geo::Orientation;
 use geo::kernels::{Kernel, RobustKernel};
 use geo_types::{Coord, LineString, MultiPolygon, Polygon};
 
+#[path = "jts_trace.rs"]
+mod trace;
+
 type Point = [f64; 2];
+
+#[cfg(test)]
+thread_local! {
+    /// How `polygonize` and `build_curves` use the tracing builder in tests:
+    /// 0 not at all, 1 as the build does, 2 also comparing each traced
+    /// result with the graph build's.
+    pub(super) static TRACE_MODE: std::cell::Cell<u8> = const { std::cell::Cell::new(1) };
+    /// (calls, traced, seconds in the tracer) for member and negative
+    /// buffers and for unions.
+    pub(super) static TRACE_SITES: std::cell::Cell<[(usize, usize, f64); 3]> =
+        const { std::cell::Cell::new([(0, 0, 0.0); 3]) };
+    /// Traced results that differed from the graph build's, in mode 2.
+    pub(super) static TRACE_MISMATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn trace_stats() -> ((usize, usize), [usize; 8]) {
+    (
+        trace::STATS.with(std::cell::Cell::get),
+        trace::REASONS.with(std::cell::Cell::get),
+    )
+}
+
+fn trace_enabled() -> bool {
+    #[cfg(test)]
+    {
+        TRACE_MODE.with(std::cell::Cell::get) != 0
+    }
+    #[cfg(not(test))]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("OTC_NO_TRACE").is_none())
+    }
+}
+
+/// The traced polygons of `curves`, where they are in general position.
+fn traced(curves: &[Curve], mode: Mode, site: usize) -> Option<MultiPolygon<f64>> {
+    if !trace_enabled() {
+        return None;
+    }
+    #[cfg(test)]
+    let started = std::time::Instant::now();
+    let result = trace::trace(curves, mode);
+    #[cfg(test)]
+    TRACE_SITES.with(|s| {
+        let mut sites = s.get();
+        sites[site].0 += 1;
+        sites[site].1 += usize::from(result.is_some());
+        sites[site].2 += started.elapsed().as_secs_f64();
+        s.set(sites);
+    });
+    #[cfg(not(test))]
+    let _ = site;
+    let result = result?;
+    #[cfg(test)]
+    if TRACE_MODE.with(std::cell::Cell::get) == 2 {
+        let reference = node_float(curves).and_then(|noded| build(noded, mode));
+        if reference.as_ref() != Some(&result) {
+            let count = TRACE_MISMATCHES.with(|m| {
+                m.set(m.get() + 1);
+                m.get()
+            });
+            if count <= 3 {
+                println!(
+                    "TRACE MISMATCH ({}): curves {:?}\n traced {:?}\n built {:?}",
+                    if mode == Mode::Buffer {
+                        "buffer"
+                    } else {
+                        "overlay"
+                    },
+                    curves
+                        .iter()
+                        .map(|c| (c.delta, c.points.clone()))
+                        .collect::<Vec<_>>(),
+                    result,
+                    reference
+                );
+            }
+        }
+    }
+    Some(result)
+}
 
 const MITRE_LIMIT: f64 = 5.0;
 const SIMPLIFY_FACTOR: f64 = 0.01;
@@ -130,6 +215,12 @@ fn build_curves(
     distance: f64,
     scale: Option<f64>,
 ) -> Option<MultiPolygon<f64>> {
+    if scale.is_none()
+        && distance != 0.0
+        && let Some(result) = traced(&curves, Mode::Buffer, usize::from(distance < 0.0))
+    {
+        return Some(result);
+    }
     let noded = match scale {
         None => node_float(&curves)?,
         Some(scale) => node_snap_round(&curves, scale, true)?,
@@ -139,7 +230,104 @@ fn build_curves(
     if distance == 0.0 && !noding_valid(&noded)? {
         return None;
     }
+    if let Some(result) = single_ring(&noded) {
+        return Some(result);
+    }
     build(noded, Mode::Buffer)
+}
+
+/// What `build` makes of a buffer whose noding left one closed edge that
+/// touches nothing: the ring itself as the shell, in JTS shell order
+/// (clockwise, interior on the right), starting at the edge's start. `None`
+/// for anything else, which `build` handles.
+fn single_ring(noded: &[Noded]) -> Option<MultiPolygon<f64>> {
+    let [Noded { points, delta }] = noded else {
+        return None;
+    };
+    if points.len() < 4 || points.first() != points.last() || delta.abs() != 1 {
+        return None;
+    }
+    let area = signed_area(points);
+    // Crossing from right to left adds `delta`: the interior, at depth 1
+    // against the outside's 0, is on the left when `delta` is 1.
+    let ring: Vec<Point> = match (area > 0.0, *delta == 1) {
+        // Counter-clockwise with the interior on the left: reversed.
+        (true, true) => points.iter().rev().copied().collect(),
+        // Clockwise with the interior on the right: as it is.
+        (false, false) if area < 0.0 => points.clone(),
+        _ => return None,
+    };
+    let line = LineString::new(
+        ring.into_iter()
+            .map(|p| Coord { x: p[0], y: p[1] })
+            .collect(),
+    );
+    Some(MultiPolygon(vec![Polygon::new(line, vec![])]))
+}
+
+/// Counts of `single_ring` against `build` over buffered members, for the
+/// replay check: (applied, matched).
+#[cfg(test)]
+pub(super) fn single_ring_check(member: &MultiPolygon<f64>, distance: f64) -> (bool, bool) {
+    let curves = offset_curves(member, distance);
+    let Some(noded) = node_float(&curves) else {
+        return (false, true);
+    };
+    let Some(fast) = single_ring(&noded) else {
+        return (false, true);
+    };
+    let slow = build(noded, Mode::Buffer);
+    (true, slow.as_ref() == Some(&fast))
+}
+
+/// Segment boxes in the order `MCIndexNoder` meets them here: by least x,
+/// equal ones in input order. The sweeps below visit every pair of segments
+/// whose boxes meet, the earlier one first, as the loops they replace did,
+/// but over one array of boxes rather than through the segments.
+struct Sweep {
+    /// `[min x, max x, min y, max y]`, in sweep order.
+    boxes: Vec<[f64; 4]>,
+    order: Vec<u32>,
+}
+
+impl Sweep {
+    fn new(ends: impl Iterator<Item = (Point, Point)>) -> Self {
+        let unsorted = ends
+            .map(|(a, b)| {
+                [
+                    a[0].min(b[0]),
+                    a[0].max(b[0]),
+                    a[1].min(b[1]),
+                    a[1].max(b[1]),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let mut order = (0..unsorted.len() as u32).collect::<Vec<_>>();
+        order.sort_by(|&i, &j| unsorted[i as usize][0].total_cmp(&unsorted[j as usize][0]));
+        let boxes = order.iter().map(|&i| unsorted[i as usize]).collect();
+        Self { boxes, order }
+    }
+
+    /// `visit(i, j)` for every pair of segments whose boxes are within
+    /// `tolerance` of each other, until it returns false.
+    fn pairs(&self, tolerance: f64, mut visit: impl FnMut(usize, usize) -> bool) {
+        for (position, first) in self.boxes.iter().enumerate() {
+            let max_x = first[1] + tolerance;
+            let (lo_y, hi_y) = (first[2] - tolerance, first[3] + tolerance);
+            for (offset, second) in self.boxes[position + 1..].iter().enumerate() {
+                if second[0] > max_x {
+                    break;
+                }
+                if second[3] < lo_y || second[2] > hi_y {
+                    continue;
+                }
+                let (i, j) = (self.order[position], self.order[position + 1 + offset]);
+                if !visit(i as usize, j as usize) {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// `FastNodingValidator.checkValid` on noded substrings: through
@@ -172,35 +360,33 @@ fn noding_valid(noded: &[Noded]) -> Option<bool> {
     if segments.len() > MAX_SEGMENTS {
         return None;
     }
-    let min_x = |s: &Segment| s.a[0].min(s.b[0]);
-    let mut order = (0..segments.len()).collect::<Vec<_>>();
-    order.sort_by(|&i, &j| min_x(&segments[i]).total_cmp(&min_x(&segments[j])));
-    for (position, &i) in order.iter().enumerate() {
-        let s = &segments[i];
-        let max_x = s.a[0].max(s.b[0]);
-        for &j in &order[position + 1..] {
-            let t = &segments[j];
-            if min_x(t) > max_x {
-                break;
-            }
-            // LineIntersector.isInteriorIntersection
-            let interior = intersections(s.a, s.b, t.a, t.b)
-                .iter()
-                .any(|p| (*p != s.a && *p != s.b) || (*p != t.a && *p != t.b));
-            if interior {
-                return Some(false);
-            }
-            if s.string == t.string && s.index.abs_diff(t.index) <= 1 {
-                continue;
-            }
-            for (p, p_end) in [(s.a, s.a_end), (s.b, s.b_end)] {
-                for (q, q_end) in [(t.a, t.a_end), (t.b, t.b_end)] {
-                    if !(p_end && q_end) && p == q {
-                        return Some(false);
-                    }
+    // Segments whose boxes are apart neither intersect nor share a vertex.
+    let mut valid = true;
+    Sweep::new(segments.iter().map(|s| (s.a, s.b))).pairs(0.0, |i, j| {
+        let (s, t) = (&segments[i], &segments[j]);
+        // LineIntersector.isInteriorIntersection
+        let interior = intersections(s.a, s.b, t.a, t.b)
+            .iter()
+            .any(|p| (*p != s.a && *p != s.b) || (*p != t.a && *p != t.b));
+        if interior {
+            valid = false;
+            return false;
+        }
+        if s.string == t.string && s.index.abs_diff(t.index) <= 1 {
+            return true;
+        }
+        for (p, p_end) in [(s.a, s.a_end), (s.b, s.b_end)] {
+            for (q, q_end) in [(t.a, t.a_end), (t.b, t.b_end)] {
+                if !(p_end && q_end) && p == q {
+                    valid = false;
+                    return false;
                 }
             }
         }
+        true
+    });
+    if !valid {
+        return Some(false);
     }
     Some(true)
 }
@@ -271,6 +457,50 @@ pub(super) fn buffer_union_unbuffer(
             merged = alternate;
         }
     }
+    Some(merged)
+}
+
+/// [`buffer_union_unbuffer`] with the seconds each stage took: offset curves
+/// and bound, member buffers, union, unbuffer. `None` stages were skipped.
+#[cfg(test)]
+pub(super) fn buffer_union_unbuffer_timed(
+    cluster: &[MultiPolygon<f64>],
+    distance: f64,
+    drop_below: f64,
+    times: &mut [f64; 4],
+) -> Option<MultiPolygon<f64>> {
+    use std::time::Instant;
+    let t0 = Instant::now();
+    let curves = cluster
+        .iter()
+        .map(|g| offset_curves(g, distance))
+        .collect::<Vec<_>>();
+    if drop_below > 0.0 && distance > 1.0 {
+        let points = curves
+            .iter()
+            .flatten()
+            .flat_map(|c| c.points.iter().copied())
+            .collect();
+        if eroded_hull_area(points, distance - 0.8) <= drop_below {
+            times[0] += t0.elapsed().as_secs_f64();
+            return Some(MultiPolygon(vec![]));
+        }
+    }
+    let t1 = Instant::now();
+    let expanded = cluster
+        .iter()
+        .zip(curves)
+        .map(|(g, c)| buffer_curves(g, distance, c))
+        .collect::<Option<Vec<_>>>()?;
+    let t2 = Instant::now();
+    let u = union(&expanded)?;
+    let t3 = Instant::now();
+    let merged = buffer(&u, -distance)?;
+    let t4 = Instant::now();
+    times[0] += (t1 - t0).as_secs_f64();
+    times[1] += (t2 - t1).as_secs_f64();
+    times[2] += (t3 - t2).as_secs_f64();
+    times[3] += (t4 - t3).as_secs_f64();
     Some(merged)
 }
 
@@ -463,7 +693,272 @@ pub(super) fn snap_and_fix(input: &MultiPolygon<f64>) -> Option<MultiPolygon<f64
             curves.push(area_curve(points, shell));
         }
     }
-    build(node_snap_round(&curves, PIXEL, false)?, Mode::Overlay)
+    build_noded(node_snap_round(&curves, PIXEL, false)?, Mode::Overlay)
+}
+
+/// `build` of noded strings, traced where every string is a closed ring that
+/// meets no other: noding leaves such rings as they are, so they are the
+/// curves and the noding at once.
+fn build_noded(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> {
+    let closed =
+        |string: &Noded| string.points.len() >= 4 && string.points.first() == string.points.last();
+    if !trace_enabled() || !noded.iter().all(closed) {
+        return build(noded, mode);
+    }
+    let curves = noded
+        .into_iter()
+        .map(|Noded { points, delta }| Curve { points, delta })
+        .collect::<Vec<_>>();
+    #[cfg(test)]
+    let started = std::time::Instant::now();
+    let traced = trace::trace_apart_only(&curves, mode);
+    #[cfg(test)]
+    TRACE_SITES.with(|s| {
+        let mut sites = s.get();
+        sites[2].0 += 1;
+        sites[2].1 += usize::from(traced.is_some());
+        sites[2].2 += started.elapsed().as_secs_f64();
+        s.set(sites);
+    });
+    #[cfg(test)]
+    let verify = traced.is_some() && TRACE_MODE.with(std::cell::Cell::get) == 2;
+    #[cfg(not(test))]
+    let verify = false;
+    if let Some(result) = &traced
+        && !verify
+    {
+        return Some(result.clone());
+    }
+    let noded = curves
+        .into_iter()
+        .map(|Curve { points, delta }| Noded { points, delta })
+        .collect();
+    let built = build(noded, mode);
+    #[cfg(test)]
+    if verify && built != traced {
+        TRACE_MISMATCHES.with(|m| m.set(m.get() + 1));
+    }
+    built
+}
+
+/// Offline replay of the tile slices dumped with `OTC_SNAP_DUMP`:
+/// `OTC_BENCH_SNAPS=<file> cargo test --release --features
+/// benchmark-profiling --lib snap_replay -- --ignored --nocapture`.
+#[cfg(test)]
+mod snap_replay {
+    use super::*;
+    use std::time::Instant;
+
+    #[derive(serde::Deserialize)]
+    struct Slice {
+        site: String,
+        polygons: Vec<Vec<Vec<[u64; 2]>>>,
+    }
+
+    fn slices() -> Option<Vec<(String, MultiPolygon<f64>)>> {
+        let path = std::env::var("OTC_BENCH_SNAPS").ok()?;
+        let text = std::fs::read_to_string(path).unwrap();
+        let line = |r: &Vec<[u64; 2]>| {
+            LineString(
+                r.iter()
+                    .map(|p| Coord {
+                        x: f64::from_bits(p[0]),
+                        y: f64::from_bits(p[1]),
+                    })
+                    .collect(),
+            )
+        };
+        Some(
+            text.lines()
+                .map(|l| {
+                    let slice: Slice = serde_json::from_str(l).unwrap();
+                    let polygons = slice
+                        .polygons
+                        .iter()
+                        .map(|rings| {
+                            Polygon::new(line(&rings[0]), rings[1..].iter().map(line).collect())
+                        })
+                        .collect();
+                    (slice.site, MultiPolygon(polygons))
+                })
+                .collect(),
+        )
+    }
+
+    fn digest(hash: &mut u64, result: &Option<MultiPolygon<f64>>) {
+        let mut mix = |v: u64| {
+            *hash ^= v;
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        match result {
+            None => mix(1),
+            Some(polygons) => {
+                mix(2 + polygons.0.len() as u64);
+                for polygon in &polygons.0 {
+                    for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors()) {
+                        mix(ring.0.len() as u64);
+                        for c in &ring.0 {
+                            mix(c.x.to_bits());
+                            mix(c.y.to_bits());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Total time and a digest of every result.
+    #[test]
+    #[ignore]
+    fn snap_replay_total() {
+        let Some(slices) = slices() else {
+            return;
+        };
+        let mode = std::env::var("OTC_TRACE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        TRACE_MODE.with(|m| m.set(mode));
+        let started = Instant::now();
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for (_, input) in &slices {
+            digest(&mut hash, &snap_and_fix(input));
+        }
+        println!(
+            "slices {}, total {:.2}s, digest {hash:016x}, mismatches {}",
+            slices.len(),
+            started.elapsed().as_secs_f64(),
+            TRACE_MISMATCHES.with(std::cell::Cell::get)
+        );
+        println!(
+            "trace stats {:?}, sites {:?}",
+            trace_stats(),
+            TRACE_SITES.with(std::cell::Cell::get)
+        );
+    }
+
+    /// Where the time goes, by site and outcome.
+    #[test]
+    #[ignore]
+    fn snap_replay_stages() {
+        let Some(slices) = slices() else {
+            return;
+        };
+        // (site, outcome) -> (slices, vertices, seconds in [pointwise check,
+        // input check, zero buffer, snap rounding, build]).
+        type Row = (usize, usize, [f64; 5]);
+        let mut rows = std::collections::BTreeMap::<(String, &str, usize), Row>::new();
+        for (site, input) in &slices {
+            let vertices: usize = input
+                .0
+                .iter()
+                .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
+                .map(|r| r.0.len())
+                .sum();
+            let mut times = [0.0; 5];
+            let mut lap = Instant::now();
+            let mut mark = |slot: usize, times: &mut [f64; 5]| {
+                times[slot] += lap.elapsed().as_secs_f64();
+                lap = Instant::now();
+            };
+            let round_ring = |ring: &LineString<f64>| {
+                if ring.0.len() < 4 {
+                    return None;
+                }
+                let mut points = Vec::<Point>::with_capacity(ring.0.len());
+                for c in &ring.0 {
+                    let p = [java_round(c.x), java_round(c.y)];
+                    if points.last() != Some(&p) {
+                        points.push(p);
+                    }
+                }
+                (points.len() >= 4).then_some(points)
+            };
+            let line = |ring: Vec<Point>| {
+                LineString::new(
+                    ring.into_iter()
+                        .map(|p| Coord { x: p[0], y: p[1] })
+                        .collect(),
+                )
+            };
+            let pointwise = MultiPolygon(
+                input
+                    .0
+                    .iter()
+                    .filter_map(|p| {
+                        let shell = round_ring(p.exterior())?;
+                        let holes = p
+                            .interiors()
+                            .iter()
+                            .filter_map(round_ring)
+                            .map(line)
+                            .collect();
+                        Some(Polygon::new(line(shell), holes))
+                    })
+                    .collect(),
+            );
+            let pointwise_valid = jts_valid(&pointwise);
+            mark(0, &mut times);
+            let outcome = if pointwise_valid {
+                "pointwise"
+            } else {
+                let input_valid = jts_valid(input);
+                mark(1, &mut times);
+                let repaired;
+                let source = if input_valid {
+                    Some(input)
+                } else {
+                    repaired = buffer(input, 0.0);
+                    repaired.as_ref()
+                };
+                mark(2, &mut times);
+                let result = source.and_then(|source| {
+                    let mut curves = Vec::new();
+                    for polygon in &source.0 {
+                        let rings = std::iter::once((polygon.exterior(), true))
+                            .chain(polygon.interiors().iter().map(|ring| (ring, false)));
+                        for (ring, shell) in rings {
+                            let points = clean(ring);
+                            if points.len() >= 4 {
+                                curves.push(area_curve(points, shell));
+                            }
+                        }
+                    }
+                    let noded = node_snap_round(&curves, PIXEL, false);
+                    mark(3, &mut times);
+                    let built = build(noded?, Mode::Overlay);
+                    mark(4, &mut times);
+                    built
+                });
+                match (input_valid, result.is_some()) {
+                    (true, true) => "reduced",
+                    (false, true) => "repaired+reduced",
+                    (_, false) => "undecided",
+                }
+            };
+            let bucket = match vertices {
+                0..=50 => 50,
+                51..=200 => 200,
+                201..=1000 => 1000,
+                _ => usize::MAX,
+            };
+            let row = rows.entry((site.clone(), outcome, bucket)).or_default();
+            row.0 += 1;
+            row.1 += vertices;
+            for (sum, time) in row.2.iter_mut().zip(times) {
+                *sum += time;
+            }
+        }
+        println!(
+            "site outcome slices vertices | pointwise input_check zero_buffer snap_round build"
+        );
+        for ((site, outcome, bucket), (n, v, t)) in &rows {
+            println!(
+                "{site} {outcome} <={bucket} {n} {v} | {:.2} {:.2} {:.2} {:.2} {:.2}",
+                t[0], t[1], t[2], t[3], t[4]
+            );
+        }
+    }
 }
 
 /// JTS `Geometry.isValid` for the polygons `snap_and_fix` checks. The geo
@@ -1725,6 +2220,9 @@ enum Mode {
 }
 
 fn polygonize(curves: Vec<Curve>, mode: Mode) -> Option<MultiPolygon<f64>> {
+    if let Some(result) = traced(&curves, mode, 2) {
+        return Some(result);
+    }
     build(node_float(&curves)?, mode)
 }
 
@@ -1764,33 +2262,24 @@ fn node_float(curves: &[Curve]) -> Option<Vec<Noded>> {
         return None;
     }
     let mut nodes = vec![Vec::<Point>::new(); segments.len()];
-    let min_x = |s: &Segment| s.a[0].min(s.b[0]);
-    let mut order = (0..segments.len()).collect::<Vec<_>>();
-    order.sort_by(|&i, &j| min_x(&segments[i]).total_cmp(&min_x(&segments[j])));
-    for (position, &i) in order.iter().enumerate() {
-        let s = &segments[i];
-        let max_x = s.a[0].max(s.b[0]);
-        for &j in &order[position + 1..] {
-            let t = &segments[j];
-            if min_x(t) > max_x {
-                break;
-            }
-            let found = intersections(s.a, s.b, t.a, t.b);
-            if found.is_empty() {
-                continue;
-            }
-            // IntersectionAdder.isTrivialIntersection
-            if found.len() == 1 && s.curve == t.curve {
-                let (lo, hi) = (s.index.min(t.index), s.index.max(t.index));
-                let last = curve_len[s.curve] - 1;
-                if hi - lo == 1 || (lo == 0 && hi == last) {
-                    continue;
-                }
-            }
-            nodes[i].extend_from_slice(&found);
-            nodes[j].extend_from_slice(&found);
+    Sweep::new(segments.iter().map(|s| (s.a, s.b))).pairs(0.0, |i, j| {
+        let (s, t) = (&segments[i], &segments[j]);
+        let found = intersections(s.a, s.b, t.a, t.b);
+        if found.is_empty() {
+            return true;
         }
-    }
+        // IntersectionAdder.isTrivialIntersection
+        if found.len() == 1 && s.curve == t.curve {
+            let (lo, hi) = (s.index.min(t.index), s.index.max(t.index));
+            let last = curve_len[s.curve] - 1;
+            if hi - lo == 1 || (lo == 0 && hi == last) {
+                return true;
+            }
+        }
+        nodes[i].extend_from_slice(&found);
+        nodes[j].extend_from_slice(&found);
+        true
+    });
     let mut output = Vec::with_capacity(curves.len());
     for (c, curve) in curves.iter().enumerate() {
         let n = curve_len[c];
@@ -1959,73 +2448,72 @@ fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> Option<Vec<
     const NEARNESS: f64 = 1.0 / 100.0;
     let mut nodes = vec![Vec::<Point>::new(); segments.len()];
     let mut pixels = Vec::<Point>::new();
-    let min_x = |s: &Segment| {
-        let (a, b) = ends(s);
-        a[0].min(b[0])
-    };
-    let mut order = (0..segments.len()).collect::<Vec<_>>();
-    order.sort_by(|&i, &j| min_x(&segments[i]).total_cmp(&min_x(&segments[j])));
-    for (position, &i) in order.iter().enumerate() {
+    Sweep::new(segments.iter().map(ends)).pairs(NEARNESS, |i, j| {
         let (p0, p1) = ends(&segments[i]);
-        let max_x = p0[0].max(p1[0]) + NEARNESS;
-        let (lo_y, hi_y) = (p0[1].min(p1[1]) - NEARNESS, p0[1].max(p1[1]) + NEARNESS);
-        for &j in &order[position + 1..] {
-            if min_x(&segments[j]) > max_x {
-                break;
-            }
-            let (q0, q1) = ends(&segments[j]);
-            if q0[1].max(q1[1]) < lo_y || q0[1].min(q1[1]) > hi_y {
-                continue;
-            }
-            let found = intersections(p0, p1, q0, q1);
-            let interior = found
-                .iter()
-                .any(|p| (*p != p0 && *p != p1) || (*p != q0 && *p != q1));
-            if !found.is_empty() && interior {
-                pixels.extend_from_slice(&found);
-                nodes[i].extend_from_slice(&found);
-                nodes[j].extend_from_slice(&found);
-                continue;
-            }
-            // processNearVertex
-            let mut near =
-                |p: Point, target: usize, a: Point, b: Point, nodes: &mut Vec<Vec<Point>>| {
-                    if distance(p, a) < NEARNESS || distance(p, b) < NEARNESS {
-                        return;
-                    }
-                    if point_to_segment(p, a, b) < NEARNESS {
-                        pixels.push(p);
-                        nodes[target].push(p);
-                    }
-                };
-            near(p0, j, q0, q1, &mut nodes);
-            near(p1, j, q0, q1, &mut nodes);
-            near(q0, i, p0, p1, &mut nodes);
-            near(q1, i, p0, p1, &mut nodes);
+        let (q0, q1) = ends(&segments[j]);
+        let found = intersections(p0, p1, q0, q1);
+        let interior = found
+            .iter()
+            .any(|p| (*p != p0 && *p != p1) || (*p != q0 && *p != q1));
+        if !found.is_empty() && interior {
+            pixels.extend_from_slice(&found);
+            nodes[i].extend_from_slice(&found);
+            nodes[j].extend_from_slice(&found);
+            return true;
         }
-    }
+        // processNearVertex: a vertex near the other segment but not near
+        // its ends. `point_to_segment` is the distance to an end unless the
+        // vertex projects inside the segment, and an end is either near,
+        // which rules the vertex out, or not, which does too: only the
+        // perpendicular distance can add a node, and the ends are measured
+        // only then.
+        let mut near = |p: Point, target: usize, a: Point, b: Point| {
+            if a == b {
+                return;
+            }
+            let len2 = (b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]);
+            let r = ((p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1])) / len2;
+            if r <= 0.0 || r >= 1.0 {
+                return;
+            }
+            let s = ((a[1] - p[1]) * (b[0] - a[0]) - (a[0] - p[0]) * (b[1] - a[1])) / len2;
+            if s.abs() * len2.sqrt() < NEARNESS
+                && !(distance(p, a) < NEARNESS || distance(p, b) < NEARNESS)
+            {
+                pixels.push(p);
+                nodes[target].push(p);
+            }
+        };
+        near(p0, j, q0, q1);
+        near(p1, j, q0, q1);
+        near(q0, i, p0, p1);
+        near(q1, i, p0, p1);
+        true
+    });
     let round = |p: Point| p.map(java_round);
-    // HotPixelIndex: a pixel added more than once, or for an intersection,
-    // is a node.
-    let mut counts = HashMap::<(u64, u64), usize>::default();
-    for &p in strings.iter().flat_map(|(points, _)| points) {
-        *counts.entry(key(round(p))).or_default() += 1;
-    }
-    let mut node_pixels = counts
-        .iter()
-        .filter(|(_, n)| **n > 1)
-        .map(|(k, _)| *k)
-        .collect::<HashSet<_>>();
-    node_pixels.extend(pixels.iter().map(|&p| key(round(p))));
-    let mut hot = pixels.iter().map(|&p| round(p)).collect::<Vec<_>>();
-    hot.extend(
+    // HotPixelIndex: every rounded vertex and intersection is a pixel, and
+    // one added more than once, or for an intersection, is a node. `hot` is
+    // the pixels by x, then y; `hot_node` says which are nodes.
+    let mut added = Vec::with_capacity(pixels.len() + segments.len() + strings.len());
+    added.extend(pixels.iter().map(|&p| (round(p), true)));
+    added.extend(
         strings
             .iter()
             .flat_map(|(points, _)| points)
-            .map(|&p| round(p)),
+            .map(|&p| (round(p), false)),
     );
-    hot.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-    hot.dedup();
+    let by_x_then_y = |a: &Point, b: &Point| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1]));
+    added.sort_unstable_by(|a, b| by_x_then_y(&a.0, &b.0));
+    let mut hot = Vec::<Point>::with_capacity(added.len());
+    let mut hot_node = Vec::<bool>::with_capacity(added.len());
+    for (pixel, intersection) in added {
+        if hot.last() == Some(&pixel) {
+            *hot_node.last_mut()? = true;
+        } else {
+            hot.push(pixel);
+            hot_node.push(intersection);
+        }
+    }
     // computeSegmentSnaps
     let mut by_string = vec![Vec::new(); strings.len()];
     for (segment, mut extra) in segments.iter().zip(nodes) {
@@ -2037,6 +2525,7 @@ fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> Option<Vec<
         by_string[segment.string].push(extra);
     }
     let mut snapped_strings = Vec::new();
+    let mut through = Vec::<Point>::new();
     for pieces in by_string {
         // getNodedCoordinates
         let mut noded = Vec::<Point>::new();
@@ -2064,20 +2553,23 @@ fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> Option<Vec<
             }
             // snapSegment: hot pixels the unrounded segment passes through
             // become nodes.
-            let mut through = Vec::new();
+            through.clear();
             let lo = p0[0].min(p1[0]) - 1.0;
             let hi = p0[0].max(p1[0]) + 1.0;
             let start = hot.partition_point(|h| h[0] < lo);
-            for &pixel in hot[start..].iter().take_while(|h| h[0] <= hi) {
+            for (offset, &pixel) in hot[start..].iter().enumerate() {
+                if pixel[0] > hi {
+                    break;
+                }
                 if pixel != r0 && pixel != r1 && hot_pixel_intersects(pixel, p0, p1) {
                     through.push(pixel);
+                    hot_node[start + offset] = true;
                 }
             }
             let from = current?;
             through.sort_by(|p, q| along(from, r1, *p, *q));
             through.dedup();
-            for pixel in through {
-                node_pixels.insert(key(pixel));
+            for &pixel in &through {
                 if snapped.last().map(|e| e.0) != Some(pixel) {
                     snapped.push((pixel, true, false));
                 }
@@ -2099,7 +2591,11 @@ fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> Option<Vec<
         // addVertexNodeSnaps, and the string's own end.
         let last = snapped.len() - 1;
         for (i, entry) in snapped.iter_mut().enumerate() {
-            if i == last || node_pixels.contains(&key(entry.0)) {
+            let node = || {
+                hot.binary_search_by(|pixel| by_x_then_y(pixel, &entry.0))
+                    .is_ok_and(|at| hot_node[at])
+            };
+            if i == last || node() {
                 entry.1 = true;
             }
         }
@@ -2548,7 +3044,32 @@ fn build(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> {
             free_holes.extend(minimal);
         }
     }
-    // placeFreeHoles with findEdgeRingContaining.
+    place_free_holes(&mut shells, free_holes)?;
+    let line = |ring: Vec<Point>| {
+        LineString::new(
+            ring.into_iter()
+                .map(|p| Coord { x: p[0], y: p[1] })
+                .collect(),
+        )
+    };
+    Some(MultiPolygon(
+        shells
+            .into_iter()
+            .map(|(shell, holes)| Polygon::new(line(shell), holes.into_iter().map(line).collect()))
+            .collect(),
+    ))
+}
+
+/// `PolygonBuilder.placeFreeHoles` with `findEdgeRingContaining`: each hole
+/// goes to the smallest shell that contains it. `None` where JTS cannot
+/// assign a hole.
+fn place_free_holes(
+    shells: &mut [(Vec<Point>, Vec<Vec<Point>>)],
+    free_holes: Vec<Vec<Point>>,
+) -> Option<()> {
+    if free_holes.is_empty() {
+        return Some(());
+    }
     let envelope = |ring: &[Point]| {
         let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         for p in ring {
@@ -2584,19 +3105,7 @@ fn build(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> {
         // "unable to assign hole to a shell".
         shells[best?].1.push(hole);
     }
-    let line = |ring: Vec<Point>| {
-        LineString::new(
-            ring.into_iter()
-                .map(|p| Coord { x: p[0], y: p[1] })
-                .collect(),
-        )
-    };
-    Some(MultiPolygon(
-        shells
-            .into_iter()
-            .map(|(shell, holes)| Polygon::new(line(shell), holes.into_iter().map(line).collect()))
-            .collect(),
-    ))
+    Some(())
 }
 
 /// The (left, right) depths of each JTS directed edge of an overlay's
@@ -3214,5 +3723,104 @@ mod tests {
         assert!(signed_area(&clean(polygon.exterior())) < 0.);
         assert!(signed_area(&clean(&polygon.interiors()[0])) > 0.);
         assert!((merged.unsigned_area() - 33.).abs() < 1e-12);
+    }
+
+    #[test]
+    fn single_ring_matches_the_graph_build() {
+        let shapes = [
+            square(0.0, 0.0, 64.0),
+            MultiPolygon(vec![Polygon::new(
+                LineString::from(vec![(0.0, 0.0), (80.0, 0.0), (40.0, 50.0), (0.0, 0.0)]),
+                vec![],
+            )]),
+            // Clockwise input, and an L shape whose inward offset folds.
+            MultiPolygon(vec![Polygon::new(
+                LineString::from(vec![
+                    (0.0, 0.0),
+                    (0.0, 30.0),
+                    (30.0, 30.0),
+                    (30.0, 0.0),
+                    (0.0, 0.0),
+                ]),
+                vec![],
+            )]),
+            MultiPolygon(vec![Polygon::new(
+                LineString::from(vec![
+                    (0.0, 0.0),
+                    (60.0, 0.0),
+                    (60.0, 20.0),
+                    (20.0, 20.0),
+                    (20.0, 60.0),
+                    (0.0, 60.0),
+                    (0.0, 0.0),
+                ]),
+                vec![],
+            )]),
+        ];
+        let mut applied = 0;
+        for shape in &shapes {
+            for distance in [4.0, 12.0, -2.0, -6.0] {
+                let noded = node_float(&offset_curves(shape, distance)).unwrap();
+                if let Some(fast) = single_ring(&noded) {
+                    applied += 1;
+                    assert_eq!(build(noded, Mode::Buffer), Some(fast), "{distance}");
+                }
+            }
+        }
+        assert!(applied >= 8, "the fast path ran {applied} times");
+    }
+
+    #[test]
+    fn traced_builds_equal_graph_builds() {
+        // Pseudo-random quadrilaterals a few units apart, at odd
+        // coordinates so that nothing is collinear: the buffers, the unions
+        // and most unbuffers only ever cross properly.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |range: f64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64 * range
+        };
+        let mut clusters = Vec::new();
+        for _ in 0..200 {
+            let mut cluster = Vec::new();
+            for member in 0..2 + (random(4.0) as usize) {
+                let (x, y) = (member as f64 * 19.0 + random(9.0), random(30.0));
+                let (w, h) = (9.0 + random(12.0), 9.0 + random(12.0));
+                let mut corner = |x: f64, y: f64| (x + random(3.0), y + random(3.0));
+                let ring = vec![
+                    corner(x, y),
+                    corner(x, y + h),
+                    corner(x + w, y + h),
+                    corner(x + w, y),
+                ];
+                cluster.push(MultiPolygon(vec![Polygon::new(
+                    LineString::from(ring),
+                    vec![],
+                )]));
+            }
+            clusters.push(cluster);
+        }
+        let run = |mode: u8| {
+            TRACE_MODE.with(|m| m.set(mode));
+            let merged = clusters
+                .iter()
+                .map(|cluster| buffer_union_unbuffer(cluster, 8.0, 0.0))
+                .collect::<Vec<_>>();
+            TRACE_MODE.with(|m| m.set(1));
+            merged
+        };
+        let (_, traced_before) = trace::STATS.with(std::cell::Cell::get);
+        let traced = run(2);
+        let (_, traced_after) = trace::STATS.with(std::cell::Cell::get);
+        assert!(
+            traced_after - traced_before >= 400,
+            "traced {} builds",
+            traced_after - traced_before
+        );
+        assert_eq!(TRACE_MISMATCHES.with(std::cell::Cell::get), 0);
+        assert_eq!(traced, run(0));
+        assert!(traced.iter().flatten().any(|merged| merged.0.len() == 1));
     }
 }

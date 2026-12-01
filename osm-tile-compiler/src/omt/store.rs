@@ -18,9 +18,11 @@ use crate::{
 };
 use fast_mvt::{MvtLayerBuilder, MvtValueRef};
 use geo::algorithm::buffer::{BufferStyle, LineJoin};
-use geo::coordinate_position::CoordPos;
+use geo::coordinate_position::{CoordPos, coord_pos_relative_to_ring};
 use geo::dimensions::Dimensions;
-use geo::{Area, BoundingRect, Buffer, Distance, Euclidean, Intersects, Relate, unary_union};
+use geo::{Area, BoundingRect, Buffer, Intersects, Relate, unary_union};
+#[cfg(test)]
+use geo::{Distance, Euclidean};
 use geo_types::{Coord, LineString, MultiPolygon, Polygon, Rect};
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
@@ -2854,28 +2856,40 @@ fn merge_nearby_impl<const SKIP_CONNECTED: bool>(
         n
     }
     let mut parent = (0..geometries.len()).collect::<Vec<_>>();
-    let bounds = geometries
-        .iter()
-        .map(|g| g.bounding_rect())
-        .collect::<Vec<_>>();
-    let mut order = (0..geometries.len())
-        .filter(|i| bounds[*i].is_some())
-        .collect::<Vec<_>>();
-    order.sort_by(|a, b| {
-        bounds[*a]
-            .unwrap()
-            .min()
-            .x
-            .total_cmp(&bounds[*b].unwrap().min().x)
-    });
-    for (offset, &i) in order.iter().enumerate() {
-        let a = bounds[i].unwrap();
-        for &j in &order[offset + 1..] {
-            let b = bounds[j].unwrap();
-            if b.min().x > a.max().x + distance {
+    // The box of every member polygon's exterior, `starts[i]..starts[i + 1]`
+    // for member `i`, and the members that have a box, by its left edge.
+    struct Boxed {
+        min_x: f64,
+        max_x: f64,
+        min_y: f64,
+        max_y: f64,
+        index: usize,
+    }
+    let mut rects = Vec::new();
+    let mut starts = Vec::with_capacity(geometries.len() + 1);
+    let mut order = Vec::with_capacity(geometries.len());
+    for (index, g) in geometries.iter().enumerate() {
+        starts.push(rects.len());
+        if let Some(bounds) = push_exterior_rects(g, &mut rects) {
+            order.push(Boxed {
+                min_x: bounds.min().x,
+                max_x: bounds.max().x,
+                min_y: bounds.min().y,
+                max_y: bounds.max().y,
+                index,
+            });
+        }
+    }
+    starts.push(rects.len());
+    order.sort_by(|a, b| a.min_x.total_cmp(&b.min_x));
+    for (offset, a) in order.iter().enumerate() {
+        let i = a.index;
+        for b in &order[offset + 1..] {
+            let j = b.index;
+            if b.min_x > a.max_x + distance {
                 break;
             }
-            if b.min().y > a.max().y + distance || b.max().y < a.min().y - distance {
+            if b.min_y > a.max_y + distance || b.max_y < a.min_y - distance {
                 continue;
             }
             let left = find(&mut parent, i);
@@ -2889,14 +2903,23 @@ fn merge_nearby_impl<const SKIP_CONNECTED: bool>(
             {
                 *distance_tests += 1;
             }
+            let near = || {
+                within_distance_boxed(
+                    &geometries[i],
+                    &rects[starts[i]..starts[i + 1]],
+                    &geometries[j],
+                    &rects[starts[j]..starts[j + 1]],
+                    distance,
+                )
+            };
             #[cfg(test)]
             let near = if merge_replay::GEO_PROXIMITY.with(std::cell::Cell::get) {
                 Euclidean.distance(&geometries[i], &geometries[j]) <= distance
             } else {
-                within_distance(&geometries[i], &geometries[j], distance)
+                near()
             };
             #[cfg(not(test))]
-            let near = within_distance(&geometries[i], &geometries[j], distance);
+            let near = near();
             if near {
                 parent[right] = left;
             }
@@ -2968,22 +2991,73 @@ const DIRECT_SCAN_PAIRS: usize = 64 * 64;
 /// geo's distance is the minimum of the same `line_segment_distance` values
 /// over the same rings (through R-trees of segments that it builds for every
 /// pair, or a sorted projection), so the answers could differ only where two
-/// segments tie for a vertex's nearest within rounding of `distance`. Polygons
-/// with holes whose boxes overlap still go to geo, which picks their rings by
-/// a containment test.
+/// segments tie for a vertex's nearest within rounding of `distance`.
+#[cfg(test)]
 fn within_distance(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>, distance: f64) -> bool {
-    // geo folds the minimum over every pair of member polygons.
-    a.0.iter()
-        .any(|p| b.0.iter().any(|q| polygons_within(p, q, distance)))
+    let (mut ra, mut rb) = (Vec::new(), Vec::new());
+    push_exterior_rects(a, &mut ra);
+    push_exterior_rects(b, &mut rb);
+    within_distance_boxed(a, &ra, b, &rb, distance)
 }
 
-fn polygons_within(p: &Polygon<f64>, q: &Polygon<f64>, distance: f64) -> bool {
+/// `within_distance` given the boxes of each polygon's exterior, as
+/// `push_exterior_rects` lists them.
+fn within_distance_boxed(
+    a: &MultiPolygon<f64>,
+    ra: &[Rect<f64>],
+    b: &MultiPolygon<f64>,
+    rb: &[Rect<f64>],
+    distance: f64,
+) -> bool {
+    // geo folds the minimum over every pair of member polygons.
+    a.0.iter().zip(ra).any(|(p, &rp)| {
+        b.0.iter()
+            .zip(rb)
+            .any(|(q, &rq)| polygons_within(p, rp, q, rq, distance))
+    })
+}
+
+/// Appends the box of each polygon's exterior (a placeholder for an empty
+/// one, which no caller reads) and returns the box around them all, which is
+/// the multipolygon's `bounding_rect`.
+fn push_exterior_rects(g: &MultiPolygon<f64>, rects: &mut Vec<Rect<f64>>) -> Option<Rect<f64>> {
+    let mut bounds: Option<Rect<f64>> = None;
+    for p in &g.0 {
+        let ring = p.exterior();
+        if ring.0.is_empty() {
+            rects.push(Rect::new(Coord::zero(), Coord::zero()));
+            continue;
+        }
+        let rect = ring_rect(ring);
+        bounds = Some(bounds.map_or(rect, |b| {
+            Rect::new(
+                Coord {
+                    x: b.min().x.min(rect.min().x),
+                    y: b.min().y.min(rect.min().y),
+                },
+                Coord {
+                    x: b.max().x.max(rect.max().x),
+                    y: b.max().y.max(rect.max().y),
+                },
+            )
+        }));
+        rects.push(rect);
+    }
+    bounds
+}
+
+fn polygons_within(
+    p: &Polygon<f64>,
+    rp: Rect<f64>,
+    q: &Polygon<f64>,
+    rq: Rect<f64>,
+    distance: f64,
+) -> bool {
     let (pe, qe) = (p.exterior(), q.exterior());
     if pe.0.is_empty() || qe.0.is_empty() {
         // geo answers 0 for an empty polygon.
         return true;
     }
-    let (rp, rq) = (ring_rect(pe), ring_rect(qe));
     let x_separated = rp.max().x < rq.min().x || rq.max().x < rp.min().x;
     let y_separated = rp.max().y < rq.min().y || rq.max().y < rp.min().y;
     if (x_separated || y_separated) && pe.0.len() >= 4 && qe.0.len() >= 4 {
@@ -2991,7 +3065,24 @@ fn polygons_within(p: &Polygon<f64>, q: &Polygon<f64>, distance: f64) -> bool {
         return rings_within(pe, qe, distance);
     }
     if !p.interiors().is_empty() || !q.interiors().is_empty() {
-        return Euclidean.distance(p, q) <= distance;
+        // geo: 0 if they intersect; else, where one exterior starts strictly
+        // inside the other polygon's, between it and that polygon's holes;
+        // else between the exteriors.
+        let starts_inside = |ring: &LineString<f64>, other: &LineString<f64>| {
+            coord_pos_relative_to_ring(other.0[0], ring) == CoordPos::Inside
+        };
+        let near = if !p.interiors().is_empty() && starts_inside(pe, qe) {
+            p.interiors()
+                .iter()
+                .any(|hole| rings_within(qe, hole, distance))
+        } else if !q.interiors().is_empty() && starts_inside(qe, pe) {
+            q.interiors()
+                .iter()
+                .any(|hole| rings_within(pe, hole, distance))
+        } else {
+            rings_within(pe, qe, distance)
+        };
+        return near || p.intersects(q);
     }
     // geo: 0 if they intersect, else the distance between the exteriors.
     rings_within(pe, qe, distance) || exteriors_intersect(p, q)
@@ -3539,12 +3630,18 @@ fn repair_cross_cluster_contacts(
             {
                 continue;
             }
-            let relation = polygons[a].relate(&polygons[b]);
-            let overlap =
-                relation.get(CoordPos::Inside, CoordPos::Inside) == Dimensions::TwoDimensional;
-            let shared_edge = relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary)
-                == Dimensions::OneDimensional;
-            if overlap || shared_edge {
+            let related = || {
+                let relation = polygons[a].relate(&polygons[b]);
+                let overlap =
+                    relation.get(CoordPos::Inside, CoordPos::Inside) == Dimensions::TwoDimensional;
+                let shared_edge = relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary)
+                    == Dimensions::OneDimensional;
+                overlap || shared_edge
+            };
+            let direct = boundaries_apart_contact(&groups[a], &groups[b], ra, rb);
+            #[cfg(test)]
+            contact_stats::count(direct, &related);
+            if direct.unwrap_or_else(related) {
                 let ra = root(&mut parent, a);
                 let rb = root(&mut parent, b);
                 parent[rb] = ra;
@@ -3591,6 +3688,180 @@ fn repair_cross_cluster_contacts(
         output
     } else {
         original
+    }
+}
+
+/// Whether two polygons of different clusters overlap or share an edge, when
+/// that can be read off without their full relation: `Some(true)` where two
+/// boundary segments cross properly, `Some(false)` or `Some(true)` where the
+/// boundaries stay apart (disjoint, or one polygon inside the other), and
+/// `None` where they touch at a point or along a line, which is left to the
+/// relation matrix. Only segments that reach the overlap of the two boxes
+/// `ra` and `rb` can meet.
+fn boundaries_apart_contact(
+    a: &TileRingGroup,
+    b: &TileRingGroup,
+    ra: Rect<f64>,
+    rb: Rect<f64>,
+) -> Option<bool> {
+    type Segment = (TilePoint, TilePoint);
+    thread_local! {
+        static SEGMENTS: std::cell::RefCell<(Vec<Segment>, Vec<Segment>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    let min_x = ra.min().x.max(rb.min().x) as i32;
+    let max_x = ra.max().x.min(rb.max().x) as i32;
+    let min_y = ra.min().y.max(rb.min().y) as i32;
+    let max_y = ra.max().y.min(rb.max().y) as i32;
+    let collect = |g: &TileRingGroup, out: &mut Vec<Segment>| {
+        out.clear();
+        for ring in std::iter::once(&g.exterior).chain(&g.holes) {
+            for pair in ring.windows(2) {
+                let (p, q) = (pair[0], pair[1]);
+                if p.x.max(q.x) >= min_x
+                    && p.x.min(q.x) <= max_x
+                    && p.y.max(q.y) >= min_y
+                    && p.y.min(q.y) <= max_y
+                {
+                    out.push((p, q));
+                }
+            }
+        }
+    };
+    let side = |p: TilePoint, q: TilePoint, r: TilePoint| {
+        let cross = i64::from(q.x - p.x) * i64::from(r.y - p.y)
+            - i64::from(q.y - p.y) * i64::from(r.x - p.x);
+        cross.signum()
+    };
+    let in_box = |(p, q): Segment, r: TilePoint| {
+        r.x >= p.x.min(q.x) && r.x <= p.x.max(q.x) && r.y >= p.y.min(q.y) && r.y <= p.y.max(q.y)
+    };
+    // 2 for a proper crossing, 1 for any other contact, 0 for none.
+    let meet = |s: Segment, t: Segment| {
+        if s.0.x.max(s.1.x) < t.0.x.min(t.1.x)
+            || t.0.x.max(t.1.x) < s.0.x.min(s.1.x)
+            || s.0.y.max(s.1.y) < t.0.y.min(t.1.y)
+            || t.0.y.max(t.1.y) < s.0.y.min(s.1.y)
+        {
+            return 0;
+        }
+        let (d1, d2) = (side(t.0, t.1, s.0), side(t.0, t.1, s.1));
+        let (d3, d4) = (side(s.0, s.1, t.0), side(s.0, s.1, t.1));
+        if d1 * d2 < 0 && d3 * d4 < 0 {
+            2
+        } else {
+            u8::from(
+                (d1 == 0 && in_box(t, s.0))
+                    || (d2 == 0 && in_box(t, s.1))
+                    || (d3 == 0 && in_box(s, t.0))
+                    || (d4 == 0 && in_box(s, t.1)),
+            )
+        }
+    };
+    let touching = SEGMENTS.with_borrow_mut(|(sa, sb)| {
+        collect(a, sa);
+        if sa.is_empty() {
+            return Some(false);
+        }
+        collect(b, sb);
+        let mut touching = false;
+        if sa.len() * sb.len() <= DIRECT_SCAN_PAIRS {
+            for &s in sa.iter() {
+                for &t in sb.iter() {
+                    match meet(s, t) {
+                        2 => return None,
+                        1 => touching = true,
+                        _ => {}
+                    }
+                }
+            }
+            return Some(touching);
+        }
+        // Both lists by their left end; each segment meets the later-starting
+        // ones of the other list that begin before it ends.
+        let left = |s: &Segment| s.0.x.min(s.1.x);
+        sa.sort_unstable_by_key(left);
+        sb.sort_unstable_by_key(left);
+        let (mut i, mut j) = (0, 0);
+        while i < sa.len() && j < sb.len() {
+            let (first, rest, advance_a) = if left(&sa[i]) <= left(&sb[j]) {
+                (sa[i], &sb[j..], true)
+            } else {
+                (sb[j], &sa[i..], false)
+            };
+            let end = first.0.x.max(first.1.x);
+            for &other in rest {
+                if left(&other) > end {
+                    break;
+                }
+                match meet(first, other) {
+                    2 => return None,
+                    1 => touching = true,
+                    _ => {}
+                }
+            }
+            if advance_a {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+        Some(touching)
+    });
+    match touching {
+        // A proper crossing: the interiors overlap around it.
+        None => return Some(true),
+        Some(true) => return None,
+        Some(false) => {}
+    }
+    // Boundaries that never meet: the interiors overlap only if one polygon
+    // holds the other, and then it holds the other's first vertex.
+    let holds = |g: &TileRingGroup, r: Rect<f64>, point: TilePoint| {
+        let (x, y) = (f64::from(point.x), f64::from(point.y));
+        if x < r.min().x || x > r.max().x || y < r.min().y || y > r.max().y {
+            return false;
+        }
+        let mut inside = false;
+        for ring in std::iter::once(&g.exterior).chain(&g.holes) {
+            for pair in ring.windows(2) {
+                let (p, q) = (pair[0], pair[1]);
+                if (p.y > point.y) != (q.y > point.y) {
+                    let turn = side(p, q, point);
+                    if (q.y > p.y) == (turn > 0) {
+                        inside = !inside;
+                    }
+                }
+            }
+        }
+        inside
+    };
+    let (Some(&first_a), Some(&first_b)) = (a.exterior.first(), b.exterior.first()) else {
+        return None;
+    };
+    Some(holds(b, rb, first_a) || holds(a, ra, first_b))
+}
+
+#[cfg(test)]
+mod contact_stats {
+    thread_local! {
+        /// Whether to compare every direct answer with the relation matrix.
+        pub(super) static VERIFY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Pairs answered directly as apart, as in contact, left to the
+        /// matrix, and answered differently from the matrix.
+        pub(super) static COUNTS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+    }
+
+    pub(super) fn count(direct: Option<bool>, related: &dyn Fn() -> bool) {
+        let mut counts = COUNTS.get();
+        match direct {
+            Some(false) => counts[0] += 1,
+            Some(true) => counts[1] += 1,
+            None => counts[2] += 1,
+        }
+        if VERIFY.get() && direct.is_some_and(|d| d != related()) {
+            counts[3] += 1;
+        }
+        COUNTS.set(counts);
     }
 }
 
@@ -3765,6 +4036,133 @@ mod tests {
         assert_eq!(
             repair_cross_cluster_contacts(groups.clone(), &[0, 0, 2]),
             groups
+        );
+    }
+
+    #[test]
+    fn direct_contact_answers_agree_with_the_relation_matrix() {
+        let ring = |points: &[(i32, i32)]| {
+            points
+                .iter()
+                .map(|&(x, y)| TilePoint::new(x, y))
+                .collect::<Vec<_>>()
+        };
+        let square = |x: i32, y: i32, side: i32| TileRingGroup {
+            exterior: ring(&[
+                (x, y),
+                (x + side, y),
+                (x + side, y + side),
+                (x, y + side),
+                (x, y),
+            ]),
+            holes: vec![],
+        };
+        let mut frame = square(0, 0, 100);
+        frame
+            .holes
+            .push(ring(&[(20, 20), (20, 80), (80, 80), (80, 20), (20, 20)]));
+        let diamond = TileRingGroup {
+            exterior: ring(&[(50, -10), (110, 50), (50, 110), (-10, 50), (50, -10)]),
+            holes: vec![],
+        };
+        // An L whose box holds the square in its notch.
+        let corner = TileRingGroup {
+            exterior: ring(&[
+                (0, 0),
+                (100, 0),
+                (100, 10),
+                (10, 10),
+                (10, 100),
+                (0, 100),
+                (0, 0),
+            ]),
+            holes: vec![],
+        };
+        let cases = [
+            (
+                "far apart",
+                square(0, 0, 10),
+                square(50, 50, 10),
+                Some(false),
+            ),
+            ("in the notch", corner, square(40, 40, 20), Some(false)),
+            ("crossing", square(0, 0, 100), diamond, Some(true)),
+            ("inside", square(0, 0, 100), square(40, 40, 20), Some(true)),
+            (
+                "in the hole",
+                frame.clone(),
+                square(40, 40, 20),
+                Some(false),
+            ),
+            ("in the ring", frame.clone(), square(5, 5, 10), Some(true)),
+            (
+                "around the hole",
+                frame.clone(),
+                square(10, 10, 80),
+                Some(true),
+            ),
+            ("shared edge", square(0, 0, 20), square(20, 0, 20), None),
+            ("shared corner", square(0, 0, 20), square(20, 20, 20), None),
+            (
+                "corner on an edge",
+                square(0, 0, 20),
+                square(20, 10, 20),
+                None,
+            ),
+            ("same square", square(0, 0, 20), square(0, 0, 20), None),
+            ("on the hole", frame, square(20, 20, 60), None),
+        ];
+        for (name, a, b, expected) in cases {
+            let polygons = to_polygons(&[a.clone(), b.clone()]).0;
+            let rect = |p: &Polygon<f64>| p.bounding_rect().unwrap();
+            let (ra, rb) = (rect(&polygons[0]), rect(&polygons[1]));
+            let relation = polygons[0].relate(&polygons[1]);
+            let related = relation.get(CoordPos::Inside, CoordPos::Inside)
+                == Dimensions::TwoDimensional
+                || relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary)
+                    == Dimensions::OneDimensional;
+            for direct in [
+                boundaries_apart_contact(&a, &b, ra, rb),
+                boundaries_apart_contact(&b, &a, rb, ra),
+            ] {
+                assert_eq!(direct, expected, "{name}");
+                if let Some(direct) = direct {
+                    assert_eq!(direct, related, "{name}");
+                }
+            }
+        }
+        // Long rings take the sweep over sorted segments: two combs whose
+        // teeth interleave without touching, then shifted until they cross.
+        let comb = |x: i32, y: i32, up: bool| {
+            let mut points = vec![(x, y)];
+            let tip = if up { y + 100 } else { y - 100 };
+            for tooth in 0..80 {
+                let left = x + tooth * 20;
+                points.extend([(left, tip), (left + 5, tip), (left + 5, y)]);
+                points.push((left + 20, y));
+            }
+            let back = if up { y - 5 } else { y + 5 };
+            points.extend([(x + 1600, back), (x, back), (x, y)]);
+            TileRingGroup {
+                exterior: ring(&points),
+                holes: vec![],
+            }
+        };
+        let rect = |g: &TileRingGroup| {
+            to_polygons(std::slice::from_ref(g))
+                .bounding_rect()
+                .unwrap()
+        };
+        let (lower, apart, crossing) =
+            (comb(0, 0, true), comb(10, 110, false), comb(3, 110, false));
+        assert!(lower.exterior.len() * apart.exterior.len() > DIRECT_SCAN_PAIRS);
+        assert_eq!(
+            boundaries_apart_contact(&lower, &apart, rect(&lower), rect(&apart)),
+            Some(false)
+        );
+        assert_eq!(
+            boundaries_apart_contact(&lower, &crossing, rect(&lower), rect(&crossing)),
+            Some(true)
         );
     }
 
@@ -5736,6 +6134,44 @@ pub(super) mod merge_dump {
     }
 }
 
+/// With the `benchmark-profiling` feature and `OTC_SNAP_DUMP=<path>`, every
+/// tile slice the renderer hands to `snap_and_fix` is appended to that file
+/// as one JSON line of coordinate bits, for the offline replay
+/// (`snap_replay` in `jts_buffer`).
+#[cfg(feature = "benchmark-profiling")]
+pub(super) mod snap_dump {
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+
+    static FILE: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
+
+    pub(in crate::omt) fn record(site: &str, input: &geo_types::MultiPolygon<f64>) {
+        let Some(file) = FILE.get_or_init(|| {
+            std::env::var_os("OTC_SNAP_DUMP").map(|p| {
+                Mutex::new(std::io::BufWriter::new(
+                    std::fs::File::create(p).expect("snap dump file"),
+                ))
+            })
+        }) else {
+            return;
+        };
+        let polygons: Vec<Vec<Vec<[u64; 2]>>> = input
+            .0
+            .iter()
+            .map(|polygon| {
+                std::iter::once(polygon.exterior())
+                    .chain(polygon.interiors())
+                    .map(|r| r.0.iter().map(|c| [c.x.to_bits(), c.y.to_bits()]).collect())
+                    .collect()
+            })
+            .collect();
+        let line = serde_json::json!({ "site": site, "polygons": polygons });
+        let mut f = file.lock().unwrap();
+        writeln!(f, "{line}").unwrap();
+        f.flush().unwrap();
+    }
+}
+
 /// Offline replay of dissolve groups dumped with `OTC_MERGE_DUMP`:
 /// `OTC_BENCH_GROUPS=<file> [OTC_BENCH_LAYER=building] cargo test --release
 /// --lib merge_replay -- --ignored --nocapture`.
@@ -5791,6 +6227,33 @@ mod merge_replay {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    #[ignore]
+    fn merge_replay_single_ring_matches_build() {
+        let Some(groups) = groups() else { return };
+        let (mut members, mut applied, mut mismatched) = (0usize, 0usize, 0usize);
+        for (distance, geoms) in &groups {
+            if *distance <= 0. {
+                continue;
+            }
+            for g in geoms {
+                members += 1;
+                for d in [*distance, -*distance] {
+                    let (used, same) = super::super::jts_buffer::single_ring_check(g, d);
+                    applied += usize::from(used);
+                    if !same {
+                        mismatched += 1;
+                        if mismatched <= 3 {
+                            println!("mismatch at distance {d}: {g:?}");
+                        }
+                    }
+                }
+            }
+        }
+        println!("members {members}, fast path {applied}, mismatched {mismatched}");
+        assert_eq!(mismatched, 0);
     }
 
     /// Every pair of members whose boxes come within the distance gets the
@@ -6392,6 +6855,273 @@ mod merge_replay {
             "outputs above the bound before buffering {above_before}, after {above_after}; wrongly skipped {wrong}; worst output/bound {worst_before:.4} and {worst_after:.4}"
         );
         assert_eq!((above_before, above_after, wrong), (0, 0, 0));
+    }
+
+    /// The production dissolve per layer and zoom on one thread: proximity
+    /// alone, then the whole dissolve with the early-out, snapping and the
+    /// area filter, with a digest of the kept rings.
+    #[test]
+    #[ignore]
+    fn merge_replay_layers() {
+        use std::hash::{Hash, Hasher};
+        #[derive(Deserialize)]
+        struct Full {
+            layer: String,
+            zoom: u8,
+            distance: f64,
+            geoms: Vec<Vec<Vec<Vec<[i32; 2]>>>>,
+        }
+        let Ok(path) = std::env::var("OTC_BENCH_GROUPS") else {
+            return;
+        };
+        let only = std::env::var("OTC_BENCH_LAYER").ok();
+        let text = fs::read_to_string(path).unwrap();
+        // OTC_TRACE: 0 the graph build only, 1 tracing (default), 2 tracing
+        // with every traced result compared with the graph build's.
+        let trace_mode: u8 = std::env::var("OTC_TRACE")
+            .ok()
+            .map_or(1, |v| v.parse().unwrap());
+        super::super::jts_buffer::TRACE_MODE.with(|m| m.set(trace_mode));
+        // OTC_CONTACT_VERIFY: compare every direct contact answer with the
+        // relation matrix.
+        contact_stats::VERIFY.set(std::env::var_os("OTC_CONTACT_VERIFY").is_some());
+        contact_stats::COUNTS.set([0; 4]);
+        #[derive(Default)]
+        struct Row {
+            groups: usize,
+            members: usize,
+            clusters: usize,
+            kept: usize,
+            proximity: f64,
+            repair: f64,
+            total: f64,
+        }
+        let mut rows: BTreeMap<(String, u8), Row> = BTreeMap::new();
+        let mut digest = std::collections::hash_map::DefaultHasher::new();
+        for line in text.lines() {
+            let g: Full = serde_json::from_str(line).unwrap();
+            if only.as_ref().is_some_and(|l| *l != g.layer) {
+                continue;
+            }
+            let PolygonMerge::Dissolve {
+                min_area,
+                min_hole_area,
+                distance,
+            } = polygon_merge_policy(&g.layer, g.zoom, 14)
+            else {
+                continue;
+            };
+            assert_eq!(distance, g.distance);
+            let geoms: Vec<MultiPolygon<f64>> = g.geoms.iter().map(|m| to_geo(m)).collect();
+            let row = rows.entry((g.layer.clone(), g.zoom)).or_default();
+            row.groups += 1;
+            row.members += geoms.len();
+            let started = Instant::now();
+            let collected = merge_nearby_collect(&geoms, distance * 16.);
+            row.proximity += started.elapsed().as_secs_f64();
+            drop(collected);
+            let mut originals: Vec<Vec<TileRingGroup>> = g
+                .geoms
+                .iter()
+                .map(|member| {
+                    let ring = |r: &Vec<[i32; 2]>| {
+                        r.iter().map(|p| TilePoint { x: p[0], y: p[1] }).collect()
+                    };
+                    member
+                        .iter()
+                        .map(|rings| TileRingGroup {
+                            exterior: ring(&rings[0]),
+                            holes: rings[1..].iter().map(ring).collect(),
+                        })
+                        .collect()
+                })
+                .collect();
+            let started = Instant::now();
+            DROP_BELOW.with(|d| d.set(min_area * 256.));
+            let clusters = merge_nearby(geoms, distance * 16.);
+            DROP_BELOW.with(|d| d.set(0.));
+            let mut result = Vec::new();
+            let mut cluster_ids = Vec::new();
+            for (cluster_id, (members, merged, jts)) in clusters.into_iter().enumerate() {
+                let rings = if members.len() == 1 {
+                    std::mem::take(&mut originals[members[0]])
+                } else if distance > 0. || jts {
+                    row.clusters += 1;
+                    let envelope = merged
+                        .bounding_rect()
+                        .map_or(0., |r| r.width() * r.height());
+                    if envelope < min_area * 256. {
+                        vec![]
+                    } else {
+                        super::super::jts_buffer::snap_and_fix(&merged)
+                            .map(from_grid_polygons)
+                            .unwrap_or_else(|| from_polygons(merged))
+                    }
+                } else {
+                    row.clusters += 1;
+                    from_polygons(merged)
+                };
+                let merged_cluster = members.len() > 1;
+                let filtered =
+                    filter_tile_polygon_areas(rings, min_area * 256., min_hole_area * 256.);
+                if merged_cluster && !filtered.is_empty() {
+                    row.kept += 1;
+                }
+                if distance > 0. {
+                    cluster_ids.extend(std::iter::repeat_n(cluster_id, filtered.len()));
+                }
+                result.extend(filtered);
+            }
+            let repair_started = Instant::now();
+            if distance > 0. {
+                result = repair_cross_cluster_contacts(result, &cluster_ids);
+            }
+            row.repair += repair_started.elapsed().as_secs_f64();
+            row.total += started.elapsed().as_secs_f64();
+            for group in &result {
+                for ring in std::iter::once(&group.exterior).chain(&group.holes) {
+                    ring.len().hash(&mut digest);
+                    for p in ring {
+                        (p.x, p.y).hash(&mut digest);
+                    }
+                }
+            }
+        }
+        println!("layer zoom groups members merged_clusters kept proximity_s repair_s total_s");
+        let (mut proximity, mut repair, mut total) = (0., 0., 0.);
+        for ((layer, zoom), r) in &rows {
+            println!(
+                "{layer} z{zoom} {} {} {} {} {:.2} {:.2} {:.2}",
+                r.groups, r.members, r.clusters, r.kept, r.proximity, r.repair, r.total
+            );
+            proximity += r.proximity;
+            repair += r.repair;
+            total += r.total;
+        }
+        println!(
+            "all: proximity {proximity:.2}s, repair {repair:.2}s, total {total:.2}s, digest {:016x}",
+            digest.finish()
+        );
+        println!(
+            "contact pairs [apart, in contact, left to relate, mismatches]: {:?}",
+            contact_stats::COUNTS.get()
+        );
+        contact_stats::VERIFY.set(false);
+        println!(
+            "trace mode {trace_mode}: (calls, traced) {:?}, mismatches {}",
+            super::super::jts_buffer::trace_stats(),
+            super::super::jts_buffer::TRACE_MISMATCHES.with(std::cell::Cell::get)
+        );
+        println!(
+            "sites (calls, traced, tracer seconds): buffer {:?}, unbuffer {:?}, union {:?}",
+            super::super::jts_buffer::TRACE_SITES.with(std::cell::Cell::get)[0],
+            super::super::jts_buffer::TRACE_SITES.with(std::cell::Cell::get)[1],
+            super::super::jts_buffer::TRACE_SITES.with(std::cell::Cell::get)[2]
+        );
+        super::super::jts_buffer::TRACE_MODE.with(|m| m.set(1));
+    }
+
+    /// Stage seconds of the positive-distance dissolve as production runs it
+    /// (with the early-out), per layer, cluster size and kept or dropped.
+    #[test]
+    #[ignore]
+    fn merge_replay_stage_table() {
+        #[derive(Deserialize)]
+        struct Full {
+            layer: String,
+            zoom: u8,
+            geoms: Vec<Vec<Vec<Vec<[i32; 2]>>>>,
+        }
+        /// Clusters, vertices, seconds in [curves, buffers, union,
+        /// unbuffer], seconds in the snap.
+        type Row = (usize, usize, [f64; 4], f64);
+        let Ok(path) = std::env::var("OTC_BENCH_GROUPS") else {
+            return;
+        };
+        let text = fs::read_to_string(path).unwrap();
+        // By (layer, bucket, state).
+        let mut rows: BTreeMap<(String, usize, usize), Row> = BTreeMap::new();
+        for line in text.lines() {
+            let g: Full = serde_json::from_str(line).unwrap();
+            let PolygonMerge::Dissolve {
+                min_area,
+                min_hole_area,
+                distance,
+            } = polygon_merge_policy(&g.layer, g.zoom, 14)
+            else {
+                continue;
+            };
+            if distance <= 0. {
+                continue;
+            }
+            let geoms: Vec<MultiPolygon<f64>> = g.geoms.iter().map(|m| to_geo(m)).collect();
+            for (members, ..) in merge_nearby_collect(&geoms, distance * 16.) {
+                if members.len() == 1 {
+                    continue;
+                }
+                let cluster: Vec<MultiPolygon<f64>> =
+                    members.iter().map(|&i| geoms[i].clone()).collect();
+                let vertices: usize = cluster
+                    .iter()
+                    .flat_map(|g| &g.0)
+                    .map(|p| p.exterior().0.len())
+                    .sum();
+                let mut times = [0.; 4];
+                let Some(merged) = super::super::jts_buffer::buffer_union_unbuffer_timed(
+                    &cluster,
+                    distance * 16.,
+                    min_area * 256.,
+                    &mut times,
+                ) else {
+                    continue;
+                };
+                let skipped = times[1] == 0.;
+                let started = Instant::now();
+                let envelope = merged
+                    .bounding_rect()
+                    .map_or(0., |r| r.width() * r.height());
+                let rings = if envelope < min_area * 256. {
+                    vec![]
+                } else {
+                    super::super::jts_buffer::snap_and_fix(&merged)
+                        .map(from_grid_polygons)
+                        .unwrap_or_else(|| from_polygons(merged))
+                };
+                let kept = !filter_tile_polygon_areas(rings, min_area * 256., min_hole_area * 256.)
+                    .is_empty();
+                let snap = started.elapsed().as_secs_f64();
+                let bucket = match members.len() {
+                    2 => 0,
+                    3..=5 => 1,
+                    6..=20 => 2,
+                    21..=100 => 3,
+                    _ => 4,
+                };
+                let state = if skipped { 0 } else { 1 + usize::from(kept) };
+                let row = rows.entry((g.layer.clone(), bucket, state)).or_default();
+                row.0 += 1;
+                row.1 += vertices;
+                for (sum, time) in row.2.iter_mut().zip(times) {
+                    *sum += time;
+                }
+                row.3 += snap;
+            }
+        }
+        println!(
+            "layer members state clusters vertices | curves+bound buffers union unbuffer snap"
+        );
+        for ((layer, bucket, state), (n, v, t, snap)) in &rows {
+            println!(
+                "{layer} {:>6} {:>8} {n:>7} {v:>9} | {:6.2} {:6.2} {:6.2} {:6.2} {:6.2}",
+                ["2", "3-5", "6-20", "21-100", ">100"][*bucket],
+                ["skipped", "dropped", "kept"][*state],
+                t[0],
+                t[1],
+                t[2],
+                t[3],
+                snap
+            );
+        }
     }
 
     /// The proximity clusters' members, without merging them.
