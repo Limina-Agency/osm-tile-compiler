@@ -280,6 +280,56 @@ pub(super) fn single_ring_check(member: &MultiPolygon<f64>, distance: f64) -> (b
     (true, slow.as_ref() == Some(&fast))
 }
 
+/// Segment boxes in the order `MCIndexNoder` meets them here: by least x,
+/// equal ones in input order. The sweeps below visit every pair of segments
+/// whose boxes meet, the earlier one first, as the loops they replace did,
+/// but over one array of boxes rather than through the segments.
+struct Sweep {
+    /// `[min x, max x, min y, max y]`, in sweep order.
+    boxes: Vec<[f64; 4]>,
+    order: Vec<u32>,
+}
+
+impl Sweep {
+    fn new(ends: impl Iterator<Item = (Point, Point)>) -> Self {
+        let unsorted = ends
+            .map(|(a, b)| {
+                [
+                    a[0].min(b[0]),
+                    a[0].max(b[0]),
+                    a[1].min(b[1]),
+                    a[1].max(b[1]),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let mut order = (0..unsorted.len() as u32).collect::<Vec<_>>();
+        order.sort_by(|&i, &j| unsorted[i as usize][0].total_cmp(&unsorted[j as usize][0]));
+        let boxes = order.iter().map(|&i| unsorted[i as usize]).collect();
+        Self { boxes, order }
+    }
+
+    /// `visit(i, j)` for every pair of segments whose boxes are within
+    /// `tolerance` of each other, until it returns false.
+    fn pairs(&self, tolerance: f64, mut visit: impl FnMut(usize, usize) -> bool) {
+        for (position, first) in self.boxes.iter().enumerate() {
+            let max_x = first[1] + tolerance;
+            let (lo_y, hi_y) = (first[2] - tolerance, first[3] + tolerance);
+            for (offset, second) in self.boxes[position + 1..].iter().enumerate() {
+                if second[0] > max_x {
+                    break;
+                }
+                if second[3] < lo_y || second[2] > hi_y {
+                    continue;
+                }
+                let (i, j) = (self.order[position], self.order[position + 1 + offset]);
+                if !visit(i as usize, j as usize) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// `FastNodingValidator.checkValid` on noded substrings: through
 /// `NodingIntersectionFinder`, no two segments may meet inside either one,
 /// and two segments that are not adjacent in one string may share a vertex
@@ -310,35 +360,33 @@ fn noding_valid(noded: &[Noded]) -> Option<bool> {
     if segments.len() > MAX_SEGMENTS {
         return None;
     }
-    let min_x = |s: &Segment| s.a[0].min(s.b[0]);
-    let mut order = (0..segments.len()).collect::<Vec<_>>();
-    order.sort_by(|&i, &j| min_x(&segments[i]).total_cmp(&min_x(&segments[j])));
-    for (position, &i) in order.iter().enumerate() {
-        let s = &segments[i];
-        let max_x = s.a[0].max(s.b[0]);
-        for &j in &order[position + 1..] {
-            let t = &segments[j];
-            if min_x(t) > max_x {
-                break;
-            }
-            // LineIntersector.isInteriorIntersection
-            let interior = intersections(s.a, s.b, t.a, t.b)
-                .iter()
-                .any(|p| (*p != s.a && *p != s.b) || (*p != t.a && *p != t.b));
-            if interior {
-                return Some(false);
-            }
-            if s.string == t.string && s.index.abs_diff(t.index) <= 1 {
-                continue;
-            }
-            for (p, p_end) in [(s.a, s.a_end), (s.b, s.b_end)] {
-                for (q, q_end) in [(t.a, t.a_end), (t.b, t.b_end)] {
-                    if !(p_end && q_end) && p == q {
-                        return Some(false);
-                    }
+    // Segments whose boxes are apart neither intersect nor share a vertex.
+    let mut valid = true;
+    Sweep::new(segments.iter().map(|s| (s.a, s.b))).pairs(0.0, |i, j| {
+        let (s, t) = (&segments[i], &segments[j]);
+        // LineIntersector.isInteriorIntersection
+        let interior = intersections(s.a, s.b, t.a, t.b)
+            .iter()
+            .any(|p| (*p != s.a && *p != s.b) || (*p != t.a && *p != t.b));
+        if interior {
+            valid = false;
+            return false;
+        }
+        if s.string == t.string && s.index.abs_diff(t.index) <= 1 {
+            return true;
+        }
+        for (p, p_end) in [(s.a, s.a_end), (s.b, s.b_end)] {
+            for (q, q_end) in [(t.a, t.a_end), (t.b, t.b_end)] {
+                if !(p_end && q_end) && p == q {
+                    valid = false;
+                    return false;
                 }
             }
         }
+        true
+    });
+    if !valid {
+        return Some(false);
     }
     Some(true)
 }
@@ -646,6 +694,226 @@ pub(super) fn snap_and_fix(input: &MultiPolygon<f64>) -> Option<MultiPolygon<f64
         }
     }
     build(node_snap_round(&curves, PIXEL, false)?, Mode::Overlay)
+}
+
+/// Offline replay of the tile slices dumped with `OTC_SNAP_DUMP`:
+/// `OTC_BENCH_SNAPS=<file> cargo test --release --features
+/// benchmark-profiling --lib snap_replay -- --ignored --nocapture`.
+#[cfg(test)]
+mod snap_replay {
+    use super::*;
+    use std::time::Instant;
+
+    #[derive(serde::Deserialize)]
+    struct Slice {
+        site: String,
+        polygons: Vec<Vec<Vec<[u64; 2]>>>,
+    }
+
+    fn slices() -> Option<Vec<(String, MultiPolygon<f64>)>> {
+        let path = std::env::var("OTC_BENCH_SNAPS").ok()?;
+        let text = std::fs::read_to_string(path).unwrap();
+        let line = |r: &Vec<[u64; 2]>| {
+            LineString(
+                r.iter()
+                    .map(|p| Coord {
+                        x: f64::from_bits(p[0]),
+                        y: f64::from_bits(p[1]),
+                    })
+                    .collect(),
+            )
+        };
+        Some(
+            text.lines()
+                .map(|l| {
+                    let slice: Slice = serde_json::from_str(l).unwrap();
+                    let polygons = slice
+                        .polygons
+                        .iter()
+                        .map(|rings| {
+                            Polygon::new(line(&rings[0]), rings[1..].iter().map(line).collect())
+                        })
+                        .collect();
+                    (slice.site, MultiPolygon(polygons))
+                })
+                .collect(),
+        )
+    }
+
+    fn digest(hash: &mut u64, result: &Option<MultiPolygon<f64>>) {
+        let mut mix = |v: u64| {
+            *hash ^= v;
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        match result {
+            None => mix(1),
+            Some(polygons) => {
+                mix(2 + polygons.0.len() as u64);
+                for polygon in &polygons.0 {
+                    for ring in std::iter::once(polygon.exterior()).chain(polygon.interiors()) {
+                        mix(ring.0.len() as u64);
+                        for c in &ring.0 {
+                            mix(c.x.to_bits());
+                            mix(c.y.to_bits());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Total time and a digest of every result.
+    #[test]
+    #[ignore]
+    fn snap_replay_total() {
+        let Some(slices) = slices() else {
+            return;
+        };
+        let mode = std::env::var("OTC_TRACE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        TRACE_MODE.with(|m| m.set(mode));
+        let started = Instant::now();
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for (_, input) in &slices {
+            digest(&mut hash, &snap_and_fix(input));
+        }
+        println!(
+            "slices {}, total {:.2}s, digest {hash:016x}, mismatches {}",
+            slices.len(),
+            started.elapsed().as_secs_f64(),
+            TRACE_MISMATCHES.with(std::cell::Cell::get)
+        );
+        println!(
+            "trace stats {:?}, sites {:?}",
+            trace_stats(),
+            TRACE_SITES.with(std::cell::Cell::get)
+        );
+    }
+
+    /// Where the time goes, by site and outcome.
+    #[test]
+    #[ignore]
+    fn snap_replay_stages() {
+        let Some(slices) = slices() else {
+            return;
+        };
+        // (site, outcome) -> (slices, vertices, seconds in [pointwise check,
+        // input check, zero buffer, snap rounding, build]).
+        type Row = (usize, usize, [f64; 5]);
+        let mut rows = std::collections::BTreeMap::<(String, &str, usize), Row>::new();
+        for (site, input) in &slices {
+            let vertices: usize = input
+                .0
+                .iter()
+                .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
+                .map(|r| r.0.len())
+                .sum();
+            let mut times = [0.0; 5];
+            let mut lap = Instant::now();
+            let mut mark = |slot: usize, times: &mut [f64; 5]| {
+                times[slot] += lap.elapsed().as_secs_f64();
+                lap = Instant::now();
+            };
+            let round_ring = |ring: &LineString<f64>| {
+                if ring.0.len() < 4 {
+                    return None;
+                }
+                let mut points = Vec::<Point>::with_capacity(ring.0.len());
+                for c in &ring.0 {
+                    let p = [java_round(c.x), java_round(c.y)];
+                    if points.last() != Some(&p) {
+                        points.push(p);
+                    }
+                }
+                (points.len() >= 4).then_some(points)
+            };
+            let line = |ring: Vec<Point>| {
+                LineString::new(
+                    ring.into_iter()
+                        .map(|p| Coord { x: p[0], y: p[1] })
+                        .collect(),
+                )
+            };
+            let pointwise = MultiPolygon(
+                input
+                    .0
+                    .iter()
+                    .filter_map(|p| {
+                        let shell = round_ring(p.exterior())?;
+                        let holes = p
+                            .interiors()
+                            .iter()
+                            .filter_map(round_ring)
+                            .map(line)
+                            .collect();
+                        Some(Polygon::new(line(shell), holes))
+                    })
+                    .collect(),
+            );
+            let pointwise_valid = jts_valid(&pointwise);
+            mark(0, &mut times);
+            let outcome = if pointwise_valid {
+                "pointwise"
+            } else {
+                let input_valid = jts_valid(input);
+                mark(1, &mut times);
+                let repaired;
+                let source = if input_valid {
+                    Some(input)
+                } else {
+                    repaired = buffer(input, 0.0);
+                    repaired.as_ref()
+                };
+                mark(2, &mut times);
+                let result = source.and_then(|source| {
+                    let mut curves = Vec::new();
+                    for polygon in &source.0 {
+                        let rings = std::iter::once((polygon.exterior(), true))
+                            .chain(polygon.interiors().iter().map(|ring| (ring, false)));
+                        for (ring, shell) in rings {
+                            let points = clean(ring);
+                            if points.len() >= 4 {
+                                curves.push(area_curve(points, shell));
+                            }
+                        }
+                    }
+                    let noded = node_snap_round(&curves, PIXEL, false);
+                    mark(3, &mut times);
+                    let built = build(noded?, Mode::Overlay);
+                    mark(4, &mut times);
+                    built
+                });
+                match (input_valid, result.is_some()) {
+                    (true, true) => "reduced",
+                    (false, true) => "repaired+reduced",
+                    (_, false) => "undecided",
+                }
+            };
+            let bucket = match vertices {
+                0..=50 => 50,
+                51..=200 => 200,
+                201..=1000 => 1000,
+                _ => usize::MAX,
+            };
+            let row = rows.entry((site.clone(), outcome, bucket)).or_default();
+            row.0 += 1;
+            row.1 += vertices;
+            for (sum, time) in row.2.iter_mut().zip(times) {
+                *sum += time;
+            }
+        }
+        println!(
+            "site outcome slices vertices | pointwise input_check zero_buffer snap_round build"
+        );
+        for ((site, outcome, bucket), (n, v, t)) in &rows {
+            println!(
+                "{site} {outcome} <={bucket} {n} {v} | {:.2} {:.2} {:.2} {:.2} {:.2}",
+                t[0], t[1], t[2], t[3], t[4]
+            );
+        }
+    }
 }
 
 /// JTS `Geometry.isValid` for the polygons `snap_and_fix` checks. The geo
@@ -1949,33 +2217,24 @@ fn node_float(curves: &[Curve]) -> Option<Vec<Noded>> {
         return None;
     }
     let mut nodes = vec![Vec::<Point>::new(); segments.len()];
-    let min_x = |s: &Segment| s.a[0].min(s.b[0]);
-    let mut order = (0..segments.len()).collect::<Vec<_>>();
-    order.sort_by(|&i, &j| min_x(&segments[i]).total_cmp(&min_x(&segments[j])));
-    for (position, &i) in order.iter().enumerate() {
-        let s = &segments[i];
-        let max_x = s.a[0].max(s.b[0]);
-        for &j in &order[position + 1..] {
-            let t = &segments[j];
-            if min_x(t) > max_x {
-                break;
-            }
-            let found = intersections(s.a, s.b, t.a, t.b);
-            if found.is_empty() {
-                continue;
-            }
-            // IntersectionAdder.isTrivialIntersection
-            if found.len() == 1 && s.curve == t.curve {
-                let (lo, hi) = (s.index.min(t.index), s.index.max(t.index));
-                let last = curve_len[s.curve] - 1;
-                if hi - lo == 1 || (lo == 0 && hi == last) {
-                    continue;
-                }
-            }
-            nodes[i].extend_from_slice(&found);
-            nodes[j].extend_from_slice(&found);
+    Sweep::new(segments.iter().map(|s| (s.a, s.b))).pairs(0.0, |i, j| {
+        let (s, t) = (&segments[i], &segments[j]);
+        let found = intersections(s.a, s.b, t.a, t.b);
+        if found.is_empty() {
+            return true;
         }
-    }
+        // IntersectionAdder.isTrivialIntersection
+        if found.len() == 1 && s.curve == t.curve {
+            let (lo, hi) = (s.index.min(t.index), s.index.max(t.index));
+            let last = curve_len[s.curve] - 1;
+            if hi - lo == 1 || (lo == 0 && hi == last) {
+                return true;
+            }
+        }
+        nodes[i].extend_from_slice(&found);
+        nodes[j].extend_from_slice(&found);
+        true
+    });
     let mut output = Vec::with_capacity(curves.len());
     for (c, curve) in curves.iter().enumerate() {
         let n = curve_len[c];
@@ -2144,51 +2403,48 @@ fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> Option<Vec<
     const NEARNESS: f64 = 1.0 / 100.0;
     let mut nodes = vec![Vec::<Point>::new(); segments.len()];
     let mut pixels = Vec::<Point>::new();
-    let min_x = |s: &Segment| {
-        let (a, b) = ends(s);
-        a[0].min(b[0])
-    };
-    let mut order = (0..segments.len()).collect::<Vec<_>>();
-    order.sort_by(|&i, &j| min_x(&segments[i]).total_cmp(&min_x(&segments[j])));
-    for (position, &i) in order.iter().enumerate() {
+    Sweep::new(segments.iter().map(ends)).pairs(NEARNESS, |i, j| {
         let (p0, p1) = ends(&segments[i]);
-        let max_x = p0[0].max(p1[0]) + NEARNESS;
-        let (lo_y, hi_y) = (p0[1].min(p1[1]) - NEARNESS, p0[1].max(p1[1]) + NEARNESS);
-        for &j in &order[position + 1..] {
-            if min_x(&segments[j]) > max_x {
-                break;
-            }
-            let (q0, q1) = ends(&segments[j]);
-            if q0[1].max(q1[1]) < lo_y || q0[1].min(q1[1]) > hi_y {
-                continue;
-            }
-            let found = intersections(p0, p1, q0, q1);
-            let interior = found
-                .iter()
-                .any(|p| (*p != p0 && *p != p1) || (*p != q0 && *p != q1));
-            if !found.is_empty() && interior {
-                pixels.extend_from_slice(&found);
-                nodes[i].extend_from_slice(&found);
-                nodes[j].extend_from_slice(&found);
-                continue;
-            }
-            // processNearVertex
-            let mut near =
-                |p: Point, target: usize, a: Point, b: Point, nodes: &mut Vec<Vec<Point>>| {
-                    if distance(p, a) < NEARNESS || distance(p, b) < NEARNESS {
-                        return;
-                    }
-                    if point_to_segment(p, a, b) < NEARNESS {
-                        pixels.push(p);
-                        nodes[target].push(p);
-                    }
-                };
-            near(p0, j, q0, q1, &mut nodes);
-            near(p1, j, q0, q1, &mut nodes);
-            near(q0, i, p0, p1, &mut nodes);
-            near(q1, i, p0, p1, &mut nodes);
+        let (q0, q1) = ends(&segments[j]);
+        let found = intersections(p0, p1, q0, q1);
+        let interior = found
+            .iter()
+            .any(|p| (*p != p0 && *p != p1) || (*p != q0 && *p != q1));
+        if !found.is_empty() && interior {
+            pixels.extend_from_slice(&found);
+            nodes[i].extend_from_slice(&found);
+            nodes[j].extend_from_slice(&found);
+            return true;
         }
-    }
+        // processNearVertex: a vertex near the other segment but not near
+        // its ends. `point_to_segment` is the distance to an end unless the
+        // vertex projects inside the segment, and an end is either near,
+        // which rules the vertex out, or not, which does too: only the
+        // perpendicular distance can add a node, and the ends are measured
+        // only then.
+        let mut near = |p: Point, target: usize, a: Point, b: Point| {
+            if a == b {
+                return;
+            }
+            let len2 = (b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]);
+            let r = ((p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1])) / len2;
+            if r <= 0.0 || r >= 1.0 {
+                return;
+            }
+            let s = ((a[1] - p[1]) * (b[0] - a[0]) - (a[0] - p[0]) * (b[1] - a[1])) / len2;
+            if s.abs() * len2.sqrt() < NEARNESS
+                && !(distance(p, a) < NEARNESS || distance(p, b) < NEARNESS)
+            {
+                pixels.push(p);
+                nodes[target].push(p);
+            }
+        };
+        near(p0, j, q0, q1);
+        near(p1, j, q0, q1);
+        near(q0, i, p0, p1);
+        near(q1, i, p0, p1);
+        true
+    });
     let round = |p: Point| p.map(java_round);
     // HotPixelIndex: a pixel added more than once, or for an intersection,
     // is a node.
@@ -2258,6 +2514,7 @@ fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> Option<Vec<
                     through.push(pixel);
                 }
             }
+
             let from = current?;
             through.sort_by(|p, q| along(from, r1, *p, *q));
             through.dedup();
