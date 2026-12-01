@@ -4,7 +4,9 @@
 //! Country-dependent GB/IE inferred networks and junction way preprocessing
 //! require supplied context; `_junction_highway` carries the latter.
 use super::java_hashmap::{grouping_by_long_order, hash_set_long_order};
-use super::types::{Feature, Source, SourceKind, TOP, add_names, parse_number, parse_profile_long};
+use super::types::{
+    Feature, Source, SourceKind, TOP, Tags, add_names, parse_number, parse_profile_long,
+};
 use geo_types::{Coord, Geometry};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -143,7 +145,7 @@ fn network(network: &str, reference: &str) -> Option<(&'static str, u8)> {
         _ => return None,
     })
 }
-fn relations(source: &Source) -> Vec<&BTreeMap<String, String>> {
+fn relations(source: &Source) -> Vec<&Tags> {
     let mut result = source
         .relations
         .iter()
@@ -173,7 +175,7 @@ fn relations(source: &Source) -> Vec<&BTreeMap<String, String>> {
     result.dedup();
     result
 }
-fn road_zoom(source: &Source, class: &str, relations: &[&BTreeMap<String, String>]) -> u8 {
+fn road_zoom(source: &Source, class: &str, relations: &[&Tags]) -> u8 {
     let base = class.trim_end_matches("_construction");
     let rank = relations
         .iter()
@@ -676,7 +678,7 @@ fn road_name(
     source: &Source,
     class: &str,
     road_min: u8,
-    relations: &[&BTreeMap<String, String>],
+    relations: &[&Tags],
     out: &mut Vec<Feature>,
 ) {
     let first = relations.iter().find(|r| {
@@ -1304,7 +1306,8 @@ mod tests {
                 ("man_made".into(), "pier".into()),
                 ("name".into(), "Wypożyczalnia kajaków".into()),
                 ("name:en".into(), "Kayak rentals".into()),
-            ]),
+            ])
+            .into(),
             geometry: geo_types::LineString::from(vec![(19.0, 50.0), (19.001, 50.001)]).into(),
             relations: vec![],
         };
@@ -1351,7 +1354,8 @@ mod tests {
                 tags: BTreeMap::from([
                     ("highway".into(), "steps".into()),
                     ("level".into(), raw.into()),
-                ]),
+                ])
+                .into(),
                 geometry: geo_types::LineString::from(vec![(19.0, 50.0), (19.001, 50.001)]).into(),
                 relations: vec![],
             };
@@ -1381,7 +1385,8 @@ mod tests {
                 ("incline".into(), "down".into()),
                 ("indoor".into(), "yes".into()),
                 ("layer".into(), "-1.5".into()),
-            ]),
+            ])
+            .into(),
             geometry: geo_types::LineString::from(vec![(19.0, 50.0), (19.001, 50.001)]).into(),
             relations: vec![],
         };
@@ -1409,7 +1414,8 @@ mod tests {
                 ("access".into(), "no".into()),
                 ("oneway".into(), "yes".into()),
                 ("surface".into(), "asphalt".into()),
-            ]),
+            ])
+            .into(),
             geometry: geo_types::LineString::from(vec![(19.0, 50.0), (19.001, 50.001)]).into(),
             relations: vec![],
         };
@@ -1452,7 +1458,8 @@ mod tests {
                     ("highway".into(), highway.into()),
                     ("name".into(), name.into()),
                     ("public_transport".into(), "platform".into()),
-                ]),
+                ])
+                .into(),
                 geometry: geo_types::LineString::from(vec![a, b]).into(),
                 relations: vec![],
             };
@@ -1487,9 +1494,10 @@ mod tests {
                 ("highway".into(), "primary".into()),
                 ("name".into(), "Józefa Piłsudskiego".into()),
                 ("ref".into(), "28".into()),
-            ]),
+            ])
+            .into(),
             geometry: geo_types::LineString::from(vec![(20.0, 49.5), (20.001, 49.5)]).into(),
-            relations: vec![route("101"), route("102")],
+            relations: vec![route("101").into(), route("102").into()],
         };
         let mut features = Vec::new();
         process(&source, &mut features);
@@ -1524,11 +1532,12 @@ mod tests {
             tags: BTreeMap::from([
                 ("highway".into(), "path".into()),
                 ("name".into(), "Ścieżka".into()),
-            ]),
+            ])
+            .into(),
             geometry: geo_types::LineString::from(vec![(17.0, 54.0), (17.001, 54.0)]).into(),
             relations: vec![
-                route("1", "PM-1521y", "Szlak Doliny Brdy"),
-                route("2", "SŁ-162s", "Szlak Doliny Wieprzy i Studnicy"),
+                route("1", "PM-1521y", "Szlak Doliny Brdy").into(),
+                route("2", "SŁ-162s", "Szlak Doliny Wieprzy i Studnicy").into(),
             ],
         };
         let mut features = Vec::new();
@@ -1554,7 +1563,8 @@ mod tests {
             tags: BTreeMap::from([
                 ("highway".into(), "trunk".into()),
                 ("ref".into(), "7".into()),
-            ]),
+            ])
+            .into(),
             geometry: geo_types::LineString::from(vec![
                 (19.6930528, 49.475238),
                 (19.6930734, 49.4753662),
@@ -1569,11 +1579,14 @@ mod tests {
                 (19.6937763, 49.4795105),
             ])
             .into(),
-            relations: vec![BTreeMap::from([
-                ("route".into(), "road".into()),
-                ("network".into(), "e-road".into()),
-                ("ref".into(), "E 77".into()),
-            ])],
+            relations: vec![
+                BTreeMap::from([
+                    ("route".into(), "road".into()),
+                    ("network".into(), "e-road".into()),
+                    ("ref".into(), "E 77".into()),
+                ])
+                .into(),
+            ],
         };
         assert!(world_length(&source) > 500.0 / 40_075_016.685_578_49);
         assert!(world_length(&source) < TRUNK_Z0_UPGRADE_LENGTH);
@@ -1612,21 +1625,24 @@ mod tests {
             osm_id: 139_225_043,
             kind: SourceKind::Way,
             source_layer: String::new(),
-            tags: BTreeMap::new(),
+            tags: BTreeMap::new().into(),
             geometry: geo_types::LineString::from(vec![(19., 50.), (20., 50.)]).into(),
-            relations: vec![relation("2", Some("POL"))],
+            relations: vec![relation("2", Some("POL")).into()],
         };
         let mut features = Vec::new();
         process(&source, &mut features);
         assert_eq!(features[0].id, 1_392_250_430);
 
-        source.relations = vec![relation("2", None)];
+        source.relations = vec![relation("2", None).into()];
         features.clear();
         process(&source, &mut features);
         assert_eq!(features[0].id, source.id);
 
         // Match the Java loop's running minimum, including relation order.
-        source.relations = vec![relation("4", Some("POL")), relation("2", None)];
+        source.relations = vec![
+            relation("4", Some("POL")).into(),
+            relation("2", None).into(),
+        ];
         features.clear();
         process(&source, &mut features);
         assert_eq!(features[0].id, source.id);
@@ -1654,9 +1670,9 @@ mod tests {
                 osm_id: id as i64,
                 kind: SourceKind::Way,
                 source_layer: "osm".into(),
-                tags: BTreeMap::new(),
+                tags: BTreeMap::new().into(),
                 geometry: geo_types::LineString::from(points).into(),
-                relations,
+                relations: relations.into_iter().map(Into::into).collect(),
             };
         // AAA is west of lon 20 and BBB east of it; the shared way runs north.
         let ways = [
@@ -1742,7 +1758,7 @@ mod tests {
             osm_id: 753058771,
             kind: SourceKind::Way,
             source_layer: "osm".into(),
-            tags: BTreeMap::from([("man_made".into(), "bridge".into())]),
+            tags: BTreeMap::from([("man_made".into(), "bridge".into())]).into(),
             geometry: geo_types::LineString::from(vec![
                 (19., 50.),
                 (19.001, 50.),
@@ -1776,7 +1792,8 @@ mod tests {
                 ("name".into(), "Main".into()),
                 ("bridge".into(), "yes".into()),
                 ("oneway".into(), "-1".into()),
-            ]),
+            ])
+            .into(),
             geometry: geo_types::Geometry::LineString(geo_types::LineString::from(vec![
                 (19.0, 50.0),
                 (19.1, 50.1),
@@ -1806,7 +1823,7 @@ mod tests {
             osm_id: 1,
             kind: SourceKind::Way,
             source_layer: "osm".into(),
-            tags: BTreeMap::new(),
+            tags: BTreeMap::new().into(),
             geometry: geo_types::Geometry::LineString(geo_types::LineString::from(vec![
                 (0.0, 0.0),
                 (1.0, 1.0),
@@ -1911,7 +1928,8 @@ mod tests {
                 ("_junction_highway".into(), "motorway".into()),
                 ("ref".into(), "5".into()),
                 ("layer".into(), "2".into()),
-            ]),
+            ])
+            .into(),
             geometry: geo_types::Point::new(13.4, 52.5).into(),
             relations: vec![],
         };
