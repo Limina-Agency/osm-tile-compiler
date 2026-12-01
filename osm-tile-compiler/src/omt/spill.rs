@@ -150,6 +150,8 @@ impl<W: Write> RunWriter<W> {
             return Err("OMT record exceeds bounded frame limit".into());
         }
         let record_payload = payload;
+        #[cfg(feature = "benchmark-profiling")]
+        payload_dump::record(key.tile_id, record_payload);
         let lengths = self.streams.each_ref().map(Vec::len);
         let [keys, sequences, payload @ ..] = &mut self.streams;
         if let Err(error) = split_payload(record_payload, payload) {
@@ -233,6 +235,43 @@ impl<W: Write> RunWriter<W> {
     pub(super) fn into_inner(mut self) -> W {
         self.write_block().unwrap();
         self.out
+    }
+}
+
+/// With the `benchmark-profiling` feature and `OTC_PAYLOAD_DUMP=<path>`, the
+/// first two million record payloads written to runs are appended to that
+/// file, each as its tile ID and length (`u64`, `u32`, little-endian) and its
+/// bytes, for the codec replay (`codec_replay` in `record_codec`).
+#[cfg(feature = "benchmark-profiling")]
+mod payload_dump {
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+
+    type Dump = Mutex<(std::io::BufWriter<std::fs::File>, usize)>;
+    static FILE: OnceLock<Option<Dump>> = OnceLock::new();
+
+    pub(super) fn record(tile_id: u64, payload: &[u8]) {
+        let Some(file) = FILE.get_or_init(|| {
+            std::env::var_os("OTC_PAYLOAD_DUMP").map(|p| {
+                let file = std::fs::File::create(p).expect("payload dump file");
+                Mutex::new((std::io::BufWriter::new(file), 0))
+            })
+        }) else {
+            return;
+        };
+        let mut dump = file.lock().unwrap();
+        if dump.1 >= 2_000_000 {
+            return;
+        }
+        dump.1 += 1;
+        dump.0.write_all(&tile_id.to_le_bytes()).unwrap();
+        dump.0
+            .write_all(&(payload.len() as u32).to_le_bytes())
+            .unwrap();
+        dump.0.write_all(payload).unwrap();
+        if dump.1 == 2_000_000 {
+            dump.0.flush().unwrap();
+        }
     }
 }
 
