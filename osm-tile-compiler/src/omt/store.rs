@@ -120,6 +120,14 @@ impl IntoIterator for AttrMap {
     }
 }
 
+impl AttrMap {
+    /// The map of `entries`, which are in strictly increasing key order.
+    pub(super) fn from_sorted(entries: Vec<(AttrKey, AttrValue)>) -> Self {
+        debug_assert!(entries.is_sorted_by(|a, b| a.0 < b.0));
+        Self(entries)
+    }
+}
+
 impl FromIterator<(AttrKey, AttrValue)> for AttrMap {
     /// As `BTreeMap` collects: sorted by key, the last value of a repeated
     /// key kept.
@@ -515,7 +523,57 @@ impl EncodedRecord {
 /// The size of a record as a frame: a magic byte, the header length, the
 /// header, then the payload.
 pub(super) fn frame_bytes(key: &SortKey, payload: usize) -> usize {
-    2 + Header::of(key, payload).len + payload
+    // The lengths of the fields `Header::of` writes, without writing them.
+    let varint = |value: u64| (64 - (value | 1).leading_zeros() as usize).div_ceil(7);
+    let layer = match &key.layer {
+        Layer::Known(_) => 1,
+        Layer::Other(name) => 1 + varint(name.len() as u64) + name.len(),
+    };
+    2 + varint(payload as u64)
+        + varint(key.tile_id)
+        + layer
+        + varint(zigzag(key.sort_key))
+        + varint(key.id)
+        + varint(key.seq.source)
+        + varint(u64::from(key.seq.feature))
+        + varint(u64::from(key.seq.record))
+        + payload
+}
+#[test]
+fn frame_bytes_is_the_header_and_payload_length() {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut random = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        // Every magnitude, so that every varint length occurs.
+        state >> (state % 64)
+    };
+    for case in 0..20_000 {
+        let layer = match case % 3 {
+            0 => Layer::Known((random() % 16) as u8),
+            _ => Layer::Other(
+                "x".repeat((random() % (MAX_LAYER_BYTES as u64 + 1)) as usize)
+                    .into(),
+            ),
+        };
+        let key = SortKey {
+            tile_id: random(),
+            layer,
+            sort_key: random() as i64,
+            id: random(),
+            seq: Seq {
+                source: random(),
+                feature: random() as u32,
+                record: random() as u32,
+            },
+        };
+        let payload = (random() % (MAX_RECORD_BYTES as u64 + 1)) as usize;
+        assert_eq!(
+            frame_bytes(&key, payload),
+            2 + Header::of(&key, payload).len + payload
+        );
+    }
 }
 impl Header {
     fn of(key: &SortKey, payload: usize) -> Self {
@@ -794,7 +852,8 @@ impl SortEntry {
 
 impl Sorter {
     pub(super) fn add(&mut self, record: EncodedRecord) -> Result<(), String> {
-        let bytes = record.frame_bytes();
+        let header = record.header();
+        let bytes = 2 + header.len + record.payload.len();
         if self.frames.len().saturating_add(bytes) > self.budget && !self.entries.is_empty() {
             self.spill()?;
         }
@@ -806,7 +865,6 @@ impl Sorter {
         }
         let offset = u32::try_from(self.frames.len())
             .map_err(|_| "OMT sort buffer exceeds 4 GiB".to_string())?;
-        let header = record.header();
         self.frames.push(header.len as u8);
         self.frames.extend_from_slice(&header.bytes[..header.len]);
         self.frames.extend_from_slice(&record.payload);
