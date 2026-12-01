@@ -4355,7 +4355,7 @@ mod tests {
             osm_id: 833626865,
             kind: super::super::types::SourceKind::Way,
             source_layer: "osm".into(),
-            tags: BTreeMap::from([("natural".into(), "water".into())]),
+            tags: BTreeMap::from([("natural".into(), "water".into())]).into(),
             geometry: Geometry::Polygon(Polygon::new(LineString::from(coordinates), vec![])),
             relations: vec![],
         };
@@ -5651,7 +5651,7 @@ mod tests {
             osm_id: 1,
             kind: SourceKind::Node,
             source_layer: "osm".into(),
-            tags: BTreeMap::new(),
+            tags: BTreeMap::new().into(),
             geometry: geometry.clone(),
             relations: vec![],
         };

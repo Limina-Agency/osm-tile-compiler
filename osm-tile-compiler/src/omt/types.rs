@@ -3,7 +3,115 @@ use geo_types::{Coord, Geometry, MultiLineString};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub type Tags = BTreeMap<String, String>;
+/// An element's tags by key. Every layer asks every element for dozens of
+/// keys and nearly all of them are absent, so `present` keeps one bit per
+/// key held, chosen by a hash of the key: a lookup whose bit is clear is
+/// answered without comparing a string. Everything else is the map's.
+#[derive(Debug, Clone, Default)]
+pub struct Tags {
+    map: BTreeMap<String, String>,
+    /// A superset of the bits of the keys in `map`.
+    present: u64,
+}
+
+impl Tags {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The filter bit of `key`. With a literal key this folds to a constant.
+    #[inline(always)]
+    fn bit(key: &str) -> u64 {
+        let bytes = key.as_bytes();
+        let Some((&first, &last)) = bytes.first().zip(bytes.last()) else {
+            return 1;
+        };
+        let hash = (bytes.len() as u32)
+            .wrapping_mul(0x9e37_79b1)
+            .wrapping_add(u32::from(first).wrapping_mul(0x85eb_ca6b))
+            .wrapping_add(u32::from(last).wrapping_mul(0xc2b2_ae35))
+            .wrapping_add(u32::from(bytes[bytes.len() / 2]).wrapping_mul(0x27d4_eb2f));
+        1 << (hash >> 26)
+    }
+
+    #[inline(always)]
+    pub fn get(&self, key: &str) -> Option<&String> {
+        if self.present & Self::bit(key) == 0 {
+            return None;
+        }
+        self.map.get(key)
+    }
+
+    #[inline(always)]
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.present & Self::bit(key) != 0 && self.map.contains_key(key)
+    }
+
+    pub fn insert(&mut self, key: String, value: String) -> Option<String> {
+        self.present |= Self::bit(&key);
+        self.map.insert(key, value)
+    }
+
+    /// Leaves the key's bit set: the filter only has to hold every key that
+    /// is present.
+    pub fn remove(&mut self, key: &str) -> Option<String> {
+        self.map.remove(key)
+    }
+}
+
+impl std::ops::Deref for Tags {
+    type Target = BTreeMap<String, String>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl PartialEq for Tags {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+
+impl From<BTreeMap<String, String>> for Tags {
+    fn from(map: BTreeMap<String, String>) -> Self {
+        let present = map.keys().fold(0, |bits, key| bits | Self::bit(key));
+        Self { map, present }
+    }
+}
+
+impl FromIterator<(String, String)> for Tags {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
+        iter.into_iter().collect::<BTreeMap<_, _>>().into()
+    }
+}
+
+impl<const N: usize> From<[(String, String); N]> for Tags {
+    fn from(pairs: [(String, String); N]) -> Self {
+        BTreeMap::from(pairs).into()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Tags {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        BTreeMap::deserialize(deserializer).map(Into::into)
+    }
+}
+
+impl<'a> IntoIterator for &'a Tags {
+    type Item = (&'a String, &'a String);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, String>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
+
+impl IntoIterator for Tags {
+    type Item = (String, String);
+    type IntoIter = std::collections::btree_map::IntoIter<String, String>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.into_iter()
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
     Node,
@@ -22,9 +130,11 @@ pub struct Source {
     pub relations: Vec<Tags>,
 }
 impl Source {
+    #[inline(always)]
     pub fn tag(&self, key: &str) -> &str {
         self.tags.get(key).map(String::as_str).unwrap_or("")
     }
+    #[inline(always)]
     pub fn has(&self, key: &str) -> bool {
         self.tags.contains_key(key)
     }
@@ -350,6 +460,44 @@ pub fn add_names(source: &Source, feature: &mut Feature) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tags_answer_like_the_map_they_hold() {
+        // Enough keys that many share a filter bit, with the shapes the
+        // hash looks at (length, first, middle and last byte) all varied.
+        let keys: Vec<String> = (0..400)
+            .map(|i| match i % 4 {
+                0 => format!("k{i}"),
+                1 => format!("name:{}", i * 7),
+                2 => "x".repeat(i % 37),
+                _ => format!("{i}:lanes:forward"),
+            })
+            .collect();
+        let mut map = BTreeMap::new();
+        let mut inserted = Tags::new();
+        for (i, key) in keys.iter().enumerate().filter(|(i, _)| i % 3 != 0) {
+            map.insert(key.clone(), i.to_string());
+            inserted.insert(key.clone(), i.to_string());
+        }
+        let converted = Tags::from(map.clone());
+        let collected: Tags = map.clone().into_iter().collect();
+        for tags in [&inserted, &converted, &collected] {
+            for key in &keys {
+                assert_eq!(tags.get(key), map.get(key), "{key:?}");
+                assert_eq!(tags.contains_key(key), map.contains_key(key), "{key:?}");
+            }
+        }
+        assert_eq!(inserted, converted);
+
+        let mut removed = inserted.clone();
+        for key in keys.iter().step_by(2) {
+            assert_eq!(removed.remove(key), map.remove(key), "{key:?}");
+        }
+        for key in &keys {
+            assert_eq!(removed.get(key), map.get(key), "{key:?}");
+        }
+        assert_eq!(removed, Tags::from(map));
+    }
 
     #[test]
     fn parse_profile_double_matches_planetiler() {

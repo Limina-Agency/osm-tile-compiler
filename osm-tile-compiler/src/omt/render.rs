@@ -2073,7 +2073,7 @@ mod tests {
             osm_id: 331922,
             kind: super::super::types::SourceKind::Supplement,
             source_layer: "ne_110m_ocean".into(),
-            tags: BTreeMap::new(),
+            tags: BTreeMap::new().into(),
             geometry: geometry.try_into().unwrap(),
             relations: vec![],
         };
@@ -2246,7 +2246,7 @@ mod tests {
             osm_id: 753058966,
             kind: super::super::types::SourceKind::Way,
             source_layer: "osm".into(),
-            tags: BTreeMap::from([("landuse".into(), "farmland".into())]),
+            tags: BTreeMap::from([("landuse".into(), "farmland".into())]).into(),
             geometry: Geometry::Polygon(Polygon::new(LineString::from(points), vec![])),
             relations: vec![],
         };
@@ -2304,7 +2304,7 @@ mod tests {
             osm_id: 780650215,
             kind: super::super::types::SourceKind::Way,
             source_layer: "osm".into(),
-            tags: BTreeMap::from([("landuse".into(), "farmland".into())]),
+            tags: BTreeMap::from([("landuse".into(), "farmland".into())]).into(),
             geometry: Geometry::Polygon(Polygon::new(LineString::from(points), vec![])),
             relations: vec![],
         };
@@ -2362,7 +2362,7 @@ mod tests {
             osm_id: 1375094601,
             kind: super::super::types::SourceKind::Way,
             source_layer: "osm".into(),
-            tags: BTreeMap::from([("landuse".into(), "farmland".into())]),
+            tags: BTreeMap::from([("landuse".into(), "farmland".into())]).into(),
             geometry: Geometry::Polygon(Polygon::new(LineString::from(points), vec![])),
             relations: vec![],
         };
@@ -2420,7 +2420,7 @@ mod tests {
             osm_id: 833626865,
             kind: super::super::types::SourceKind::Way,
             source_layer: "osm".into(),
-            tags: BTreeMap::from([("natural".into(), "water".into())]),
+            tags: BTreeMap::from([("natural".into(), "water".into())]).into(),
             geometry: Geometry::Polygon(Polygon::new(LineString::from(points), vec![])),
             relations: vec![],
         };
@@ -2648,7 +2648,7 @@ mod tests {
             osm_id: 423711810,
             kind: super::super::types::SourceKind::Way,
             source_layer: String::new(),
-            tags: BTreeMap::new(),
+            tags: BTreeMap::new().into(),
             geometry: geometry.clone(),
             relations: vec![],
         };
@@ -2923,7 +2923,7 @@ mod tests {
                 osm_id: (id / 10) as i64,
                 kind: super::super::types::SourceKind::Node,
                 source_layer: String::new(),
-                tags: BTreeMap::new(),
+                tags: BTreeMap::new().into(),
                 geometry: geometry.clone(),
                 relations: vec![],
             };
@@ -2984,7 +2984,7 @@ mod tests {
             osm_id: 217375755,
             kind: super::super::types::SourceKind::Way,
             source_layer: "osm".into(),
-            tags: BTreeMap::new(),
+            tags: BTreeMap::new().into(),
             geometry: geometry.clone(),
             relations: vec![],
         };
@@ -3064,7 +3064,7 @@ mod tests {
             osm_id: 1512258402,
             kind: super::super::types::SourceKind::Way,
             source_layer: "osm".into(),
-            tags: BTreeMap::from([("landuse".into(), "grass".into())]),
+            tags: BTreeMap::from([("landuse".into(), "grass".into())]).into(),
             geometry,
             relations: vec![],
         };
@@ -3178,7 +3178,7 @@ mod tests {
             osm_id: 288999590,
             kind: super::super::types::SourceKind::Way,
             source_layer: "osm".into(),
-            tags: BTreeMap::from([("natural".into(), "wood".into())]),
+            tags: BTreeMap::from([("natural".into(), "wood".into())]).into(),
             geometry,
             relations: vec![],
         };
@@ -3286,7 +3286,7 @@ mod tests {
             osm_id: 1529655825,
             kind: super::super::types::SourceKind::Way,
             source_layer: "osm".into(),
-            tags: BTreeMap::from([("landuse".into(), "farmland".into())]),
+            tags: BTreeMap::from([("landuse".into(), "farmland".into())]).into(),
             geometry,
             relations: vec![],
         };
@@ -3487,7 +3487,7 @@ mod tests {
             osm_id: 1525089255,
             kind: SourceKind::Way,
             source_layer: "osm".into(),
-            tags: BTreeMap::from([("landuse".into(), "meadow".into())]),
+            tags: BTreeMap::from([("landuse".into(), "meadow".into())]).into(),
             geometry: geo_types::Polygon::new(geo_types::LineString::from(coords), vec![]).into(),
             relations: vec![],
         };
@@ -3672,7 +3672,7 @@ mod tests {
             osm_id: 724352898,
             kind: SourceKind::Way,
             source_layer: "osm".into(),
-            tags: BTreeMap::from([("landuse".into(), "farmland".into())]),
+            tags: BTreeMap::from([("landuse".into(), "farmland".into())]).into(),
             geometry: geo_types::Polygon::new(geo_types::LineString::from(coords), vec![]).into(),
             relations: vec![],
         };
@@ -3714,7 +3714,7 @@ mod tests {
             osm_id: 1,
             kind: SourceKind::Way,
             source_layer: "osm".into(),
-            tags: BTreeMap::from([("route".into(), "ferry".into())]),
+            tags: BTreeMap::from([("route".into(), "ferry".into())]).into(),
             geometry: geo_types::LineString::from(vec![(19., 50.), (19.005, 50.)]).into(),
             relations: vec![],
         };

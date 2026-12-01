@@ -465,7 +465,7 @@ fn emit_shape(
         osm_id: id as i64,
         kind: SourceKind::Supplement,
         source_layer: layer.into(),
-        tags,
+        tags: tags.into(),
         geometry,
         relations: Vec::new(),
     })
@@ -619,7 +619,7 @@ fn read_natural_earth(
                 osm_id: raw_id,
                 kind: SourceKind::Supplement,
                 source_layer: table.clone(),
-                tags,
+                tags: tags.into(),
                 geometry,
                 relations: Vec::new(),
             })?;
