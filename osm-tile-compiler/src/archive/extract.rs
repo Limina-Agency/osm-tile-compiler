@@ -168,7 +168,7 @@ impl ZoomWindow {
 /// Which tiles of the source the output keeps.
 struct Selection {
     /// The lowest and highest zoom kept. Archives of other writers may go
-    /// past [`ZoomRange::MAX_ZOOM`].
+    /// past [`ZoomRange::LIMIT`].
     zoom: (u8, u8),
     /// Per zoom from the lowest.
     windows: Vec<ZoomWindow>,
