@@ -1,6 +1,6 @@
 //! `search-index` and `search`: writing an archive's search index, and
 //! querying it.
-use super::{Command, Status, megabytes, number, option, parse_bounds, value};
+use super::{Command, Status, megabytes, number, option, parse_bounds, print_json, value};
 use crate::interrupt;
 use osm_tile_compiler::{
     CompileBounds, CompileError, SearchHit, SearchIndex, SearchIndexReport, SearchQuery,
@@ -160,8 +160,7 @@ pub(super) fn search_index(args: SearchIndexArgs) -> Result<(), String> {
             })?;
     report_index(&mut status, &output, &report);
     if args.json {
-        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-        println!("{json}");
+        print_json(&report)?;
     }
     Ok(())
 }
@@ -205,8 +204,7 @@ pub(super) fn search(args: SearchArgs) -> Result<(), String> {
     query.limit = args.limit;
     let hits = index.search(&query)?;
     if args.json {
-        let json = serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?;
-        println!("{json}");
+        print_json(&hits)?;
         return Ok(());
     }
     if hits.is_empty() {
