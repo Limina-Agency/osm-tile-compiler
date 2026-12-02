@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- Building-level archives name the OSM data of their basemap
+  (`osm_data_timestamp`, `osm_replication_sequence`, `osm_replication_url`),
+  as basemaps do, so that a region's archives can be told to belong together.
+  Metadata without them keeps its bytes as before.
+- `OsmDataInfo::of_extract` reads how current an extract is from its header,
+  and `OsmDataInfo::with_metadata` adds those fields to an archive's metadata:
+  for archives other tools compile beside the basemap.
+
+### Fixed
+
+- `--area` finds a Geofabrik extract that covers several countries by any of
+  its ISO codes: the index joins them with a comma (`"PS,IL"`).
+
 ## 0.5.0 (2026-11-25)
 
 ### Changed
