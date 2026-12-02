@@ -1,6 +1,8 @@
 //! `search-index` and `search`: writing an archive's search index, and
 //! querying it.
-use super::{Command, Status, megabytes, number, option, parse_bounds, print_json, value};
+use super::Command;
+use super::args::{number, option, parse_bounds, print_json, value};
+use super::status::{Status, megabytes};
 use crate::interrupt;
 use osm_tile_compiler::{
     CompileBounds, CompileError, SearchHit, SearchIndex, SearchIndexReport, SearchQuery,

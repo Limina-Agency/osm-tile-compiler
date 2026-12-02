@@ -1,5 +1,6 @@
 //! `serve`: archives and a style pack over HTTP, for a preview.
-use super::{Command, number, option, value};
+use super::Command;
+use super::args::{number, option, value};
 use crate::interrupt;
 use osm_tile_compiler::{ServeRequest, TileServer};
 use std::ffi::OsString;
