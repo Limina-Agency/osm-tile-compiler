@@ -71,7 +71,7 @@ serde_json = { workspace = true }
 yaml-rust2 = { version = "0.13", default-features = false }
 
 osm-pbf-ingest = { workspace = true }
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.4"
 # Data layers (src/data_sources).
 csv = "1.4"
