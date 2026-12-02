@@ -1991,15 +1991,7 @@ fn metadata(
 /// Adds how current the OSM data is: each key only when the extract's
 /// header gives it.
 fn osm_metadata(metadata: &mut serde_json::Value, osm_data: &super::OsmDataInfo) {
-    if let Some(time) = osm_data.timestamp_rfc3339() {
-        metadata["osm_data_timestamp"] = serde_json::json!(time);
-    }
-    if let Some(sequence) = osm_data.replication_sequence_number {
-        metadata["osm_replication_sequence"] = serde_json::json!(sequence);
-    }
-    if let Some(url) = &osm_data.replication_base_url {
-        metadata["osm_replication_url"] = serde_json::json!(url);
-    }
+    osm_data.add_to(metadata);
 }
 
 /// The metadata of an archive a configured schema made. Its name,
