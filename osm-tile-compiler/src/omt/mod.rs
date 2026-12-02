@@ -180,11 +180,68 @@ impl OsmDataInfo {
         }
     }
 
+    /// How current the extract at `pbf` is, from its header; empty where the
+    /// header can't be read or doesn't say. For archives compiled beside the
+    /// basemap, here or by other tools, so that every archive compiled from one
+    /// extract names the same data ([`OsmDataInfo::with_metadata`]).
+    pub fn of_extract(pbf: &std::path::Path) -> Self {
+        osm_pbf_ingest::blob_index::PbfBlobIndex::scan(pbf)
+            .map(|index| Self::from_header(index.header()))
+            .unwrap_or_default()
+    }
+
     /// The replication timestamp as an RFC 3339 UTC time, such as
     /// `2026-11-18T20:21:22Z`.
     pub fn timestamp_rfc3339(&self) -> Option<String> {
         self.replication_timestamp.map(rfc3339)
     }
+
+    /// `osm_data_timestamp`, `osm_replication_sequence` and
+    /// `osm_replication_url`, each only where known.
+    pub(crate) fn fields(&self) -> Vec<(&'static str, serde_json::Value)> {
+        let mut fields = Vec::new();
+        if let Some(time) = self.timestamp_rfc3339() {
+            fields.push(("osm_data_timestamp", serde_json::json!(time)));
+        }
+        if let Some(sequence) = self.replication_sequence_number {
+            fields.push(("osm_replication_sequence", serde_json::json!(sequence)));
+        }
+        if let Some(url) = &self.replication_base_url {
+            fields.push(("osm_replication_url", serde_json::json!(url)));
+        }
+        fields
+    }
+
+    /// An archive's metadata, the JSON object `base`, with `osm_data_timestamp`,
+    /// `osm_replication_sequence` and `osm_replication_url` after its own where
+    /// known; `base` as it is when none are.
+    pub fn with_metadata(&self, base: &str) -> String {
+        with_fields(base, &self.fields())
+    }
+
+    /// Adds `fields` to an archive's metadata.
+    pub(crate) fn add_to(&self, metadata: &mut serde_json::Value) {
+        for (key, value) in self.fields() {
+            metadata[key] = value;
+        }
+    }
+}
+
+/// The JSON object `base` with `fields` after its own, its bytes kept as they
+/// are when there are none: for metadata whose text is fixed.
+pub(crate) fn with_fields(base: &str, fields: &[(&str, serde_json::Value)]) -> String {
+    let Some(open) = base.trim_end().strip_suffix('}') else {
+        return base.to_owned();
+    };
+    let mut text = open.to_owned();
+    for (key, value) in fields {
+        text.push(',');
+        text.push_str(&serde_json::json!(key).to_string());
+        text.push(':');
+        text.push_str(&value.to_string());
+    }
+    text.push('}');
+    text
 }
 
 /// Seconds since the Unix epoch as an RFC 3339 UTC time.

@@ -234,7 +234,8 @@ pub(crate) fn write_levels(
         }
     }
     encoded.sort_unstable_by_key(|tile| tile.0);
-    write_archive(output, &header, &encoded)?;
+    let source = read_metadata(input)?;
+    write_archive(output, &header, &encoded, &metadata(&source))?;
 
     let levels = LEVEL_ZOOMS
         .iter()
@@ -262,6 +263,21 @@ pub fn write_building_levels_beside(
 
 /// Whether the archive has a building layer that reaches z14.
 pub(crate) fn has_building_layer(archive: &Path) -> Result<bool, String> {
+    let (header, metadata) = read_header_and_metadata(archive)?;
+    let has_layer = metadata["vector_layers"].as_array().is_some_and(|layers| {
+        layers
+            .iter()
+            .any(|layer| layer["id"].as_str() == Some(SOURCE_LAYER))
+    });
+    Ok(has_layer && header.max_zoom >= SOURCE_ZOOM)
+}
+
+/// An archive's metadata.
+fn read_metadata(archive: &Path) -> Result<serde_json::Value, String> {
+    read_header_and_metadata(archive).map(|(_, metadata)| metadata)
+}
+
+fn read_header_and_metadata(archive: &Path) -> Result<(Header, serde_json::Value), String> {
     let failed = |e: std::io::Error| format!("Failed to read {}: {e}", archive.display());
     let mut file = File::open(archive).map_err(failed)?;
     let mut head = [0_u8; HEADER_BYTES];
@@ -274,17 +290,32 @@ pub(crate) fn has_building_layer(archive: &Path) -> Result<bool, String> {
         .read_to_end(&mut stored)
         .map_err(failed)?;
     let text = unpack(&stored, header.internal_compression)?;
-    let metadata: serde_json::Value = serde_json::from_slice(&text)
+    let metadata = serde_json::from_slice(&text)
         .map_err(|e| format!("Failed to parse the metadata of {}: {e}", archive.display()))?;
-    let has_layer = metadata["vector_layers"].as_array().is_some_and(|layers| {
-        layers
-            .iter()
-            .any(|layer| layer["id"].as_str() == Some(SOURCE_LAYER))
-    });
-    Ok(has_layer && header.max_zoom >= SOURCE_ZOOM)
+    Ok((header, metadata))
 }
 
-fn write_archive(output: &Path, header: &Header, tiles: &[(u64, Vec<u8>)]) -> Result<(), String> {
+/// The archive's metadata: `METADATA` and how current the basemap's OSM data is (`source`, its
+/// metadata), so that a region's manifest can tell the levels belong with the basemap.
+fn metadata(source: &serde_json::Value) -> String {
+    let fields: Vec<(&str, serde_json::Value)> = [
+        "osm_data_timestamp",
+        "osm_replication_sequence",
+        "osm_replication_url",
+    ]
+    .into_iter()
+    .filter(|key| !source[key].is_null())
+    .map(|key| (key, source[key].clone()))
+    .collect();
+    crate::omt::with_fields(METADATA, &fields)
+}
+
+fn write_archive(
+    output: &Path,
+    header: &Header,
+    tiles: &[(u64, Vec<u8>)],
+    metadata: &str,
+) -> Result<(), String> {
     let failed = |e: pmtiles::PmtError| format!("Failed to write {}: {e}", output.display());
     let partial = PartialArchive::create(output, OutputFormat::PmTiles)?;
     let [west, south, east, north] = header.bounds;
@@ -296,7 +327,7 @@ fn write_archive(output: &Path, header: &Header, tiles: &[(u64, Vec<u8>)]) -> Re
         .bounds(west, south, east, north)
         .center(longitude, latitude)
         .center_zoom(LEVEL_ZOOMS[0])
-        .metadata(METADATA)
+        .metadata(metadata)
         .create(partial.file())
         .map_err(failed)?;
     for (id, bytes) in tiles {
@@ -1490,5 +1521,17 @@ mod tests {
         assert_eq!(metadata["format"], BUILDING_LEVELS_FORMAT);
         assert_eq!(metadata["version"], BUILDING_LEVELS_VERSION);
         assert_eq!(metadata["source_layer"], SOURCE_LAYER);
+    }
+
+    #[test]
+    fn metadata_carries_the_basemaps_osm_data() {
+        let source = serde_json::json!({"name": "OpenMapTiles", "osm_data_timestamp": "2021-04-21T20:21:46Z", "osm_replication_sequence": 2947});
+        let m: serde_json::Value = serde_json::from_str(&metadata(&source)).unwrap();
+        assert_eq!(m["format"], BUILDING_LEVELS_FORMAT);
+        assert_eq!(m["osm_data_timestamp"], "2021-04-21T20:21:46Z");
+        assert_eq!(m["osm_replication_sequence"], 2947);
+        assert!(m["name"].is_null() && m["osm_replication_url"].is_null());
+        // without them, the bytes are as before
+        assert_eq!(metadata(&serde_json::json!({})), METADATA);
     }
 }
