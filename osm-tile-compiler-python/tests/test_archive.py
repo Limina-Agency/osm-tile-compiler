@@ -51,6 +51,13 @@ def test_extract_cuts_an_area_and_zooms(monaco, tmp_path):
     assert otc.verify(output)["addressed_tiles"] == report["tiles"]
 
 
+def test_extract_refuses_a_min_zoom_above_the_max(monaco, tmp_path):
+    output = tmp_path / "inner.pmtiles"
+    with pytest.raises(otc.InvalidRequest, match="zooms must satisfy"):
+        otc.extract(monaco, output, min_zoom=10, max_zoom=5)
+    assert not output.exists()
+
+
 def test_extract_with_a_polygon(monaco, tmp_path):
     west, south, east, north = INNER
     polygon = tmp_path / "area.geojson"
