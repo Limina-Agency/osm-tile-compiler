@@ -3279,11 +3279,14 @@ fn overlay_buffer_union_unbuffer(
         .iter()
         .map(Area::unsigned_area)
         .fold(0_f64, f64::max);
+    // FeatureMerge.bufferUnionUnbuffer: when the result lost area, unbuffer
+    // the buffered members before their union instead, and failing that
+    // union the members as they are, as jts_buffer::buffer_union_unbuffer.
     if largest > 100. * 256. && merged.unsigned_area() < largest * 0.95 {
-        let original = unary_union(cluster);
-        let alternate = buffer(&buffer(&original, distance), -distance);
+        let collection = MultiPolygon(expanded.into_iter().flat_map(|g| g.0).collect());
+        let alternate = buffer(&collection, -distance);
         if alternate.unsigned_area() < largest * 0.95 {
-            merged = original;
+            merged = unary_union(cluster);
         } else if alternate.unsigned_area() > merged.unsigned_area() {
             merged = alternate;
         }
