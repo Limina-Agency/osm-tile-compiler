@@ -2,13 +2,11 @@
 //! commit 91516fdf477915b1a985015811049b9b96c7f87e (BSD-3-Clause).
 //! See the upstream license and policy attribution in the OMT module.
 
-use super::types::{Feature, Source, SourceKind, TOP, add_names};
+use super::types::{EARTH_CIRCUMFERENCE, Feature, Source, SourceKind, TOP, add_names, tag_bool};
 use geo::{Area, BooleanOps, BoundingRect, Distance, Euclidean, MapCoords};
 use geo_types::{Coord, Geometry, LineString, MultiLineString, MultiPolygon, Rect};
 use serde_json::json;
 use std::collections::BTreeMap;
-
-const WORLD_METERS: f64 = 40_075_016.685_578_49;
 
 #[derive(Default)]
 pub struct State {
@@ -83,14 +81,10 @@ fn world_length(geometry: &Geometry<f64>) -> f64 {
         .sum()
 }
 
-fn truth(value: &str) -> bool {
-    !matches!(value, "" | "false" | "no" | "0")
-}
-
 fn brunnel(source: &Source, feature: &mut Feature) {
-    let value = if truth(source.tag("bridge")) {
+    let value = if tag_bool(source.tag("bridge")) {
         "bridge"
-    } else if truth(source.tag("tunnel")) {
+    } else if tag_bool(source.tag("tunnel")) {
         "tunnel"
     } else {
         return;
@@ -149,7 +143,7 @@ pub fn merge_min_length_pixels(zoom: u8) -> Option<f64> {
         11 => 1_000.,
         _ => return None,
     };
-    Some(meters / WORLD_METERS * 256. * 2_f64.powi(i32::from(zoom)))
+    Some(meters / EARTH_CIRCUMFERENCE * 256. * 2_f64.powi(i32::from(zoom)))
 }
 
 impl State {
@@ -216,7 +210,7 @@ impl State {
                 brunnel(source, &mut f);
                 f.attrs.insert(
                     "intermittent".into(),
-                    json!(u8::from(truth(source.tag("intermittent")))),
+                    json!(u8::from(tag_bool(source.tag("intermittent")))),
                 );
                 f.attr_minzoom.insert("intermittent".into(), 12);
                 if zoom <= 11 {
@@ -244,7 +238,7 @@ impl State {
             f.attrs.insert("id".into(), json!(source.osm_id));
             f.attrs.insert(
                 "intermittent".into(),
-                json!(u8::from(truth(source.tag("intermittent")))),
+                json!(u8::from(tag_bool(source.tag("intermittent")))),
             );
             brunnel(source, &mut f);
             let mut high = f.clone();
@@ -437,7 +431,7 @@ impl State {
             });
         let rank = candidate
             .filter(|(g, _)| {
-                Euclidean.distance(g, &world(&source.geometry)) <= 50_000. / WORLD_METERS
+                Euclidean.distance(g, &world(&source.geometry)) <= 50_000. / EARTH_CIRCUMFERENCE
             })
             .map(|(_, r)| *r)
             .or_else(|| source.tag("rank").parse().ok());
@@ -464,7 +458,7 @@ impl State {
         f.attrs.insert("class".into(), json!(class));
         f.attrs.insert(
             "intermittent".into(),
-            json!(u8::from(truth(source.tag("intermittent")))),
+            json!(u8::from(tag_bool(source.tag("intermittent")))),
         );
         output.push(f);
     }
@@ -488,7 +482,7 @@ impl State {
             f.attrs.insert("class".into(), json!(class));
             f.attrs.insert(
                 "intermittent".into(),
-                json!(u8::from(truth(source.tag("intermittent")))),
+                json!(u8::from(tag_bool(source.tag("intermittent")))),
             );
             f
         };
@@ -642,9 +636,9 @@ mod tests {
     }
     #[test]
     fn water_filters_and_class_precedence() {
-        assert!(truth("building_passage"));
-        assert!(truth("viaduct"));
-        assert!(!truth("no"));
+        assert!(tag_bool("building_passage"));
+        assert!(tag_bool("viaduct"));
+        assert!(!tag_bool("no"));
         let s = source(
             &[
                 ("natural", "water"),

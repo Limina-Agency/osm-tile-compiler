@@ -35,7 +35,8 @@ See https://github.com/openmaptiles/openmaptiles/blob/master/LICENSE.md for deta
 */
 // Native port of pinned planetiler-openmaptiles 91516fdf label layer rules.
 use super::types::{
-    Feature, Source, TOP, add_names, java_meters, parse_number, parse_profile_long,
+    EARTH_CIRCUMFERENCE, Feature, Source, TOP, add_names, java_meters, parse_number,
+    parse_profile_long, set_str, tag_bool,
 };
 use geo::{Area, BoundingRect, Centroid, Intersects, MapCoords};
 use geo_types::{Coord, Geometry};
@@ -44,8 +45,6 @@ use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use unicode_script::{Script, UnicodeScript};
-
-const EARTH_CIRCUMFERENCE: f64 = 40_075_016.68557849;
 
 /// The languages whose `name:<lang>` tags the pinned schema copies into
 /// `name:<lang>` attributes. Codes with an underscore are listed but never
@@ -217,15 +216,15 @@ fn add_profile_names_inner(source: &Source, feature: &mut Feature, translations:
         None
     };
     let latin = transliterated.as_deref().unwrap_or(latin);
-    string_attr(feature, "name", name);
-    string_attr(feature, "name_en", &fallback(&[en, name]));
-    string_attr(feature, "name_de", &fallback(&[de, name, en]));
-    string_attr(feature, "name:latin", latin);
-    string_attr(feature, "name_int", &fallback(&[int, en, latin, name]));
+    set_str(feature, "name", name);
+    set_str(feature, "name_en", &fallback(&[en, name]));
+    set_str(feature, "name_de", &fallback(&[de, name, en]));
+    set_str(feature, "name:latin", latin);
+    set_str(feature, "name_int", &fallback(&[int, en, latin, name]));
     if !name_is_latin {
         let nonlatin = nonlatin_name(name);
         if nonlatin != latin {
-            string_attr(feature, "name:nonlatin", &nonlatin);
+            set_str(feature, "name:nonlatin", &nonlatin);
         }
     }
     if translations {
@@ -339,9 +338,9 @@ impl State {
             f.sort_key = region.rank.clamp(1, 6);
             f.attrs.insert("rank".into(), json!(f.sort_key));
             add_names(source, &mut f);
-            string_attr(&mut f, "class", source.tag("place"));
+            set_str(&mut f, "class", source.tag("place"));
             if !f.attrs.contains_key("name_en") {
-                string_attr(&mut f, "name_en", &region.name);
+                set_str(&mut f, "name_en", &region.name);
             }
             out.push(f);
         }
@@ -371,7 +370,7 @@ impl State {
                 feature.sort_key = rank;
                 feature.attrs.insert("rank".into(), json!(rank));
                 if !feature.attrs.contains_key("name_en") {
-                    string_attr(feature, "name_en", &region.name);
+                    set_str(feature, "name_en", &region.name);
                 }
             }
             if feature.layer == "place"
@@ -556,12 +555,6 @@ fn add_elevation(source: &Source, feature: &mut Feature) {
     }
 }
 
-fn string_attr(feature: &mut Feature, key: &str, value: &str) {
-    if !value.is_empty() {
-        feature.attrs.insert(key.into(), json!(value));
-    }
-}
-
 fn quantize_label_source(source: &Source) -> bool {
     matches!(
         source.kind,
@@ -684,7 +677,7 @@ fn place(source: &Source, out: &mut Vec<Feature>) {
                 let Some(mut f) = point_feature(source, "place", 5) else {
                     return;
                 };
-                string_attr(&mut f, "iso_a2", iso);
+                set_str(&mut f, "iso_a2", iso);
                 f.attrs.insert("rank".into(), json!(6));
                 f.sort_key = 6;
                 f
@@ -734,7 +727,7 @@ fn place(source: &Source, out: &mut Vec<Feature>) {
             _ => return,
         };
         feature.buffer_pixels = 256.0;
-        string_attr(&mut feature, "class", kind);
+        set_str(&mut feature, "class", kind);
         add_names(source, &mut feature);
         out.push(feature);
     } else if source.is_polygon()
@@ -757,7 +750,7 @@ fn place(source: &Source, out: &mut Vec<Feature>) {
         };
         if let Some(mut f) = point_feature(source, "place", z) {
             f.buffer_pixels = 256.0;
-            string_attr(
+            set_str(
                 &mut f,
                 "class",
                 if island { "island" } else { "aboriginal_lands" },
@@ -784,7 +777,7 @@ fn peak(source: &Source, out: &mut Vec<Feature>) {
             return;
         }
         add_names(source, &mut f);
-        string_attr(&mut f, "class", natural);
+        set_str(&mut f, "class", natural);
         f.sort_key = -(elevation.unwrap_or(0.0) as i64
             + if source.tag("name").is_empty() {
                 0
@@ -813,7 +806,7 @@ fn peak(source: &Source, out: &mut Vec<Feature>) {
         f.attrs.insert("rank".into(), json!(rank));
         f.sort_key = rank;
         f.buffer_pixels = 100.0;
-        string_attr(&mut f, "class", natural);
+        set_str(&mut f, "class", natural);
         add_names(source, &mut f);
         out.push(f);
     }
@@ -843,7 +836,7 @@ fn park(source: &Source, out: &mut Vec<Feature>) {
     );
     shape.buffer_pixels = 4.0;
     shape.min_size = 2.0;
-    string_attr(&mut shape, "class", &class);
+    set_str(&mut shape, "class", &class);
     shape.attr_minzoom.insert("class".into(), 5);
     if source.has("name") {
         add_profile_names_inner(source, &mut shape, false);
@@ -859,7 +852,7 @@ fn park(source: &Source, out: &mut Vec<Feature>) {
             f.grid_size = 100.0;
             f.grid_max_zoom = 14;
             f.rank = true;
-            string_attr(&mut f, "class", &class);
+            set_str(&mut f, "class", &class);
             add_names(source, &mut f);
             f.sort_key = (i64::from(class != "national_park") * 2
                 + i64::from(!source.has("wikipedia") && !source.has("wikidata")))
@@ -910,9 +903,9 @@ fn aerodrome(source: &Source, out: &mut Vec<Feature>) {
             f.geometry = Geometry::Point(point);
         }
         f.buffer_pixels = 64.0;
-        string_attr(&mut f, "class", class);
-        string_attr(&mut f, "iata", source.tag("iata"));
-        string_attr(&mut f, "icao", source.tag("icao"));
+        set_str(&mut f, "class", class);
+        set_str(&mut f, "iata", source.tag("iata"));
+        set_str(&mut f, "icao", source.tag("icao"));
         add_names(source, &mut f);
         add_elevation(source, &mut f);
         out.push(f);
@@ -1024,14 +1017,11 @@ fn class_rank(class: &str) -> i64 {
 }
 
 fn poi(source: &Source, out: &mut Vec<Feature>) {
-    let filters = if source.is_point() {
-        POI_POINT
-    } else if source.is_polygon() {
-        POI_POLYGON
-    } else {
+    // OpenMapTiles lists the same POI tags for points and polygons.
+    if !source.is_point() && !source.is_polygon() {
         return;
-    };
-    let Some((key, _)) = filters
+    }
+    let Some((key, _)) = POI_TAGS
         .iter()
         .find(|(key, values)| values.contains(&source.tag(key)))
     else {
@@ -1081,8 +1071,8 @@ fn poi(source: &Source, out: &mut Vec<Feature>) {
         }
     }
     let class = poi_class(raw, key);
-    string_attr(&mut f, "class", class);
-    string_attr(
+    set_str(&mut f, "class", class);
+    set_str(
         &mut f,
         "subclass",
         match raw {
@@ -1108,7 +1098,7 @@ fn poi(source: &Source, out: &mut Vec<Feature>) {
     }
     // Tables.OsmPoiPoint/Polygon call SourceFeature.getBoolean, backed by
     // Imposm3Parsers.bool: every nonempty value except 0/false/no is true.
-    if !matches!(source.tag("indoor"), "" | "0" | "false" | "no") {
+    if tag_bool(source.tag("indoor")) {
         f.attrs.insert("indoor".into(), json!(1));
     }
     f.sort_key = class_rank(class) + if name.is_empty() { 2000 } else { 0 };
@@ -1157,392 +1147,7 @@ fn poi(source: &Source, out: &mut Vec<Feature>) {
     out.push(f);
 }
 
-const POI_POINT: &[(&str, &[&str])] = &[
-    ("aerialway", &["station"]),
-    (
-        "amenity",
-        &[
-            "arts_centre",
-            "atm",
-            "bank",
-            "bar",
-            "bbq",
-            "bicycle_parking",
-            "bicycle_rental",
-            "biergarten",
-            "bus_station",
-            "cafe",
-            "charging_station",
-            "cinema",
-            "clinic",
-            "college",
-            "community_centre",
-            "courthouse",
-            "dentist",
-            "doctors",
-            "drinking_water",
-            "fast_food",
-            "ferry_terminal",
-            "fire_station",
-            "food_court",
-            "fuel",
-            "grave_yard",
-            "hospital",
-            "ice_cream",
-            "kindergarten",
-            "library",
-            "marketplace",
-            "motorcycle_parking",
-            "nightclub",
-            "nursing_home",
-            "parking",
-            "pharmacy",
-            "place_of_worship",
-            "police",
-            "parcel_locker",
-            "post_box",
-            "post_office",
-            "prison",
-            "pub",
-            "public_building",
-            "recycling",
-            "restaurant",
-            "school",
-            "shelter",
-            "swimming_pool",
-            "taxi",
-            "telephone",
-            "theatre",
-            "toilets",
-            "townhall",
-            "university",
-            "veterinary",
-            "waste_basket",
-        ],
-    ),
-    (
-        "barrier",
-        &[
-            "bollard",
-            "border_control",
-            "cycle_barrier",
-            "gate",
-            "lift_gate",
-            "sally_port",
-            "stile",
-            "toll_booth",
-        ],
-    ),
-    ("building", &["dormitory"]),
-    ("highway", &["bus_stop"]),
-    ("historic", &["monument", "castle", "ruins"]),
-    (
-        "landuse",
-        &[
-            "basin",
-            "brownfield",
-            "cemetery",
-            "reservoir",
-            "winter_sports",
-        ],
-    ),
-    (
-        "leisure",
-        &[
-            "dog_park",
-            "escape_game",
-            "garden",
-            "golf_course",
-            "ice_rink",
-            "hackerspace",
-            "marina",
-            "miniature_golf",
-            "park",
-            "pitch",
-            "playground",
-            "sports_centre",
-            "stadium",
-            "swimming_area",
-            "swimming_pool",
-            "water_park",
-        ],
-    ),
-    (
-        "office",
-        &[
-            "accountant",
-            "advertising_agency",
-            "architect",
-            "association",
-            "bail_bond_agent",
-            "charity",
-            "company",
-            "construction_company",
-            "consulting",
-            "cooperative",
-            "courier",
-            "coworking",
-            "diplomatic",
-            "educational_institution",
-            "employment_agency",
-            "energy_supplier",
-            "engineer",
-            "estate_agent",
-            "financial",
-            "financial_advisor",
-            "forestry",
-            "foundation",
-            "geodesist",
-            "government",
-            "graphic_design",
-            "guide",
-            "harbour_master",
-            "health_insurance",
-            "insurance",
-            "interior_design",
-            "it",
-            "lawyer",
-            "logistics",
-            "marketing",
-            "moving_company",
-            "newspaper",
-            "ngo",
-            "notary",
-            "physician",
-            "political_party",
-            "private_investigator",
-            "property_management",
-            "publisher",
-            "quango",
-            "religion",
-            "research",
-            "security",
-            "surveyor",
-            "tax_advisor",
-            "taxi",
-            "telecommunication",
-            "therapist",
-            "translator",
-            "travel_agent",
-            "tutoring",
-            "union",
-            "university",
-            "water_utility",
-            "web_design",
-            "wedding_planner",
-        ],
-    ),
-    (
-        "railway",
-        &[
-            "halt",
-            "station",
-            "subway_entrance",
-            "train_station_entrance",
-            "tram_stop",
-        ],
-    ),
-    (
-        "shop",
-        &[
-            "accessories",
-            "alcohol",
-            "antiques",
-            "art",
-            "bag",
-            "bakery",
-            "beauty",
-            "bed",
-            "beverages",
-            "bicycle",
-            "books",
-            "boutique",
-            "butcher",
-            "camera",
-            "car",
-            "car_repair",
-            "car_parts",
-            "carpet",
-            "charity",
-            "chemist",
-            "chocolate",
-            "clothes",
-            "coffee",
-            "computer",
-            "confectionery",
-            "convenience",
-            "copyshop",
-            "cosmetics",
-            "deli",
-            "delicatessen",
-            "department_store",
-            "doityourself",
-            "dry_cleaning",
-            "electronics",
-            "erotic",
-            "fabric",
-            "florist",
-            "frozen_food",
-            "furniture",
-            "garden_centre",
-            "general",
-            "gift",
-            "greengrocer",
-            "hairdresser",
-            "hardware",
-            "hearing_aids",
-            "hifi",
-            "ice_cream",
-            "interior_decoration",
-            "jewelry",
-            "kiosk",
-            "lamps",
-            "laundry",
-            "locksmith",
-            "mall",
-            "massage",
-            "mobile_phone",
-            "motorcycle",
-            "music",
-            "musical_instrument",
-            "newsagent",
-            "optician",
-            "outdoor",
-            "paint",
-            "perfume",
-            "perfumery",
-            "pet",
-            "photo",
-            "second_hand",
-            "shoes",
-            "sports",
-            "stationery",
-            "supermarket",
-            "tailor",
-            "tattoo",
-            "ticket",
-            "tobacco",
-            "toys",
-            "travel_agency",
-            "video",
-            "video_games",
-            "watches",
-            "weapons",
-            "wholesale",
-            "wine",
-        ],
-    ),
-    (
-        "sport",
-        &[
-            "american_football",
-            "archery",
-            "athletics",
-            "australian_football",
-            "badminton",
-            "baseball",
-            "basketball",
-            "beachvolleyball",
-            "billiards",
-            "bmx",
-            "boules",
-            "bowls",
-            "boxing",
-            "canadian_football",
-            "canoe",
-            "chess",
-            "climbing",
-            "climbing_adventure",
-            "cricket",
-            "cricket_nets",
-            "croquet",
-            "curling",
-            "cycling",
-            "disc_golf",
-            "diving",
-            "dog_racing",
-            "equestrian",
-            "fatsal",
-            "field_hockey",
-            "free_flying",
-            "gaelic_games",
-            "golf",
-            "gymnastics",
-            "handball",
-            "hockey",
-            "horse_racing",
-            "horseshoes",
-            "ice_hockey",
-            "ice_stock",
-            "judo",
-            "karting",
-            "korfball",
-            "long_jump",
-            "model_aerodrome",
-            "motocross",
-            "motor",
-            "multi",
-            "netball",
-            "orienteering",
-            "paddle_tennis",
-            "paintball",
-            "paragliding",
-            "pelota",
-            "racquet",
-            "rc_car",
-            "rowing",
-            "rugby",
-            "rugby_league",
-            "rugby_union",
-            "running",
-            "sailing",
-            "scuba_diving",
-            "shooting",
-            "shooting_range",
-            "skateboard",
-            "skating",
-            "skiing",
-            "soccer",
-            "surfing",
-            "swimming",
-            "table_soccer",
-            "table_tennis",
-            "team_handball",
-            "tennis",
-            "toboggan",
-            "volleyball",
-            "water_ski",
-            "yoga",
-        ],
-    ),
-    (
-        "tourism",
-        &[
-            "alpine_hut",
-            "aquarium",
-            "artwork",
-            "attraction",
-            "bed_and_breakfast",
-            "camp_site",
-            "caravan_site",
-            "chalet",
-            "gallery",
-            "guest_house",
-            "hostel",
-            "hotel",
-            "information",
-            "motel",
-            "museum",
-            "picnic_site",
-            "theme_park",
-            "viewpoint",
-            "zoo",
-        ],
-    ),
-    ("waterway", &["dock"]),
-];
-
-const POI_POLYGON: &[(&str, &[&str])] = &[
+const POI_TAGS: &[(&str, &[&str])] = &[
     ("aerialway", &["station"]),
     (
         "amenity",

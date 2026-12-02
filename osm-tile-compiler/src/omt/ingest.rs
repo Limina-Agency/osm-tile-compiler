@@ -1018,7 +1018,7 @@ fn connect_ring_candidates(segments: Vec<Vec<i64>>, include_open: bool) -> Optio
 fn try_close_ring(ring: &mut [i64], mut coordinate: impl FnMut(i64) -> Option<(f64, f64)>) -> bool {
     // Pinned OsmMultipolygon.tryClose compares decoded packed World coordinates
     // at a 10-cm threshold and replaces, rather than appends, the final ID.
-    const MIN_GAP: f64 = 0.1 / (2.0 * std::f64::consts::PI * 6_378_137.0);
+    const MIN_GAP: f64 = 0.1 / super::types::EARTH_CIRCUMFERENCE;
     let Some((&first, &last)) = ring.first().zip(ring.last()) else {
         return false;
     };
