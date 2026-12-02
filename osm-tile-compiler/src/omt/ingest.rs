@@ -97,7 +97,7 @@ pub(crate) fn profile_route_relation(tags: &osm_pbf_ingest::Tags) -> bool {
             || tags.contains_key("colour"))
 }
 
-fn java_parse_round_int(value: &str) -> Option<i32> {
+pub(super) fn java_parse_round_int(value: &str) -> Option<i32> {
     // Parse.parseRoundInt uses ^(-?[\\d.]+)(\\D|$), Float.parseFloat,
     // and Math.round. The greedy capture is parsed once; malformed decimals
     // are not rescued by trying a shorter prefix.

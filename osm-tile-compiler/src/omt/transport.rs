@@ -872,20 +872,10 @@ fn boundary(source: &Source, out: &mut Vec<Feature>, contribution: &mut Contribu
         .filter(|r| {
             r.get("type").is_some_and(|v| v == "boundary")
                 && r.get("boundary").is_some_and(|v| v == "administrative")
-                && r.get("admin_level")
-                    .and_then(|v| parse_number(v))
-                    .is_some_and(|v| (2.0..=10.0).contains(&v))
+                && admin_level(r).is_some_and(|v| (2..=10).contains(&v))
         })
         .collect::<Vec<_>>();
-    let Some(level) = rels
-        .iter()
-        .filter_map(|r| {
-            r.get("admin_level")
-                .and_then(|v| parse_number(v))
-                .map(|v| v.round() as i64)
-        })
-        .min()
-    else {
+    let Some(level) = rels.iter().filter_map(|r| admin_level(r)).min() else {
         return;
     };
     // The pinned profile defers country borders when its running minimum is
@@ -895,11 +885,7 @@ fn boundary(source: &Source, out: &mut Vec<Feature>, contribution: &mut Contribu
     let mut running_level = i64::MAX;
     let mut regions = Vec::new();
     for rel in &rels {
-        if let Some(relation_level) = rel
-            .get("admin_level")
-            .and_then(|v| parse_number(v))
-            .map(|v| v.round() as i64)
-        {
+        if let Some(relation_level) = admin_level(rel) {
             running_level = running_level.min(relation_level);
             if running_level == 2
                 && let Some(code) = rel.get("ISO3166-1:alpha3")
@@ -1000,9 +986,15 @@ fn relation_id(rel: &BTreeMap<String, String>) -> i64 {
     rel.get("_id").and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 fn relation_level(rel: &BTreeMap<String, String>) -> i64 {
+    admin_level(rel).unwrap_or(i64::MAX)
+}
+/// A boundary relation's `admin_level` as Boundary.preprocessOsmRelation
+/// reads it, with `Parse.parseRoundInt`: the numeric prefix, rounded. Ingest
+/// decides which relations are eligible the same way.
+fn admin_level(rel: &BTreeMap<String, String>) -> Option<i64> {
     rel.get("admin_level")
-        .and_then(|v| parse_number(v))
-        .map_or(i64::MAX, |v| v.round() as i64)
+        .and_then(|v| super::ingest::java_parse_round_int(v))
+        .map(i64::from)
 }
 
 /// Ten meters at the equator in world units, as Boundary.COUNTRY_TEST_OFFSET.
@@ -1650,6 +1642,42 @@ mod tests {
         features.clear();
         process(&source, &mut features);
         assert_eq!(features[0].id, 1_392_250_430);
+    }
+    #[test]
+    fn admin_level_is_read_as_planetiler_rounds_it() {
+        // Parse.parseRoundInt: the numeric prefix, rounded half up.
+        let relation = |level: &str| {
+            BTreeMap::from([
+                ("type".into(), "boundary".into()),
+                ("boundary".into(), "administrative".into()),
+                ("admin_level".into(), level.into()),
+            ])
+        };
+        for (raw, expected) in [
+            ("4;6", Some(4)),
+            ("10.4", Some(10)),
+            ("1.6", Some(2)),
+            ("8 ", Some(8)),
+            ("11", None),
+            ("x4", None),
+        ] {
+            let source = Source {
+                id: 12,
+                osm_id: 1,
+                kind: SourceKind::Way,
+                source_layer: String::new(),
+                tags: BTreeMap::new().into(),
+                geometry: geo_types::LineString::from(vec![(19., 50.), (20., 50.)]).into(),
+                relations: vec![relation(raw).into()],
+            };
+            let mut features = Vec::new();
+            process(&source, &mut features);
+            let level = features
+                .iter()
+                .find(|f| f.layer == "boundary")
+                .map(|f| f.attrs["admin_level"].clone());
+            assert_eq!(level, expected.map(|v: i64| json!(v)), "{raw}");
+        }
     }
     fn country(id: i64, code: &str) -> BTreeMap<String, String> {
         BTreeMap::from([
