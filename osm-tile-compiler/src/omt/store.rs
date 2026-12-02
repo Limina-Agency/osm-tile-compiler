@@ -3342,17 +3342,6 @@ fn line_merge_policy(layer: &str, zoom: u8, attrs: &AttrMap) -> Option<(f64, f64
     }
 }
 
-fn path_length(points: &[TilePoint]) -> f64 {
-    points
-        .windows(2)
-        .map(|w| {
-            ((f64::from(w[1].x) - f64::from(w[0].x)).powi(2)
-                + (f64::from(w[1].y) - f64::from(w[0].y)).powi(2))
-            .sqrt()
-        })
-        .sum()
-}
-
 fn snap_line_paths(paths: &mut Vec<Vec<TilePoint>>, scale_exp: u8) {
     let scale = 2_f64.powi(i32::from(scale_exp));
     for path in paths.iter_mut() {
@@ -3372,7 +3361,10 @@ fn simplify_and_filter_lines(paths: &mut Vec<Vec<TilePoint>>, tolerance: f64, mi
     // LoopLineMerger keeps Edge.length from the snapped, unsimplified graph.
     // Recomputing it after DP incorrectly drops names near the length cutoff.
     let retain: Vec<_> = if minimum > 0. {
-        paths.iter().map(|p| path_length(p) >= minimum).collect()
+        paths
+            .iter()
+            .map(|p| super::line_merge::path_length(p) >= minimum)
+            .collect()
     } else {
         vec![]
     };
@@ -4917,7 +4909,7 @@ mod tests {
         ];
         for threshold in [0., 0.1, 5., 5.1] {
             let mut expected = paths.clone();
-            expected.retain(|p| path_length(p) >= threshold);
+            expected.retain(|p| super::super::line_merge::path_length(p) >= threshold);
             let mut actual = paths.clone();
             simplify_and_filter_lines(&mut actual, 0., threshold);
             assert_eq!(actual, expected);

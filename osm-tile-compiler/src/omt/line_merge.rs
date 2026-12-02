@@ -6,6 +6,7 @@
 //! (Apache-2.0); line DP follows its adapted JTS simplifier (EDL-1.0).
 //! See `LICENSE.planetiler` and `LICENSE.jts-edl-1.0.txt` in this directory.
 
+use super::jts_buffer::java_hypot;
 use crate::tile_geometry::TilePoint;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::{Ordering, Reverse};
@@ -394,7 +395,10 @@ impl LineGraph {
         let heuristic = |node: usize| {
             let a = self.nodes[node].point;
             let b = self.nodes[end].point;
-            (f64::from(a.x) - f64::from(b.x)).hypot(f64::from(a.y) - f64::from(b.y))
+            java_hypot(
+                f64::from(a.x) - f64::from(b.x),
+                f64::from(a.y) - f64::from(b.y),
+            )
         };
         pending.push(Reverse(QueueItem {
             priority: heuristic(start),
@@ -640,13 +644,15 @@ impl LineGraph {
     }
 }
 
-fn path_length(points: &[TilePoint]) -> f64 {
+/// A path's length as LoopLineMerger measures an edge: the sum of JTS
+/// `Coordinate.distance`, which is Java's `Math.hypot`.
+pub(super) fn path_length(points: &[TilePoint]) -> f64 {
     points
         .windows(2)
         .map(|pair| {
             let dx = f64::from(pair[1].x) - f64::from(pair[0].x);
             let dy = f64::from(pair[1].y) - f64::from(pair[0].y);
-            dx.hypot(dy)
+            java_hypot(dx, dy)
         })
         .sum()
 }
