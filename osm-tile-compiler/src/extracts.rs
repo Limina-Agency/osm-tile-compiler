@@ -68,9 +68,10 @@ struct Properties {
 
 /// ISO codes as Geofabrik lists them: an array of strings, as the index long
 /// did and the fixtures record, or a single string, which the live index
-/// gave by November 2026 (`"iso3166-1:alpha2": "AF"`). Anything else, or
-/// `null`, is no codes rather than an unreadable index: one odd entry must
-/// not stop every `--area` lookup.
+/// gave by November 2026 (`"iso3166-1:alpha2": "AF"`), with a comma between
+/// the codes of an extract that covers several countries (`"PS,IL"`). Anything
+/// else, or `null`, is no codes rather than an unreadable index: one odd entry
+/// must not stop every `--area` lookup.
 fn codes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -79,11 +80,18 @@ fn codes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String
         Many(Vec<String>),
         Other(serde::de::IgnoredAny),
     }
-    Ok(match Codes::deserialize(deserializer)? {
+    let codes = match Codes::deserialize(deserializer)? {
         Codes::One(code) => vec![code],
         Codes::Many(codes) => codes,
         Codes::Other(_) => Vec::new(),
-    })
+    };
+    Ok(codes
+        .iter()
+        .flat_map(|code| code.split(','))
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(String::from)
+        .collect())
 }
 
 #[derive(Deserialize, Default)]
@@ -464,14 +472,31 @@ mod tests {
           {"type": "Feature", "properties": {"id": "poland", "parent": "europe",
             "name": "Poland", "iso3166-1:alpha2": ["PL"], "iso3166-2": null,
             "urls": {"pbf": "https://download.geofabrik.de/europe/poland-latest.osm.pbf"}}},
+          {"type": "Feature", "properties": {"id": "israel-and-palestine", "parent": "asia",
+            "name": "Israel and Palestine", "iso3166-1:alpha2": "PS, IL",
+            "urls": {"pbf": "https://download.geofabrik.de/asia/israel-and-palestine-latest.osm.pbf"}}},
           {"type": "Feature", "properties": {"id": "odd", "name": "Odd",
             "iso3166-1:alpha2": 7, "iso3166-2": {"x": ["Y"]},
             "urls": {"pbf": "https://download.geofabrik.de/odd-latest.osm.pbf"}}}
         ]}"#;
         let index = parse_index(json).unwrap();
         let codes: Vec<_> = index.iter().map(|e| e.iso_codes.clone()).collect();
-        assert_eq!(codes, [vec!["AF"], vec!["US-GA"], vec!["PL"], vec![]]);
+        assert_eq!(
+            codes,
+            [
+                vec!["AF"],
+                vec!["US-GA"],
+                vec!["PL"],
+                vec!["PS", "IL"],
+                vec![]
+            ]
+        );
         assert_eq!(find_extract(&index, "AF").unwrap().id, "afghanistan");
+        // an extract of two countries is found by either code
+        assert_eq!(
+            find_extract(&index, "IL").unwrap().id,
+            "israel-and-palestine"
+        );
         assert_eq!(find_extract(&index, "US-GA").unwrap().id, "us/georgia");
     }
 
