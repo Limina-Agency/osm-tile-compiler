@@ -128,6 +128,11 @@ struct ProfileMembership {
 
 struct ProfileMembershipIndex {
     entries: Vec<ProfileMembership>,
+    /// Experiment (spatial sharding): the way IDs of every profile membership
+    /// in the whole input, sorted. Java's binary search lands on a position
+    /// in the whole array, so a shard holding fewer relations would order a
+    /// way's memberships differently without it.
+    global: Option<Arc<Vec<i64>>>,
 }
 
 // Java Arrays.binarySearch returns the first midpoint it hits in the full
@@ -174,13 +179,51 @@ impl ProfileMembershipIndex {
         // Java sorts only keys, filling corresponding values in original
         // append order for each key. Stable sort by way ID has that effect.
         entries.sort_by_key(|entry| entry.way_id);
-        Self { entries }
+        Self {
+            entries,
+            global: None,
+        }
+    }
+
+    /// Experiment: the sorted way IDs of `relations`' profile memberships.
+    fn keys<'a>(relations: impl IntoIterator<Item = &'a NormalizedRelation>) -> Vec<i64> {
+        let mut keys = relations
+            .into_iter()
+            .filter(|relation| profile_relation_eligible(relation))
+            .flat_map(|relation| {
+                relation
+                    .members
+                    .iter()
+                    .filter(|member| member.member_type == RelationMemberType::Way)
+                    .map(|member| member.member_id)
+            })
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys
     }
 
     fn get(&self, way_id: i64) -> Vec<&ProfileMembership> {
         let lower = self.entries.partition_point(|entry| entry.way_id < way_id);
         let upper = self.entries.partition_point(|entry| entry.way_id <= way_id);
-        let Some(hit) = java_duplicate_key_hit(self.entries.len(), lower, upper) else {
+        let hit = match &self.global {
+            // The run of this way's memberships is the same in the shard as in
+            // the whole input; only its position in the array differs.
+            Some(global) if upper > lower => {
+                let global_lower = global.partition_point(|id| *id < way_id);
+                let global_upper = global.partition_point(|id| *id <= way_id);
+                if global_upper - global_lower != upper - lower {
+                    panic!(
+                        "way {way_id}: {} memberships in the shard, {} in the input",
+                        upper - lower,
+                        global_upper - global_lower
+                    );
+                }
+                java_duplicate_key_hit(global.len(), global_lower, global_upper)
+                    .map(|hit| lower + (hit - global_lower))
+            }
+            _ => java_duplicate_key_hit(self.entries.len(), lower, upper),
+        };
+        let Some(hit) = hit else {
             return Vec::new();
         };
         self.entries[hit..upper]
@@ -221,6 +264,45 @@ fn way_views(mut source: Source, closed: bool) -> [Option<Source>; 2] {
 /// ordinals sort exactly like serial emission and stay above the supplement
 /// ordinals (plain counters below 2^32).
 const JOB_SHIFT: u32 = 32;
+
+/// Experiment (spatial sharding): ordinals that depend only on the object, so
+/// that sources read from several shard extracts sort exactly as a single read
+/// of the whole extract would emit them: nodes, then ways (two views each),
+/// then motorway junctions, then relations, each by ID, all above the
+/// supplement ordinals (below 2^32) and below the deferred features
+/// (`u64::MAX`).
+const RANK_SHIFT: u32 = 60;
+fn node_ordinal(id: i64) -> u64 {
+    (1 << RANK_SHIFT) | ((id as u64) << 1)
+}
+fn way_ordinal(id: i64) -> u64 {
+    (2 << RANK_SHIFT) | ((id as u64) << 1)
+}
+fn junction_ordinal(id: i64) -> u64 {
+    (3 << RANK_SHIFT) | ((id as u64) << 1)
+}
+fn relation_ordinal(id: i64) -> u64 {
+    (4 << RANK_SHIFT) | ((id as u64) << 1)
+}
+
+/// Experiment (spatial sharding): the part of the world whose objects this
+/// read renders, west and south inclusive, east and north exclusive. An
+/// object belongs to the shard holding its anchor: a node's location, a way's
+/// first node, a relation's first member way's first node. Objects of other
+/// shards are still read, for relations and junctions, but not rendered.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ownership {
+    pub west: f64,
+    pub south: f64,
+    pub east: f64,
+    pub north: f64,
+}
+
+impl Ownership {
+    fn owns(&self, lat: f64, lng: f64) -> bool {
+        lng >= self.west && lng < self.east && lat >= self.south && lat < self.north
+    }
+}
 /// Relations are queued in runs of about this many members: relation cost
 /// tracks size, and a run of small relations should cost about one big one.
 const MEMBERS_PER_RELATION_JOB: usize = 256;
@@ -248,6 +330,10 @@ pub(super) struct Index {
     area: Option<InputArea>,
     /// `area` rounded outwards to whole 1e-7 degrees, for the node store.
     area_boxes: Vec<DecimicroBox>,
+    /// Experiment: the shard this read renders, or every object.
+    own: Option<Ownership>,
+    /// Experiment: sources not rendered because another shard owns them.
+    foreign: AtomicUsize,
 }
 
 /// A unit of source assembly that runs on a render worker.
@@ -299,6 +385,8 @@ pub fn read_osm<P: Profile>(
     profile: &Arc<P>,
     control: &Control,
     area: Option<InputArea>,
+    own: Option<Ownership>,
+    global_memberships: Option<Arc<Vec<i64>>>,
     progress: &mut dyn FnMut(&str),
     warnings: &mut Vec<String>,
 ) -> Result<Option<PbfFileHeader>, String> {
@@ -359,13 +447,14 @@ pub fn read_osm<P: Profile>(
         .enumerate()
         .map(|(index, r)| (r.relation_id, index))
         .collect::<HashMap<_, _>>();
-    let profile_memberships = ProfileMembershipIndex::new(
+    let mut profile_memberships = ProfileMembershipIndex::new(
         prepared
             .relation_input_order
             .iter()
             .filter_map(|id| relations.get(id).copied())
             .map(|index| (index, &prepared.supported_relations[index])),
     );
+    profile_memberships.global = global_memberships;
     let index = Arc::new(Index {
         prepared,
         relations,
@@ -379,6 +468,8 @@ pub fn read_osm<P: Profile>(
         outside_ways: AtomicUsize::new(0),
         area_boxes,
         area,
+        own,
+        foreign: AtomicUsize::new(0),
     });
     let mut sink = SourceSink {
         pipeline: &mut *pipeline,
@@ -453,6 +544,12 @@ pub fn read_osm<P: Profile>(
         "outside_ways":index.outside_ways.load(Ordering::Relaxed),
         "skipped_node_references":index.skipped_node_references.load(Ordering::Relaxed)})
     );
+    if index.own.is_some() {
+        eprintln!(
+            "{}",
+            serde_json::json!({"shard_foreign_sources": index.foreign.load(Ordering::Relaxed)})
+        );
+    }
     let missing_ways = index.missing_ways.load(Ordering::Relaxed);
     let missing_relations = index.missing_relations.load(Ordering::Relaxed);
     // Every job has finished, so this was the last reference: the node store
@@ -467,6 +564,22 @@ pub fn read_osm<P: Profile>(
         ));
     }
     Ok(header)
+}
+
+/// Experiment (spatial sharding): the sorted way IDs of every profile
+/// membership in `pbf`, which need hold only the input's relations.
+pub(crate) fn global_membership_keys(pbf: &Path, temp: &Path) -> Result<Vec<i64>, String> {
+    let prepared = prepare_ingest_index_with_options(
+        pbf,
+        IngestBuildProfile::DesktopFull,
+        temp,
+        PrepareOptions::new(),
+        |_| {},
+        || false,
+    )?;
+    Ok(ProfileMembershipIndex::keys(
+        prepared.supported_relations.iter(),
+    ))
 }
 
 /// The directory under the scratch directory where `osm_pbf_ingest` keeps a
@@ -621,22 +734,35 @@ impl<P> Job<P> {
                     if n.tags.is_empty() || is_junction(&n.tags) || !self.index.node_in_area(n) {
                         continue;
                     }
-                    emit(base + position as u64, node_source(n)?)?;
+                    let _ = position;
+                    if !self.index.owns(n.lat, n.lng) {
+                        continue;
+                    }
+                    emit(node_ordinal(n.node_id), node_source(n)?)?;
                 }
                 Ok(())
             }
             Task::Ways(batch, junctions) => self.index.ways(base, batch, &junctions, emit),
             Task::Sources(sources) => {
-                for (position, source) in sources.into_iter().enumerate() {
-                    emit(base + position as u64, source)?;
+                let _ = base;
+                for source in sources {
+                    if let Geometry::Point(p) = &source.geometry
+                        && !self.index.owns(p.y(), p.x())
+                    {
+                        continue;
+                    }
+                    emit(junction_ordinal(source.osm_id), source)?;
                 }
                 Ok(())
             }
             Task::Relations(first, end, member_ways) => {
                 let relations = &self.index.prepared.supported_relations[first..end];
-                for (position, relation) in relations.iter().enumerate() {
+                for relation in relations {
+                    if !self.index.owns_relation(relation, &member_ways) {
+                        continue;
+                    }
                     if let Some(source) = self.index.relation(relation, &member_ways)? {
-                        emit(base + position as u64, source)?;
+                        emit(relation_ordinal(relation.relation_id), source)?;
                     }
                 }
                 Ok(())
@@ -646,6 +772,38 @@ impl<P> Job<P> {
 }
 
 impl Index {
+    /// Experiment: whether this read renders an object anchored here.
+    fn owns(&self, lat: f64, lng: f64) -> bool {
+        let owned = self.own.is_none_or(|own| own.owns(lat, lng));
+        if !owned {
+            self.foreign.fetch_add(1, Ordering::Relaxed);
+        }
+        owned
+    }
+
+    /// Experiment: whether this read renders `relation`, anchored at the first
+    /// node of its first member way this read holds. A shard extract holds
+    /// area relations complete, so every shard that holds one finds the same
+    /// anchor.
+    fn owns_relation(&self, relation: &NormalizedRelation, member_ways: &MemberWays) -> bool {
+        if self.own.is_none() {
+            return true;
+        }
+        let mut nodes = self.prepared.node_store.cursor();
+        let anchor = relation
+            .members
+            .iter()
+            .filter(|m| m.member_type == RelationMemberType::Way)
+            .filter_map(|m| member_ways.nodes.get(&m.member_id))
+            .filter_map(|ids| ids.first())
+            .find_map(|id| nodes.get(*id));
+        match anchor {
+            Some((lat, lng)) => self.owns(lat, lng),
+            // Not an area this read can assemble; `relation` skips it.
+            None => true,
+        }
+    }
+
     /// Whether some relation in `parents` is a boundary, whose rings then
     /// need the way.
     fn has_boundary_parent(&self, parents: &[i64]) -> bool {
@@ -766,8 +924,9 @@ impl Index {
         let mut classes = Vec::new();
         let mut members = Vec::new();
         let (mut missing, mut skipped, mut skipped_nodes) = (0, 0, 0);
-        for (position, mut way) in batch.ways.into_iter().enumerate() {
-            let ordinal = base + 2 * position as u64;
+        let _ = base;
+        for mut way in batch.ways {
+            let ordinal = way_ordinal(way.way_id);
             let polygon_member = self
                 .prepared
                 .multipolygon_way_ids
@@ -819,6 +978,9 @@ impl Index {
             if let Some(area) = &self.area
                 && !area.intersects(&extent.unwrap_or(Extent::EMPTY))
             {
+                continue;
+            }
+            if !self.owns(coords[0].y, coords[0].x) {
                 continue;
             }
             let source = Source {

@@ -960,19 +960,85 @@ fn render<P: profile::Profile>(
     // Workers assemble and evaluate OSM sources against the now read-only
     // profile, then everything they accumulated is replayed in source order.
     let profile = Arc::new(profile);
-    let osm_header = ingest::read_osm(
-        &request.input_pbf,
-        &request.temp_dir,
-        request.threads,
-        &mut pipeline,
-        &profile,
-        control,
-        request
-            .area_only
-            .then(|| input_area::InputArea::new(bounds, request.max_zoom)),
-        &mut progress,
-        warnings,
-    )?;
+    // Experiment (spatial sharding): OTC_SHARDS="path|west,south,east,north;…"
+    // reads each shard extract in turn into the same sort; each renders only
+    // the objects anchored in its box. The contributions of every shard are
+    // replayed together below, so the profile finishes once, globally.
+    let shards = std::env::var("OTC_SHARDS").ok().map(|spec| {
+        spec.split(';')
+            .filter(|s| !s.is_empty())
+            .map(|shard| {
+                let (path, bbox) = shard.split_once('|').expect("path|w,s,e,n");
+                let v = bbox
+                    .split(',')
+                    .map(|x| x.parse::<f64>().expect("number"))
+                    .collect::<Vec<_>>();
+                (
+                    PathBuf::from(path),
+                    ingest::Ownership {
+                        west: v[0],
+                        south: v[1],
+                        east: v[2],
+                        north: v[3],
+                    },
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+    let osm_header = match shards {
+        None => ingest::read_osm(
+            &request.input_pbf,
+            &request.temp_dir,
+            request.threads,
+            &mut pipeline,
+            &profile,
+            control,
+            request
+                .area_only
+                .then(|| input_area::InputArea::new(bounds, request.max_zoom)),
+            None,
+            None,
+            &mut progress,
+            warnings,
+        )?,
+        Some(shards) => {
+            // OTC_GLOBAL_RELATIONS: the input's relations alone, such as
+            // `osmium cat -t relation`, for the membership order.
+            let global = std::env::var("OTC_GLOBAL_RELATIONS")
+                .ok()
+                .map(|path| ingest::global_membership_keys(path.as_ref(), &request.temp_dir))
+                .transpose()?
+                .map(Arc::new);
+            for (number, (path, own)) in shards.iter().enumerate() {
+                let shard_start = Instant::now();
+                // Resets the peak resident size, so each shard reports its own.
+                let _ = std::fs::write("/proc/self/clear_refs", "5");
+                ingest::read_osm(
+                    path,
+                    &request.temp_dir,
+                    request.threads,
+                    &mut pipeline,
+                    &profile,
+                    control,
+                    None,
+                    Some(*own),
+                    global.clone(),
+                    &mut progress,
+                    warnings,
+                )?;
+                pipeline.sync()?;
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"shard": number, "path": path,
+                        "seconds": shard_start.elapsed().as_secs_f64(),
+                        "rss_hwm_kib": shard_hwm_kib()})
+                );
+            }
+            osm_pbf_ingest::blob_index::PbfBlobIndex::scan(&request.input_pbf)
+                .ok()
+                .map(|index| index.header().clone())
+        }
+    };
     let mut profile = Arc::into_inner(profile).ok_or("Render workers still hold the profile")?;
     for (_, contribution) in pipeline.take_contributions() {
         profile.apply(contribution);
@@ -1003,6 +1069,15 @@ fn render<P: profile::Profile>(
             .unwrap_or_default(),
         data_layers,
     })
+}
+
+/// Experiment: the peak resident set size since the last reset, in KiB.
+fn shard_hwm_kib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
 }
 
 /// How many features of a data layer travel to the renderers together.
