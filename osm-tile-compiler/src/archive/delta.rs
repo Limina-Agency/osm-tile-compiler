@@ -1085,20 +1085,28 @@ pub(super) fn diff(
             target.display()
         ));
     }
-    pending.keep(file)?;
-    let changed_tiles = match (&options.changed_tiles, differing) {
+    // The archives' tile IDs are checked before the delta is kept: a
+    // crafted archive may hold one past PMTiles' highest.
+    let changed = match (&options.changed_tiles, differing) {
         (Some(path), Some(ids)) => {
-            let tiles = ids.into_iter().map(|id| {
-                let coord = pmtiles::TileCoord::from(
-                    pmtiles::TileId::new(id).expect("the archive's tile IDs are valid"),
-                );
-                (coord.z(), coord.x(), coord.y())
-            });
-            let mut tiles: Vec<_> = tiles.collect();
+            let mut tiles = ids
+                .into_iter()
+                .map(|id| {
+                    let tile = pmtiles::TileId::new(id)
+                        .map_err(|e| format!("tile ID {id} in the archives: {e}"))?;
+                    let coord = pmtiles::TileCoord::from(tile);
+                    Ok((coord.z(), coord.x(), coord.y()))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
             tiles.sort_unstable();
-            Some((path.clone(), crate::tile_list::write(path, tiles)?))
+            Some((path, tiles))
         }
         _ => None,
+    };
+    pending.keep(file)?;
+    let changed_tiles = match changed {
+        Some((path, tiles)) => Some((path.clone(), crate::tile_list::write(path, tiles)?)),
+        None => None,
     };
     Ok(DiffReport {
         delta_bytes,

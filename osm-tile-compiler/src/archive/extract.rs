@@ -412,6 +412,13 @@ pub fn extract(
             header.min_zoom, header.max_zoom
         )));
     }
+    if header.max_zoom > pmtiles::MAX_ZOOM {
+        return Err(invalid(format!(
+            "{source} declares zoom {}, past PMTiles' highest, {}",
+            header.max_zoom,
+            pmtiles::MAX_ZOOM
+        )));
+    }
     let (min_zoom, max_zoom) = match request.zoom {
         Some(zoom) => (
             zoom.min().max(header.min_zoom),
@@ -696,6 +703,29 @@ mod tests {
                 assert!(selection.may_keep(0, u64::MAX));
             }
         }
+    }
+
+    #[test]
+    fn a_header_zoom_past_pmtiles_highest_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("crafted.pmtiles");
+        let mut writer = PmTilesWriter::new(TileType::Mvt)
+            .precompressed(Compression::None)
+            .min_zoom(0)
+            .max_zoom(0)
+            .create(std::fs::File::create(&source).unwrap())
+            .unwrap();
+        writer
+            .add_tile(TileCoord::from(TileId::new(0).unwrap()), b"tile")
+            .unwrap();
+        writer.finalize().unwrap();
+        // Byte 101 of a PMTiles v3 header is its max zoom.
+        let mut bytes = std::fs::read(&source).unwrap();
+        bytes[101] = 40;
+        std::fs::write(&source, bytes).unwrap();
+        let request = ExtractRequest::new(&source, dir.path().join("out.pmtiles"));
+        let error = extract(&request, || false).unwrap_err().to_string();
+        assert!(error.contains("past PMTiles' highest"), "{error}");
     }
 
     #[test]
