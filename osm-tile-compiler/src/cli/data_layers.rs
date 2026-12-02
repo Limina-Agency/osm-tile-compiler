@@ -1,5 +1,6 @@
 //! `compile --data` and `--data-layers`: layers of other vector data.
 
+use super::print_json;
 use osm_tile_compiler::{DataFormat, DataInput, DataLayer};
 use std::path::{Path, PathBuf};
 
@@ -205,10 +206,7 @@ pub(super) fn info(spec: &str, json: bool) -> Result<(), String> {
             "bounds": bounds,
             "attributes": attributes,
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
-        );
+        print_json(&value)?;
         return Ok(());
     }
     println!("{} ({format}, {})", source.path.display(), report.crs);

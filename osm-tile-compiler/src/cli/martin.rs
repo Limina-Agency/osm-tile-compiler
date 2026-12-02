@@ -1,5 +1,5 @@
 //! `martin-config`: a Martin tile server config for archives.
-use super::{Command, option, value};
+use super::{Command, option, print_json, value};
 use osm_tile_compiler::martin::{MartinConfigRequest, write_martin_config};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -54,10 +54,7 @@ pub(super) fn run(args: MartinArgs) -> Result<(), String> {
         eprintln!("Warning: {warning}");
     }
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
+        print_json(&report)?;
         return Ok(());
     }
     for source in &report.sources {
