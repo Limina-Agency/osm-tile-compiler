@@ -1557,7 +1557,7 @@ fn java_atan(x: f64) -> f64 {
 /// Java's `Math.hypot`, which is `StrictMath.hypot`: the fdlibm algorithm of
 /// JDK 21's `FdLibm.Hypot`, bit for bit. The platform `hypot` rounds some
 /// results differently in the last bit.
-fn java_hypot(x: f64, y: f64) -> f64 {
+pub(super) fn java_hypot(x: f64, y: f64) -> f64 {
     let (mut a, mut b) = (x.abs(), y.abs());
     if !a.is_finite() || !b.is_finite() {
         return if a == f64::INFINITY || b == f64::INFINITY {
