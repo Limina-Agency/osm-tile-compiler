@@ -1,6 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-02)
+
+### Changed
+
+- Compiles take less time: on 4 threads, CPU time is 21% lower on Berlin,
+  15% on Małopolskie and 17% on Pomorskie, and wall time 16 to 20% lower.
+  The archives are byte for byte those of 0.5.0, so Planetiler parity is
+  unchanged. Most of it is in the merge of polygons: where buffered
+  outlines only cross properly, their boundaries are traced directly
+  instead of building a planar graph, which covers 95% of the dissolve
+  builds on those extracts and gives the same rings; anything degenerate
+  takes the graph path as before. Noding, snap rounding and the contact
+  and hole checks after a merge got cheaper too, and so did the temporary
+  data the compile spills to disk (same format) and lookups of tags an
+  element doesn't have. `OTC_NO_TRACE=1` turns the boundary tracer off,
+  for comparisons.
+- ed25519-dalek 3 (curve25519-dalek 5.1) signs and checks deltas, for
+  RUSTSEC-2026-0620 in curve25519-dalek 4. Signatures and keys are the
+  same bytes as before, and none of its types are in the library's API.
 
 ### New
 
