@@ -5216,7 +5216,9 @@ mod tests {
         }
         let mut writer = RunWriter::new(vec![]).unwrap();
         let mut bad = EncodedRecord::encode(&record(1), seq(0)).unwrap();
-        bad.payload = bad.payload.edited(|parts| parts.iter_mut().for_each(Vec::clear));
+        bad.payload = bad
+            .payload
+            .edited(|parts| parts.iter_mut().for_each(Vec::clear));
         assert!(writer.write(&bad).is_err());
         writer.write(&encoded).unwrap();
         assert_eq!(
