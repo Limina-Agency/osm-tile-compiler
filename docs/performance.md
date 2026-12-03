@@ -285,7 +285,10 @@ IDs as varint deltas. Same container, no limit, back to back:
 | relations kept by the profile, roles interned | 353 MiB | 1,356 MiB | 200 s |
 | and packed member ways | 317 MiB | 1,177 MiB | 190 s |
 
-Berlin, Pomorskie, Malopolskie and Poland come out byte-identical.
+Berlin, Pomorskie, Malopolskie and Poland come out byte-identical. Under the
+2.6 GB limit the same Poland compile took 204 s (312 s on the experiment
+branch before today's perf branches joined it), with 1,028 MiB peak
+anonymous: the smaller read stage leaves the sort 509 MiB rather than 318.
 
 ### Sizing sort runs from the input
 
