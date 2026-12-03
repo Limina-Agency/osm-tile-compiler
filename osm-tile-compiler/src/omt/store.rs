@@ -690,8 +690,9 @@ const PLAN_AFTER_RUNS: usize = MERGE_FAN_IN / 8;
 #[derive(Debug)]
 pub(super) struct SortBudget {
     floor: usize,
-    /// Bytes each worker may hold in frames and sort entries together.
-    worker_memory: usize,
+    /// Bytes each worker may hold in frames and sort entries together. The
+    /// read stage may lower or raise it once the extract is indexed.
+    worker_memory: AtomicUsize,
     /// Frame bytes the whole compile is expected to spill.
     expected: Option<u64>,
     runs: AtomicUsize,
@@ -708,11 +709,19 @@ impl SortBudget {
         });
         Self {
             floor: floor.max(1),
-            worker_memory,
+            worker_memory: AtomicUsize::new(worker_memory),
             expected: None,
             runs: AtomicUsize::new(0),
             spilled: AtomicU64::new(0),
         }
+    }
+    /// Lets the buffers together hold `memory` bytes from the next spill on,
+    /// split among `workers`. Buffers already larger shrink at their next
+    /// spill only as far as `after_spill` brings them, never below the floor.
+    pub(super) fn resize(&self, memory: u64, workers: usize) {
+        let worker_memory = usize::try_from(memory / workers.max(1) as u64).unwrap_or(usize::MAX);
+        self.worker_memory
+            .store(worker_memory, AtomicOrdering::Relaxed);
     }
     /// Sizes the buffers for a compile expected to spill about `frames`
     /// frame bytes in all.
@@ -749,7 +758,8 @@ impl SortBudget {
         // may hold as much spare capacity again once it has doubled.
         let entry_bytes = 2 * spilled_records as u128 * size_of::<SortEntry>() as u128;
         let frames = spilled_frames as u128;
-        let ceiling = self.worker_memory as u128 * frames / (frames + entry_bytes);
+        let worker_memory = self.worker_memory.load(AtomicOrdering::Relaxed);
+        let ceiling = worker_memory as u128 * frames / (frames + entry_bytes);
         let ceiling = (ceiling.min(MAX_FRAME_BUDGET as u128) as usize).max(self.floor);
         let doubled = usize::try_from(spilled_frames).unwrap_or(usize::MAX);
         let Some(expected) = self.expected else {

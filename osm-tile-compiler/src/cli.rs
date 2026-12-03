@@ -194,10 +194,20 @@ Compile options:
   --max-zoom <N>        Highest zoom, 0-16 [default: 14]. Its tiles keep
                         every detail; viewers overzoom them. Each zoom above
                         14 takes about four times the tiles and time
-  --threads <N>         Worker threads [default: available cores]
+  --threads <N>         Worker threads [default: available cores, fewer only
+                        when memory can't hold more]
+  --memory <SIZE>       Memory the whole compile may use, as 16G, 12000M or
+                        MiB [default: what is available, less a tenth or
+                        512 MiB]. It is split between what the read stage
+                        holds, the threads, the tile sort and the page cache
+                        for the node store; --plan shows how
   --sort-memory <MIB>   Memory the tile sort may hold before it writes runs
                         to scratch, at least 8 MiB per thread [default: half
-                        of the memory available when rendering starts]
+                        of what --memory leaves after the read stage and the
+                        threads]
+  --plan                Print the memory, thread and disk plan for this
+                        compile, and its warnings, then exit without
+                        compiling
   --temp-dir <DIR>      Scratch space [default: <FILE>.tmp, removed afterwards]
   --resume              Make the compile resumable: it records each stage it
                         completes in the scratch space and keeps them when it
@@ -473,6 +483,8 @@ struct CompileArgs {
     zoom: ZoomRange,
     threads: Option<usize>,
     sort_memory: Option<u64>,
+    memory: Option<u64>,
+    plan: bool,
     temp_dir: Option<PathBuf>,
     fetch: bool,
     /// Keep checkpoints when interrupted, and continue from them.
@@ -836,6 +848,28 @@ fn wrapped(names: &[&str]) -> String {
     text
 }
 
+/// A size in bytes from "16G", "16GiB", "12000M", "512MB" or a plain number
+/// of MiB, all binary.
+fn parse_memory(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let digits = text
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(digits);
+    let number: f64 = number.parse().ok()?;
+    let unit = unit.trim().to_ascii_lowercase();
+    let unit = unit.trim_end_matches('b').trim_end_matches('i');
+    let scale = match unit {
+        "" | "m" => 1u64 << 20,
+        "k" => 1 << 10,
+        "g" => 1 << 30,
+        "t" => 1 << 40,
+        _ => return None,
+    };
+    let bytes = number * scale as f64;
+    (bytes.is_finite() && bytes >= 1.0 && bytes < u64::MAX as f64).then_some(bytes as u64)
+}
+
 fn number<T: std::str::FromStr>(arg: &OsString, flag: &str) -> Result<T, String> {
     let text = arg.to_string_lossy();
     text.parse()
@@ -925,6 +959,8 @@ fn parse_compile(args: &[OsString]) -> Result<Command, String> {
     let mut max_zoom = ZoomRange::DEFAULT_MAX_ZOOM;
     let mut threads = None;
     let mut sort_memory = None;
+    let mut memory = None;
+    let mut plan = false;
     let mut temp_dir = None;
     let mut fetch = false;
     let mut resume = false;
@@ -1033,6 +1069,13 @@ fn parse_compile(args: &[OsString]) -> Result<Command, String> {
                         .ok_or("--sort-memory is too large")?,
                 );
             }
+            "--memory" => {
+                let text = value(&mut args, &flag)?.to_string_lossy().into_owned();
+                memory = Some(parse_memory(&text).ok_or_else(|| {
+                    format!("--memory takes a size such as 16G, 12000M or 4096 (MiB), not '{text}'")
+                })?);
+            }
+            "--plan" => plan = true,
             "--fetch" => fetch = true,
             "--resume" => resume = true,
             "--building-levels" => building_levels = true,
@@ -1206,6 +1249,8 @@ fn parse_compile(args: &[OsString]) -> Result<Command, String> {
         zoom,
         threads,
         sort_memory,
+        memory,
+        plan,
         temp_dir,
         fetch,
         resume,
@@ -2272,7 +2317,8 @@ fn compile(args: CompileArgs) -> Result<(), String> {
     let threads = args
         .threads
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-    let input = if args.changes.is_empty() {
+    // A plan reads nothing and writes nothing, the changes included.
+    let input = if args.changes.is_empty() || args.plan {
         input
     } else {
         // The changes are clipped to the extract's header box, or to the
@@ -2299,17 +2345,7 @@ fn compile(args: CompileArgs) -> Result<(), String> {
         path
     };
     let updated_input = (!args.changes.is_empty()).then(|| input.clone());
-    status.line(&format!(
-        "Compiling {} into {} (bounds {} {} {} {}, zooms {}-{}, {threads} threads)",
-        input.display(),
-        args.output.display(),
-        bounds.west,
-        bounds.south,
-        bounds.east,
-        bounds.north,
-        args.zoom.min(),
-        args.zoom.max(),
-    ));
+    let input_path = input.clone();
     let mut request =
         BasemapRequest::new(input, args.output.clone(), args.sources, temp_dir.clone());
     request.extra_inputs = args.extra_inputs;
@@ -2339,6 +2375,44 @@ fn compile(args: CompileArgs) -> Result<(), String> {
     request.schema = args.schema;
     request.resume = args.resume;
     request.data_layers = args.data_layers;
+    request.memory = args.memory;
+    // The plan picks the threads unless --threads did, and says where the
+    // memory and disk go before anything is read.
+    let plan = osm_tile_compiler::ResourcePlan::for_request(&request, args.threads);
+    let threads = plan.threads;
+    request.threads = threads;
+    if args.plan {
+        for line in plan.lines() {
+            status.line(&line);
+        }
+        for warning in plan.warnings() {
+            status.line(&format!("warning: {warning}"));
+        }
+        if let Some(error) = plan.disk_error() {
+            status.line(&format!("error: {error}"));
+        }
+        if let Some(marker) = scratch {
+            release_scratch(&temp_dir, marker)?;
+        }
+        return Ok(());
+    }
+    status.line(&format!(
+        "Compiling {} into {} (bounds {} {} {} {}, zooms {}-{}, {threads} threads)",
+        input_path.display(),
+        args.output.display(),
+        bounds.west,
+        bounds.south,
+        bounds.east,
+        bounds.north,
+        args.zoom.min(),
+        args.zoom.max(),
+    ));
+    for line in plan.lines() {
+        status.line(&format!("  {line}"));
+    }
+    for warning in plan.warnings() {
+        status.line(&format!("warning: {warning}"));
+    }
     if args.resume && osm_tile_compiler::checkpoint_directory(&request).is_dir() {
         status.line(&format!(
             "Resuming from the checkpoint in {}",
@@ -3001,4 +3075,22 @@ fn describe(path: &Path, report: &ArchiveReport) -> String {
         }
     }
     text
+}
+
+#[cfg(test)]
+mod memory_flag_tests {
+    use super::parse_memory;
+
+    #[test]
+    fn reads_memory_sizes() {
+        assert_eq!(parse_memory("16G"), Some(16 << 30));
+        assert_eq!(parse_memory("16GiB"), Some(16 << 30));
+        assert_eq!(parse_memory("1.5g"), Some(3 << 29));
+        assert_eq!(parse_memory("12000M"), Some(12000 << 20));
+        assert_eq!(parse_memory("512MB"), Some(512 << 20));
+        assert_eq!(parse_memory("4096"), Some(4096 << 20));
+        assert_eq!(parse_memory("lots"), None);
+        assert_eq!(parse_memory("16X"), None);
+        assert_eq!(parse_memory("0"), None);
+    }
 }

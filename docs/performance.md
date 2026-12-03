@@ -191,10 +191,9 @@ runs. The compile expects to spill three times its input PBF's size (2.5 to
 between them, each worker's next buffer holds the bytes still expected,
 spread over the runs left to 96. Near and past the estimate, a quarter of
 what was spilled is taken to be still to come. A buffer at most doubles at
-once and never exceeds its share of the sort memory: half of what is
-available when rendering starts (Linux: `MemAvailable` and cgroup limits;
-Windows: available physical memory; macOS: half the installed memory;
-elsewhere the buffers stay at 8 MiB). `--sort-memory <MIB>` or
+once and never exceeds its share of the sort memory: the sort's account in
+the compile's memory budget (see "Memory budget" below; elsewhere than Linux,
+macOS and Windows the buffers stay at 8 MiB). `--sort-memory <MIB>` or
 `BasemapRequest::sort_memory` sets it instead. When memory caps the
 buffers, as on a planet, an intermediate pass merges only the smallest runs
 needed to leave 128, which are the small early ones. Extracts that spill
@@ -227,6 +226,46 @@ machine with four times the memory per worker.
 | main | 30,032 | 7.4 s | 40.1 s | 452 MiB |
 | memory-sized, `--sort-memory 16` | 314 | 3.4 s | 34.5 s | 461 MiB |
 | memory-sized, `--sort-memory 64` | 148 | 0.0 s | 29.3 s | 502 MiB |
+
+### Memory budget
+
+Since 2026-12-03 (experiment branch) a compile works from one memory budget:
+`--memory` or `BasemapRequest::memory`, by default what the machine has
+available less a tenth or 512 MiB. On Linux the reading leaves reclaimable
+page cache out of a cgroup's usage; on macOS it is free, inactive, purgeable
+and speculative pages. `ResourcePlan` splits the budget into what the read
+stage holds (estimated at 0.45 bytes per input byte), 96 MiB per thread, the
+tile sort (half of the rest) and page cache for the node store (the other
+half). Once pass 1 is done, the sort's share is worked out again from the
+memory the process holds then. Threads are cut below the core count only when
+each could not have 160 MiB. `--plan` prints the split, the disk space the
+compile needs and the warnings, and exits; a compile prints the same lines
+first, and refuses to start when the scratch disk can't hold the node store.
+
+osm-pbf-ingest maps the node store with `MADV_RANDOM`. Lookups jump around
+the whole file, and once it no longer fit in page cache the default readahead
+read 128 KiB per lookup and evicted the pages other lookups needed.
+
+Measured on 2026-12-02 and 03 in a cloud container (4 vCPU, 15 GiB, about
+500 MB/s disk), openstreetmap.fr Poland (2.44 GB), `--omit-sources all`,
+4 threads, page cache dropped before each run, the compile in a cgroup v1
+memory limit, which charges page cache too. One run each.
+
+| Build | Memory limit | Read stage | Disk read | Peak anonymous | Compile |
+|---|---|---|---|---|---|
+| main | none | 137 to 142 s | 2.3 GB | 1,666 MiB | 246 to 257 s |
+| branch | none | 138 s | 2.3 GB | 1,670 MiB | 255 s |
+| main | 2.6 GB | 292 s | 141 GB | 1,653 MiB | 404 s |
+| main + `MADV_RANDOM` | 2.6 GB | 211 s | 16 GB | 1,671 MiB | 323 s |
+| branch | 2.6 GB | 198 s | 10.5 GB | 1,325 MiB | 312 s |
+| main + `MADV_RANDOM` | 2.1 GB | 270 s | 29 GB | 1,671 MiB | 379 s |
+| branch | 2.1 GB | 238 s | 15 GB | 1,130 MiB | 377 s |
+
+Every archive is byte-identical. Under a limit the budget gives the sort less
+(318 MiB at 2.6 GB, 32 MiB at 2.1 GB, against up to 5.3 GiB without one), so
+the compile holds 20 to 32% less anonymous memory and leaves it to the node
+store's pages; at 2.1 GB that bought an intermediate merge of the runs and
+came out even. The speed under pressure is mostly the readahead hint's.
 
 ### Sizing sort runs from the input
 
