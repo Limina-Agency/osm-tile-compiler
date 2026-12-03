@@ -556,7 +556,8 @@ fn put_geometry<S: Sink>(sink: &mut S, geometry: &TileGeometry) {
             put_path(sink, &mut previous, points, false);
         }
         TileGeometry::Line { scale_exp, paths } => {
-            sink.part(META).extend_from_slice(&[GEOMETRY_LINE, *scale_exp]);
+            sink.part(META)
+                .extend_from_slice(&[GEOMETRY_LINE, *scale_exp]);
             put_varint(sink.part(COUNTS), paths.len() as u64);
             for path in paths {
                 put_path(sink, &mut previous, path, false);
@@ -628,9 +629,10 @@ fn put_attrs<S: Sink>(sink: &mut S, attrs: &AttrMap) {
                 sink.part(ATTR_VALUES)
                     .extend_from_slice(&value.to_bits().to_le_bytes());
             }
-            AttrValue::Bool(value) => sink
-                .part(ATTR_KEYS_STREAM)
-                .push(if *value { VALUE_TRUE } else { VALUE_FALSE }),
+            AttrValue::Bool(value) => {
+                sink.part(ATTR_KEYS_STREAM)
+                    .push(if *value { VALUE_TRUE } else { VALUE_FALSE })
+            }
         }
     }
 }
@@ -774,7 +776,10 @@ fn read_path<'a, S: Source<'a>>(
     let coords = source.part(COORDS);
     let mut points = Vec::with_capacity(stored + usize::from(closed));
     for _ in 0..stored {
-        let point = TilePoint::new(coords.coordinate(previous.x)?, coords.coordinate(previous.y)?);
+        let point = TilePoint::new(
+            coords.coordinate(previous.x)?,
+            coords.coordinate(previous.y)?,
+        );
         points.push(point);
         *previous = point;
     }
@@ -814,8 +819,7 @@ fn read_geometry<'a, S: Source<'a>>(source: &mut S) -> Result<TileGeometry, Stri
             TileGeometry::Polygon(groups)
         }
         GEOMETRY_FILLED => TileGeometry::FilledPolygon {
-            buffer_pixels: i16::try_from(source.part(META).zigzag()?)
-                .map_err(|e| e.to_string())?,
+            buffer_pixels: i16::try_from(source.part(META).zigzag()?).map_err(|e| e.to_string())?,
         },
         _ => return Err("Unknown OMT record geometry".into()),
     })
@@ -1126,8 +1130,15 @@ pub(super) struct Payload {
 
 impl Payload {
     /// The payload whose parts are `ranges` of `block`.
-    pub(super) fn new(block: std::sync::Arc<Vec<u8>>, ranges: [(u32, u32); PAYLOAD_STREAMS]) -> Self {
-        debug_assert!(ranges.iter().all(|&(start, end)| start <= end && end as usize <= block.len()));
+    pub(super) fn new(
+        block: std::sync::Arc<Vec<u8>>,
+        ranges: [(u32, u32); PAYLOAD_STREAMS],
+    ) -> Self {
+        debug_assert!(
+            ranges
+                .iter()
+                .all(|&(start, end)| start <= end && end as usize <= block.len())
+        );
         Self { block, ranges }
     }
 
@@ -1591,7 +1602,11 @@ pub(super) mod tests {
             vec![(0, 0), (40, 0), (40, 40), (0, 1)],
             vec![(5, 5), (5, 5)],
             vec![(5, 5)],
-            vec![(i32::MIN, i32::MAX), (i32::MAX, i32::MIN), (i32::MIN, i32::MAX)],
+            vec![
+                (i32::MIN, i32::MAX),
+                (i32::MAX, i32::MIN),
+                (i32::MIN, i32::MAX),
+            ],
         ]
         .into_iter()
         .enumerate()
@@ -1653,9 +1668,8 @@ pub(super) mod tests {
             assert_eq!(&joined, payload);
             // A part cut short or overlong is refused.
             for stream in 0..PAYLOAD_STREAMS {
-                let decode = |parts| {
-                    decode_split(parts, record.tile_id, record.layer.clone(), 0, 0)
-                };
+                let decode =
+                    |parts| decode_split(parts, record.tile_id, record.layer.clone(), 0, 0);
                 let mut long = parts.map(<[u8]>::to_vec);
                 long[stream].push(0);
                 assert!(decode(long.each_ref().map(Vec::as_slice)).is_err());

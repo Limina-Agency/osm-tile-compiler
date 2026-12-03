@@ -426,9 +426,8 @@ impl<R: Read> RunReader<R> {
         })?;
         self.payload = Arc::new(payload);
         self.positions = [0; STREAMS];
-        for stream in 1..PAYLOAD_STREAMS {
-            self.positions[2 + stream] = ends[stream - 1];
-        }
+        // Each payload stream starts where the one before ends.
+        self.positions[3..].copy_from_slice(&ends[..PAYLOAD_STREAMS - 1]);
         self.ends = ends;
         self.records = records as u32;
         self.previous = Previous::default();
@@ -503,7 +502,10 @@ impl<R: Read> RunReader<R> {
             let end = self.ends[i] - parts[i].remaining();
             (starts[i] as u32, end as u32)
         });
-        if ranges.iter().map(|&(start, end)| (end - start) as usize).sum::<usize>()
+        if ranges
+            .iter()
+            .map(|&(start, end)| (end - start) as usize)
+            .sum::<usize>()
             > MAX_RECORD_BYTES
         {
             return Err("OMT record exceeds bounded record limit".into());
