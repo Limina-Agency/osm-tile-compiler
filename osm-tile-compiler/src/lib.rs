@@ -141,7 +141,7 @@ pub use omt::{
 };
 pub use output::{OutputFormat, TileCompression, TileFormat};
 pub use request::{Area, AreaPolygon, LayerName, LayerSelection, ReadScope, ZoomRange};
-pub use resources::ResourcePlan;
+pub use resources::{ResourcePlan, ShardPlan};
 pub use search::{
     SEARCH_INDEX_FORMAT, SEARCH_INDEX_VERSION, SearchHit, SearchIndex, SearchIndexReport,
     SearchQuery, fold_search_text, search_index_path, write_search_index,
