@@ -5,8 +5,13 @@
 /// reclaiming, as far as the platform says; `None` where it can't tell.
 ///
 /// Linux: `MemAvailable`, lowered to the room left under a cgroup memory
-/// limit. macOS: half the installed memory, since the kernel has no cheap
-/// equivalent of `MemAvailable`. Windows: the available physical memory.
+/// limit. The cgroup's own count includes page cache charged to it, which the
+/// kernel drops before it reclaims anything else, so the room is the limit
+/// less the working set (usage less inactive file pages), as the kubelet
+/// counts it. macOS: free, inactive, purgeable and speculative pages, the
+/// ones the kernel hands out without compressing or swapping; half the
+/// installed memory where that can't be read. Windows: the available
+/// physical memory.
 /// Phones say `None`: an app's share of memory there is far below what the
 /// system reports, and going over it gets the app killed.
 pub(crate) fn available_bytes() -> Option<u64> {
@@ -56,7 +61,10 @@ mod platform {
                 let base = format!("/sys/fs/cgroup{path}");
                 let limit = number(format!("{base}/memory.max"))?;
                 let used = number(format!("{base}/memory.current")).unwrap_or(0);
-                return Some(limit.saturating_sub(used));
+                let cache = read(&format!("{base}/memory.stat"))
+                    .and_then(|stat| stat_value(&stat, "inactive_file"))
+                    .unwrap_or(0);
+                return Some(limit.saturating_sub(used.saturating_sub(cache)));
             }
             if controllers.split(',').any(|c| c == "memory") {
                 // cgroup v1: an unlimited group reports a limit near 2^63.
@@ -66,10 +74,22 @@ mod platform {
                     return None;
                 }
                 let used = number(format!("{base}/memory.usage_in_bytes")).unwrap_or(0);
-                return Some(limit.saturating_sub(used));
+                // `total_` counts the group's descendants too, as the usage does.
+                let cache = read(&format!("{base}/memory.stat"))
+                    .and_then(|stat| stat_value(&stat, "total_inactive_file"))
+                    .unwrap_or(0);
+                return Some(limit.saturating_sub(used.saturating_sub(cache)));
             }
         }
         None
+    }
+
+    /// The value of `key` in a cgroup `memory.stat` file.
+    pub(super) fn stat_value(stat: &str, key: &str) -> Option<u64> {
+        stat.lines().find_map(|line| {
+            let (name, value) = line.split_once(' ')?;
+            (name == key).then(|| value.trim().parse().ok()).flatten()
+        })
     }
 }
 
@@ -88,20 +108,60 @@ mod platform {
     }
 
     pub(super) fn available_bytes() -> Option<u64> {
-        let mut total = 0u64;
+        reclaimable_pages().or_else(|| installed().map(|total| total / 2))
+    }
+
+    fn sysctl_u64(name: &std::ffi::CStr) -> Option<u64> {
+        let mut value = 0u64;
         let mut len = size_of::<u64>();
-        // SAFETY: `hw.memsize` is a 64-bit integer; `total` and `len` describe
-        // a buffer of that size, and no new value is set.
+        // SAFETY: the names asked for are integers of at most 64 bits;
+        // `value` and `len` describe a buffer of that size, and no new
+        // value is set.
         let status = unsafe {
             sysctlbyname(
-                c"hw.memsize".as_ptr(),
-                (&raw mut total).cast(),
+                name.as_ptr(),
+                (&raw mut value).cast(),
                 &raw mut len,
                 std::ptr::null_mut(),
                 0,
             )
         };
-        (status == 0 && len == size_of::<u64>()).then_some(total / 2)
+        (status == 0 && (len == 4 || len == 8)).then_some(value)
+    }
+
+    fn installed() -> Option<u64> {
+        sysctl_u64(c"hw.memsize")
+    }
+
+    /// Free, inactive, purgeable and speculative pages, which the kernel
+    /// gives out without compressing or swapping anything: roughly what
+    /// Activity Monitor shows as not under pressure.
+    #[allow(deprecated)] // libc points to the mach2 crate for these.
+    fn reclaimable_pages() -> Option<u64> {
+        let mut stats = std::mem::MaybeUninit::<libc::vm_statistics64>::zeroed();
+        let mut count = (size_of::<libc::vm_statistics64>() / size_of::<libc::integer_t>())
+            as libc::mach_msg_type_number_t;
+        // SAFETY: `stats` is a zeroed vm_statistics64 and `count` its size in
+        // integers, as HOST_VM_INFO64 requires; the host port needs no release.
+        let status = unsafe {
+            libc::host_statistics64(
+                libc::mach_host_self(),
+                libc::HOST_VM_INFO64,
+                stats.as_mut_ptr().cast(),
+                &raw mut count,
+            )
+        };
+        if status != libc::KERN_SUCCESS {
+            return None;
+        }
+        // SAFETY: the call succeeded and filled the structure.
+        let stats = unsafe { stats.assume_init() };
+        let page = sysctl_u64(c"hw.pagesize").filter(|&size| size > 0)?;
+        let pages = u64::from(stats.free_count)
+            + u64::from(stats.inactive_count)
+            + u64::from(stats.purgeable_count)
+            + u64::from(stats.speculative_count);
+        Some(pages.saturating_mul(page)).filter(|&bytes| bytes > 0)
     }
 }
 
@@ -155,7 +215,7 @@ mod platform {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::platform::{cgroup_room, mem_available};
+    use super::platform::{cgroup_room, mem_available, stat_value};
     use std::collections::HashMap;
 
     #[test]
@@ -185,6 +245,37 @@ mod tests {
         assert_eq!(cgroup_room("4:memory:/v1\n1:cpu:/x\n", read), Some(1500));
         assert_eq!(cgroup_room("4:cpu,memory:/v1free\n", read), None);
         assert_eq!(cgroup_room("", read), None);
+    }
+
+    #[test]
+    fn leaves_page_cache_out_of_cgroup_usage() {
+        let files = HashMap::from([
+            ("/sys/fs/cgroup/job/memory.max", "1000\n"),
+            ("/sys/fs/cgroup/job/memory.current", "900\n"),
+            (
+                "/sys/fs/cgroup/job/memory.stat",
+                "anon 300\nfile 600\nactive_file 100\ninactive_file 500\n",
+            ),
+            ("/sys/fs/cgroup/memory/v1/memory.limit_in_bytes", "2000\n"),
+            ("/sys/fs/cgroup/memory/v1/memory.usage_in_bytes", "1900\n"),
+            (
+                "/sys/fs/cgroup/memory/v1/memory.stat",
+                "inactive_file 10\ntotal_rss 400\ntotal_inactive_file 1200\n",
+            ),
+        ]);
+        let read = |path: &str| files.get(path).map(|s| s.to_string());
+        // 900 used, 500 of it reclaimable cache: 400 working set.
+        assert_eq!(cgroup_room("0::/job\n", read), Some(600));
+        // v1 takes the hierarchical figure, as the usage is.
+        assert_eq!(cgroup_room("4:memory:/v1\n", read), Some(1300));
+    }
+
+    #[test]
+    fn reads_memory_stat_values() {
+        let stat = "file 10\ninactive_file 7\ntotal_inactive_file 9\n";
+        assert_eq!(stat_value(stat, "inactive_file"), Some(7));
+        assert_eq!(stat_value(stat, "total_inactive_file"), Some(9));
+        assert_eq!(stat_value(stat, "missing"), None);
     }
 
     #[test]
