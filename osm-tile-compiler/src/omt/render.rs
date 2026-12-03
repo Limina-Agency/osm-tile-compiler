@@ -1044,7 +1044,10 @@ pub(super) fn emit_records(
     let unit_geometry = std::cell::OnceCell::new();
     let unit_source = std::cell::OnceCell::new();
     let all_attrs = std::cell::OnceCell::new();
-    let university_min_size = feature.attrs.contains_key("__university_min_size");
+    // Only consulted with a min-size source geometry, so the attribute is
+    // looked up only then.
+    let university_min_size = feature.min_size_source_geometry.is_some()
+        && feature.attrs.contains_key("__university_min_size");
     for z in feature.min_zoom.max(minzoom)..=feature.max_zoom.min(maxzoom) {
         let size = if z == maxzoom {
             feature.min_size_at_max_zoom
