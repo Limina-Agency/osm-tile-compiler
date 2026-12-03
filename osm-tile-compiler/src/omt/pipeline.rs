@@ -464,6 +464,13 @@ impl<P: Profile> Worker<'_, P> {
         if !self.target.selection.keep(&mut feature) {
             return Ok(());
         }
+        #[cfg(feature = "benchmark-profiling")]
+        super::render_dump::dump::record(
+            &feature,
+            self.target.region.bounds,
+            self.target.min_zoom,
+            self.target.max_zoom,
+        );
         let mut index = 0u32;
         // The records of one zoom share everything but their tile and
         // geometry (`emit_records`), so their attributes are encoded once,
