@@ -73,8 +73,22 @@ impl TileGeometry {
         match self {
             Self::Point(points) => (!points.is_empty()).then_some(MvtShape::Points(points)),
             Self::Line { scale_exp, paths } => {
-                let divisor = 2_f64.powi(i32::from(*scale_exp));
-                let round = |v: i32| (f64::from(v) / divisor + 0.5).floor() as i32;
+                let scale_exp = u32::from(*scale_exp);
+                let divisor = 2_f64.powi(scale_exp as i32);
+                // floor(v / 2^k + 0.5) in integers: up to k = 22 the float
+                // form is exact for any i32, so both give the same value.
+                let half = if scale_exp <= 22 {
+                    (1_i64 << scale_exp) >> 1
+                } else {
+                    0
+                };
+                let round = |v: i32| {
+                    if scale_exp <= 22 {
+                        ((i64::from(v) + half) >> scale_exp) as i32
+                    } else {
+                        (f64::from(v) / divisor + 0.5).floor() as i32
+                    }
+                };
                 let lines = paths
                     .iter()
                     .filter_map(|path| {
@@ -156,6 +170,47 @@ fn written_ring(ring: &[TilePoint]) -> Option<&[TilePoint]> {
 mod tests {
     use super::*;
     use fast_mvt::{MvtLayerBuilder, MvtReaderRef};
+
+    /// Line points round as `floor(v / 2^k + 0.5)` in floats would, for
+    /// every scale and across the i32 range.
+    #[test]
+    fn line_rounding_matches_float_rounding() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut values: Vec<i32> = vec![i32::MIN, i32::MIN + 1, -1, 0, 1, i32::MAX - 1, i32::MAX];
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            values.push(state as i32);
+            values.push((state >> 40) as i32 - (1 << 23));
+        }
+        for scale_exp in [0_u8, 1, 2, 5, 8, 12, 16, 17, 20, 22, 23, 30] {
+            let divisor = 2_f64.powi(i32::from(scale_exp));
+            let paths = vec![
+                values
+                    .iter()
+                    .map(|&v| TilePoint::new(v, v ^ 0x55))
+                    .collect(),
+            ];
+            let Some(MvtShape::Lines(lines)) =
+                (TileGeometry::Line { scale_exp, paths }).mvt_shape()
+            else {
+                panic!("a line is left");
+            };
+            let mut expected: Vec<MvtCoord> = values
+                .iter()
+                .map(|&v| {
+                    let round = |v: i32| (f64::from(v) / divisor + 0.5).floor() as i32;
+                    MvtCoord {
+                        x: round(v),
+                        y: round(v ^ 0x55),
+                    }
+                })
+                .collect();
+            expected.dedup();
+            assert_eq!(lines, vec![expected], "scale_exp {scale_exp}");
+        }
+    }
 
     /// The commands written for `geometry`, read back from an encoded tile.
     fn commands(geometry: &TileGeometry) -> Option<Vec<u32>> {
