@@ -1013,8 +1013,14 @@ fn render<P: profile::Profile>(
                 .map(|path| ingest::global_membership_keys(path.as_ref(), &request.temp_dir))
                 .transpose()?
                 .map(Arc::new);
+            let size = |path: &PathBuf| std::fs::metadata(path).map_or(0, |m| m.len());
+            let total: u64 = shards.iter().map(|(path, _)| size(path)).sum();
             for (number, (path, own)) in shards.iter().enumerate() {
                 let shard_start = Instant::now();
+                // Each shard's pass 2 adds only its share of the input's.
+                let budget = request
+                    .memory_budget
+                    .map(|budget| budget.for_shard(size(path), total));
                 // Resets the peak resident size, so each shard reports its own.
                 let _ = std::fs::write("/proc/self/clear_refs", "5");
                 ingest::read_osm(
@@ -1025,7 +1031,7 @@ fn render<P: profile::Profile>(
                     &profile,
                     control,
                     None,
-                    request.memory_budget.as_ref(),
+                    budget.as_ref(),
                     Some(*own),
                     global.clone(),
                     &mut progress,

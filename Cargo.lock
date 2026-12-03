@@ -1631,7 +1631,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "osm-pbf-ingest"
 version = "0.7.0"
-source = "git+https://github.com/Limina-Agency/osm-pbf-ingest?branch=experiment%2Fresource-aware-compiles#2a0157ca9bbd191105b6601af77ceef8b9df46d9"
+source = "git+https://github.com/Limina-Agency/osm-pbf-ingest?branch=experiment%2Fcheaper-sharding#1cffdb3e16ac03f1f25af7726e798ab76b8f16ed"
 dependencies = [
  "buffa",
  "compact_str",

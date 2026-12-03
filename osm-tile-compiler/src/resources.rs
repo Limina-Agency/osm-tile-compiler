@@ -40,6 +40,21 @@ const SORT_FLOOR_PER_THREAD: u64 = 8 * MIB;
 /// Memory kept back from the budget for everything the plan does not count.
 const HEADROOM_MIN: u64 = 512 * MIB;
 
+/// Experiment (sharding): shard files from the built-in splitter, zlib level
+/// 1 and no object metadata (Poland: 2.32 GB from 2.44 GB, 0.95).
+const SHARD_FILES_PER_PBF: (u64, u64) = (19, 20);
+/// Experiment (sharding): the largest of node-balanced shards against an
+/// even share, with the objects copied across edges (Poland, 16 shards:
+/// 1.23 times the mean way count, 2% more nodes; 64 shards: 1.35, 5.5%).
+const SHARD_SKEW: (u64, u64) = (13, 10);
+/// Experiment (sharding): below this share of the node store in page cache
+/// the read stage slows down by more than a split costs (Poland: splitting
+/// takes about 30% of the read stage; the read stage takes 1.5 times as long
+/// with 60% cached).
+const SHARD_BELOW_CACHED: f64 = 0.6;
+/// Experiment (sharding): inputs smaller than this never shard.
+const SHARD_MIN_PBF: u64 = GIB;
+
 /// Where a compile's memory and disk go, worked out before it starts.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -77,6 +92,23 @@ pub struct ResourcePlan {
     pub shared_disk: bool,
     /// Whether the request set the sort memory itself, which then stands.
     sort_requested: bool,
+    /// Experiment (sharding): the shards that would fit the read stage in
+    /// the budget, when one read stage would not.
+    pub shards: Option<ShardPlan>,
+}
+
+/// Experiment (sharding): a read stage split into node-balanced shards, each
+/// read in turn into the one sort.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct ShardPlan {
+    pub count: usize,
+    /// What the largest shard's read stage holds, its node store cached.
+    pub per_shard: u64,
+    /// What one read stage over the whole input would hold, likewise.
+    pub unsharded: u64,
+    /// The shard files on the scratch disk.
+    pub files: u64,
 }
 
 /// What the plan is worked out from, apart from the machine.
@@ -158,6 +190,16 @@ impl ResourcePlan {
             .sort_memory
             .or_else(|| left.map(|left| (left / 2).max(SORT_FLOOR_PER_THREAD * threads as u64)));
         let node_store_cache = left.map(|left| left.saturating_sub(sort.unwrap_or(0)));
+        let shards = memory.and_then(|memory| {
+            Self::shards_for(
+                inputs.pbf_bytes,
+                memory,
+                ingest,
+                node_store,
+                thread_scratch,
+                threads,
+            )
+        });
         Self {
             cores,
             threads,
@@ -175,7 +217,42 @@ impl ResourcePlan {
             output_free: None,
             shared_disk: false,
             sort_requested: inputs.sort_memory.is_some(),
+            shards,
         }
+    }
+
+    /// Experiment (sharding): the fewest node-balanced shards whose largest
+    /// read stage, its node store wholly cached, fits beside the threads'
+    /// scratch and a sort of at least 64 MiB a thread; `None` when one read
+    /// stage keeps enough of its node store cached, or the input is small.
+    fn shards_for(
+        pbf_bytes: u64,
+        memory: u64,
+        ingest: u64,
+        node_store: u64,
+        thread_scratch: u64,
+        threads: usize,
+    ) -> Option<ShardPlan> {
+        if pbf_bytes < SHARD_MIN_PBF {
+            return None;
+        }
+        let sort = MIN_SORT_PER_THREAD * threads as u64;
+        let cached = memory.saturating_sub(ingest + thread_scratch + sort);
+        if cached as f64 >= node_store as f64 * SHARD_BELOW_CACHED {
+            return None;
+        }
+        let unsharded = ingest + node_store;
+        let room = memory.saturating_sub(thread_scratch + sort);
+        let per_shard = |count: u64| unsharded / count / SHARD_SKEW.1 * SHARD_SKEW.0;
+        let count = (2..=osm_pbf_ingest::changes::MAX_SHARDS as u64)
+            .find(|count| per_shard(*count) <= room)
+            .unwrap_or(osm_pbf_ingest::changes::MAX_SHARDS as u64);
+        Some(ShardPlan {
+            count: count as usize,
+            per_shard: per_shard(count),
+            unsharded,
+            files: pbf_bytes / SHARD_FILES_PER_PBF.1 * SHARD_FILES_PER_PBF.0,
+        })
     }
 
     /// What the read stage still needs once pass 1 is done, so that the sort
@@ -242,6 +319,16 @@ impl ResourcePlan {
                 gib(self.node_store)
             )),
         }
+        if let Some(shards) = &self.shards {
+            lines.push(format!(
+                "Read stage (experiment): {} node-balanced shards of ~{} each, as one read \
+                 stage would hold ~{}; the split writes ~{} of shard files first",
+                shards.count,
+                gib(shards.per_shard),
+                gib(shards.unsharded),
+                gib(shards.files)
+            ));
+        }
         let free = |free: Option<u64>| {
             free.map_or("free space unknown".into(), |f| format!("{} free", gib(f)))
         };
@@ -284,6 +371,7 @@ impl ResourcePlan {
             ));
         }
         if let Some(cached) = self.node_store_cached()
+            && self.shards.is_none()
             && cached < 0.5
             && self.node_store >= GIB
         {
@@ -361,6 +449,16 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
+    /// Experiment (sharding): the budget for one shard's read stage, whose
+    /// pass 2 adds its share of what the whole input's would.
+    pub(crate) fn for_shard(&self, shard_bytes: u64, total_bytes: u64) -> Self {
+        let share = shard_bytes as f64 / total_bytes.max(1) as f64;
+        Self {
+            pass2: (self.pass2 as f64 * share) as u64,
+            ..*self
+        }
+    }
+
     /// The sort's ceiling after pass 1, from the memory the process holds
     /// now; `None` where that can't be read.
     pub(crate) fn sort_after_index(&self) -> Option<u64> {
@@ -542,8 +640,12 @@ mod tests {
         let plan = ResourcePlan::work_out(&inputs(31, Some(16), None), 8);
         assert!(plan.threads < 8 && plan.threads >= 1);
         assert!(plan.threads_reason.is_some());
+        // The node store warning gives way to the experimental shard plan.
         let warnings = plan.warnings().join("\n");
-        assert!(warnings.contains("node store"), "{warnings}");
+        assert!(
+            warnings.contains("node store") || plan.shards.is_some(),
+            "{warnings}"
+        );
     }
 
     #[test]
@@ -596,6 +698,45 @@ mod tests {
         assert!(plan.disk_error().is_none());
         plan.shared_disk = true;
         assert!(!plan.warnings().is_empty());
+    }
+
+    #[test]
+    fn poland_on_16_gib_does_not_shard() {
+        let plan = ResourcePlan::work_out(&inputs_bytes(2_438_053_031, 16), 4);
+        assert_eq!(plan.shards, None);
+    }
+
+    #[test]
+    fn poland_on_a_2_gib_budget_shards_a_few_ways() {
+        let plan = ResourcePlan::work_out(&inputs_bytes(2_438_053_031, 2), 4);
+        let shards = plan.shards.clone().expect("shards");
+        assert!((2..=8).contains(&shards.count), "{shards:?}");
+        assert!(shards.per_shard + plan.thread_scratch <= plan.memory.unwrap());
+    }
+
+    #[test]
+    fn europe_on_16_gib_shards_so_each_read_stage_fits() {
+        let plan = ResourcePlan::work_out(&inputs(31, Some(16), Some(8)), 8);
+        let shards = plan.shards.clone().expect("shards");
+        assert!((4..=16).contains(&shards.count), "{shards:?}");
+        assert!(shards.per_shard + plan.thread_scratch <= plan.memory.unwrap());
+        assert!(plan.lines().iter().any(|line| line.contains("shards")));
+    }
+
+    #[test]
+    fn small_inputs_never_shard() {
+        let plan = ResourcePlan::work_out(&inputs_bytes(500 * MIB, 1), 4);
+        assert_eq!(plan.shards, None);
+    }
+
+    fn inputs_bytes(pbf_bytes: u64, memory_gib: u64) -> Inputs {
+        Inputs {
+            pbf_bytes,
+            merged_inputs: false,
+            memory: Some(memory_gib * GIB),
+            sort_memory: None,
+            threads: Some(4),
+        }
     }
 
     #[test]

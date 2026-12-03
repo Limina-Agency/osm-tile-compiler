@@ -42,6 +42,7 @@ todo = "warn"
 unimplemented = "warn"
 
 # Experiment branch: osm-pbf-ingest's matching branch (random-access hint on
-# the mapped node store). Drop this once that change is released.
+# the mapped node store, and the built-in splitter for sharded compiles).
+# Drop this once those changes are released.
 [patch.crates-io]
-osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", branch = "experiment/resource-aware-compiles" }
+osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", branch = "experiment/cheaper-sharding" }
