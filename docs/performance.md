@@ -231,12 +231,16 @@ machine with four times the memory per worker.
 
 Since 2026-12-03 (experiment branch) a compile works from one memory budget:
 `--memory` or `BasemapRequest::memory`, by default what the machine has
-available less a tenth or 512 MiB. On Linux the reading leaves reclaimable
-page cache out of a cgroup's usage; on macOS it is free, inactive, purgeable
-and speculative pages. `ResourcePlan` splits the budget into what the read
-stage holds (estimated at 0.45 bytes per input byte), 96 MiB per thread, the
-tile sort (half of the rest) and page cache for the node store (the other
-half). Once pass 1 is done, the sort's share is worked out again from the
+available less a tenth or 512 MiB. On Linux the reading leaves the page
+cache no process maps out of a cgroup's usage, active pages too (counting
+only inactive ones made Germany's sort spill anywhere from 200 to 1,700 runs,
+depending on what had been read last); on macOS it is free, inactive,
+purgeable and speculative pages. `ResourcePlan` splits the budget into what
+the read stage holds (estimated at 0.30 bytes per input byte), 96 MiB per
+thread, the tile sort (half of the rest) and page cache for the node store
+(the other half). When half would hold runs too small for the final merge to
+take in one pass (about 3 bytes spilled per input byte, aimed at 96 runs),
+the sort takes what it needs, up to three quarters of the rest. Once pass 1 is done, the sort's share is worked out again from the
 memory the process holds then. Threads are cut below the core count only when
 each could not have 160 MiB. `--plan` prints the split, the disk space the
 compile needs and the warnings, and exits; a compile prints the same lines
@@ -266,6 +270,22 @@ Every archive is byte-identical. Under a limit the budget gives the sort less
 the compile holds 20 to 32% less anonymous memory and leaves it to the node
 store's pages; at 2.1 GB that bought an intermediate merge of the runs and
 came out even. The speed under pressure is mostly the readahead hint's.
+
+Since 2026-12-03 (integration branch) pass 1 keeps only the relations the
+read stage uses: areas (`multipolygon`, `boundary`, `land_area`) and those
+whose memberships the profile reads. In Poland that is 175,000 of 292,000
+relations and 1.8 of 5.7 million members; bus and bicycle routes,
+restrictions and public transport go. A member's role is an interned handle,
+16 bytes a member rather than 40, and the ways relations join keep their node
+IDs as varint deltas. Same container, no limit, back to back:
+
+| Build | Held after pass 1 | Peak anonymous | Compile |
+|---|---|---|---|
+| integration, before | (0.47 GiB on 12-02) | 1,687 MiB | 191 s |
+| relations kept by the profile, roles interned | 353 MiB | 1,356 MiB | 200 s |
+| and packed member ways | 317 MiB | 1,177 MiB | 190 s |
+
+Berlin, Pomorskie, Malopolskie and Poland come out byte-identical.
 
 ### Sizing sort runs from the input
 
