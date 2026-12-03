@@ -49,6 +49,7 @@ hex = "0.4"
 fast-mvt = { workspace = true }
 regex = "1.13.2"
 rustc-hash = "2"
+smallvec = "1"
 icu_experimental = "0.7"
 unicode-script = "0.5"
 unicode-normalization = "0.1.26"

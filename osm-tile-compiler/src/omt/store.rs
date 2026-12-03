@@ -24,6 +24,7 @@ use geo::{Area, BoundingRect, Buffer, Intersects, Relate, unary_union};
 #[cfg(test)]
 use geo::{Distance, Euclidean};
 use geo_types::{Coord, LineString, MultiPolygon, Polygon, Rect};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
 use std::collections::binary_heap::PeekMut;
@@ -2358,11 +2359,12 @@ fn gzip(bytes: &[u8], level: u32) -> std::io::Result<Vec<u8>> {
 
 fn point_density(records: Vec<Record>) -> Vec<Record> {
     let mut grids: BTreeMap<(i64, i64), usize> = BTreeMap::new();
-    let mut house_best: BTreeMap<String, Record> = BTreeMap::new();
+    // Only looked up, never iterated: the order comes from house_partitions.
+    let mut house_best: FxHashMap<String, Record> = FxHashMap::default();
     // Every partition in encounter order: groupingBy's computeIfAbsent can
     // resize the map even on a call that finds an existing key.
     let mut house_partitions = vec![];
-    let mut ordinary = vec![];
+    let mut ordinary = Vec::with_capacity(records.len());
     for record in records {
         if record.layer == "housenumber"
             && let Some(AttrValue::String(partition)) = record.attrs.get("__housenumber_partition")
@@ -2372,15 +2374,21 @@ fn point_density(records: Vec<Record>) -> Vec<Record> {
                 Some(AttrValue::Bool(true))
             );
             house_partitions.push(partition.clone());
-            let replace = house_best.get(partition).is_none_or(|old| {
-                !has_name
-                    && matches!(
-                        old.attrs.get("__housenumber_has_name"),
-                        Some(AttrValue::Bool(true))
-                    )
-            });
-            if replace {
-                house_best.insert(partition.clone(), record);
+            match house_best.get_mut(partition) {
+                None => {
+                    let partition = partition.clone();
+                    house_best.insert(partition, record);
+                }
+                Some(old) => {
+                    if !has_name
+                        && matches!(
+                            old.attrs.get("__housenumber_has_name"),
+                            Some(AttrValue::Bool(true))
+                        )
+                    {
+                        *old = record;
+                    }
+                }
             }
             continue;
         }
@@ -2394,7 +2402,7 @@ fn point_density(records: Vec<Record>) -> Vec<Record> {
                 .expect("one selected housenumber per partition"),
         );
     }
-    let mut output = vec![];
+    let mut output = Vec::with_capacity(ordinary.len());
     for mut record in ordinary {
         // Park.postProcess counts and ranks only the points in a label grid
         // group, which ends at z14; above it a park point has no rank.
@@ -2458,9 +2466,12 @@ fn merge_geometries_controlled(
     if records.len() == 1 && records[0].layer == "water" {
         return Ok(records);
     }
-    let mut grouped: BTreeMap<Vec<u8>, Vec<Record>> = BTreeMap::new();
+    // Groups by key in first-seen order; they are merged in key order, as a
+    // map by key would hold them, and each keeps its records' order.
+    let mut group_index: FxHashMap<Vec<u8>, usize> = FxHashMap::default();
+    let mut grouped: Vec<(Vec<u8>, Vec<Record>)> = Vec::new();
     let mut key_scratch = Vec::new();
-    let mut output = vec![];
+    let mut output = Vec::with_capacity(records.len());
     for mut record in records {
         if record.layer == "housenumber" {
             record.attrs.retain(|k, _| !k.starts_with('_'));
@@ -2516,15 +2527,19 @@ fn merge_geometries_controlled(
                 None
             };
             write_group_key(&mut key_scratch, &record, unique);
-            if let Some(group) = grouped.get_mut(key_scratch.as_slice()) {
-                group.push(record);
+            if let Some(&index) = group_index.get(key_scratch.as_slice()) {
+                grouped[index].1.push(record);
             } else {
-                grouped.insert(std::mem::take(&mut key_scratch), vec![record]);
+                group_index.insert(key_scratch.clone(), grouped.len());
+                grouped.push((std::mem::take(&mut key_scratch), vec![record]));
             }
         } else {
             output.push(record);
         }
     }
+    drop(group_index);
+    // Keys are distinct, so an unstable sort orders them the same way.
+    grouped.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     for (_, group) in grouped {
         control.check()?;
         let merged_count = group.len();
@@ -2636,41 +2651,9 @@ fn merge_geometries_controlled(
                         paths.extend(other);
                     }
                 }
-                // The unpruned line graph must snap and node before degree-two
-                // merging, matching the pinned LoopLineMerger stage order.
-                // Transportation, its name layer, and waterway use the same graph with their
-                // zoom-dependent loop, stub, and final length thresholds.
-                let full_graph = matches!(
-                    &*first.layer,
-                    "boundary" | "transportation" | "transportation_name" | "waterway"
-                );
-                if !full_graph {
-                    *paths = join_paths(std::mem::take(paths));
-                }
-                snap_line_paths(paths, *scale_exp);
+                let plan = LinePlan::new(&first.layer, first.zoom, top, &first.attrs);
+                merge_line_paths(paths, *scale_exp, &plan);
                 *scale_exp = 0;
-                let tolerance = if first.zoom >= top { 1. } else { 1.6 };
-                if let Some((minimum, buffer)) =
-                    line_merge_policy(&first.layer, first.zoom, &first.attrs)
-                {
-                    if full_graph {
-                        if first.layer == "boundary" || minimum <= 0. {
-                            super::line_merge::merge_graph_without_pruning(paths, tolerance);
-                        } else {
-                            super::line_merge::merge_graph_with_pruning(
-                                paths,
-                                tolerance,
-                                (minimum * 16.).min(f64::MAX),
-                            );
-                        }
-                    } else {
-                        simplify_and_filter_lines(paths, tolerance, minimum * 16.);
-                    }
-                    *paths = paths
-                        .iter()
-                        .flat_map(|p| remove_detail_outside(p, -buffer * 16., 4096. + buffer * 16.))
-                        .collect();
-                }
             }
             TileGeometry::Point(points) => {
                 for other in group {
@@ -2686,6 +2669,78 @@ fn merge_geometries_controlled(
     }
     output.sort_by(order);
     Ok(output)
+}
+
+/// How one group of lines is merged, from its layer, zoom and attributes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LinePlan {
+    /// Transportation, its name layer, boundary and waterway node the whole
+    /// graph; other layers join paths end to end.
+    full_graph: bool,
+    boundary: bool,
+    tolerance: f64,
+    /// The minimum length and buffer, in pixels, when the layer has them.
+    policy: Option<(f64, f64)>,
+}
+
+impl LinePlan {
+    fn new(layer: &str, zoom: u8, top: u8, attrs: &AttrMap) -> Self {
+        // Transportation, its name layer, and waterway use the same graph with their
+        // zoom-dependent loop, stub, and final length thresholds.
+        Self {
+            full_graph: matches!(
+                layer,
+                "boundary" | "transportation" | "transportation_name" | "waterway"
+            ),
+            boundary: layer == "boundary",
+            tolerance: if zoom >= top { 1. } else { 1.6 },
+            policy: line_merge_policy(layer, zoom, attrs),
+        }
+    }
+}
+
+/// Merges one group's lines, given at `scale_exp` extra bits of precision,
+/// into lines on the tile grid.
+fn merge_line_paths(paths: &mut Vec<Vec<TilePoint>>, scale_exp: u8, plan: &LinePlan) {
+    // The unpruned line graph must snap and node before degree-two
+    // merging, matching the pinned LoopLineMerger stage order.
+    if !plan.full_graph {
+        *paths = join_paths(std::mem::take(paths));
+    }
+    snap_line_paths(paths, scale_exp);
+    let tolerance = plan.tolerance;
+    if let Some((minimum, buffer)) = plan.policy {
+        if plan.full_graph {
+            if plan.boundary || minimum <= 0. {
+                super::line_merge::merge_graph_without_pruning(paths, tolerance);
+            } else {
+                super::line_merge::merge_graph_with_pruning(
+                    paths,
+                    tolerance,
+                    (minimum * 16.).min(f64::MAX),
+                );
+            }
+        } else {
+            simplify_and_filter_lines(paths, tolerance, minimum * 16.);
+        }
+        let (min, max) = (-buffer * 16., 4096. + buffer * 16.);
+        let mut kept = Vec::with_capacity(paths.len());
+        for path in paths.drain(..) {
+            // A line wholly inside the buffer comes out of
+            // remove_detail_outside as itself.
+            if path.len() >= 2
+                && path.iter().all(|p| {
+                    let (x, y) = (f64::from(p.x), f64::from(p.y));
+                    x >= min && x <= max && y >= min && y <= max
+                })
+            {
+                kept.push(path);
+            } else {
+                kept.extend(remove_detail_outside(&path, min, max));
+            }
+        }
+        *paths = kept;
+    }
 }
 
 /// Writes the bytes that group records with the same geometry type, attributes
@@ -3364,13 +3419,16 @@ fn path_length(points: &[TilePoint]) -> f64 {
 }
 
 fn snap_line_paths(paths: &mut Vec<Vec<TilePoint>>, scale_exp: u8) {
-    let scale = 2_f64.powi(i32::from(scale_exp));
     for path in paths.iter_mut() {
         if scale_exp != 0 {
+            // JTS PrecisionModel rounds half ties toward positive infinity:
+            // floor(v / 2^e + 0.5), which is exact in integers as
+            // (v + 2^(e-1)) >> e.
+            let half = 1_i64 << (scale_exp - 1);
+            let snap = |v: i32| ((i64::from(v) + half) >> scale_exp) as i32;
             for p in path.iter_mut() {
-                // JTS PrecisionModel rounds half ties toward positive infinity.
-                p.x = (f64::from(p.x) / scale + 0.5).floor() as i32;
-                p.y = (f64::from(p.y) / scale + 0.5).floor() as i32;
+                p.x = snap(p.x);
+                p.y = snap(p.y);
             }
         }
         path.dedup();
