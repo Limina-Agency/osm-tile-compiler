@@ -176,7 +176,6 @@ fn java_tag_order(source: &Source) -> Vec<(&str, &str)> {
         .tags
         .iter()
         .filter(|(k, _)| !k.starts_with('_'))
-        .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let keys: Vec<&str> = tags.iter().map(|(k, _)| *k).collect();
     super::java_hashmap::new_hash_map_put_order(&keys)
@@ -235,12 +234,9 @@ fn add_profile_names_inner(source: &Source, feature: &mut Feature, translations:
         // The source's `name:` tags that are language keys: walking those is
         // cheaper than asking for each of the schema's languages, and the
         // attributes are a map, so the order they are added in is moot.
-        for (key, value) in source.tags.range::<str, _>((
-            std::ops::Bound::Included("name:"),
-            std::ops::Bound::Excluded("name;"),
-        )) {
-            if LANGUAGE_KEY_SET.contains(key.as_str()) {
-                feature.attrs.insert(key.clone(), json!(value));
+        for (key, value) in source.tags.with_prefix("name:") {
+            if LANGUAGE_KEY_SET.contains(key) {
+                feature.attrs.insert(key.into(), json!(value));
             }
         }
     }
@@ -2158,6 +2154,39 @@ const POI_CLASSES: &[(&str, &[&str])] = &[
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn poi_lookups_answer_like_the_tables() {
+        // `poi` skips an empty value without looking it up.
+        for (key, values) in POI_POINT.iter().chain(POI_POLYGON) {
+            assert!(!values.contains(&""), "{key}");
+        }
+        for (filter, table) in [
+            (&*POI_POINT_FILTER, POI_POINT),
+            (&*POI_POLYGON_FILTER, POI_POLYGON),
+        ] {
+            assert_eq!(filter.len(), table.len());
+            for ((key, set), (table_key, values)) in filter.iter().zip(table) {
+                assert_eq!(key.as_str(), *table_key);
+                assert_eq!(set.len(), values.len());
+                assert!(values.iter().all(|value| set.contains(value)));
+            }
+        }
+        let subclasses = POI_CLASSES
+            .iter()
+            .flat_map(|(_, values)| values.iter())
+            .chain(POI_POINT.iter().flat_map(|(_, values)| values.iter()))
+            .chain(&["", "unknown"])
+            // These are answered before the table.
+            .filter(|subclass| !matches!(**subclass, "station" | "halt" | "tram_stop" | "subway"));
+        for subclass in subclasses {
+            let expected = POI_CLASSES
+                .iter()
+                .find(|(_, values)| values.contains(subclass))
+                .map_or(*subclass, |(class, _)| *class);
+            assert_eq!(poi_class(subclass, "shop"), expected, "{subclass}");
+        }
+    }
+
     #[test]
     fn park_outline_projection_flag_excludes_supplements_and_labels() {
         for kind in [

@@ -396,7 +396,7 @@ impl State {
         // cloning/projection until one qualifies, then reuse its length.
         let mut geometry = None;
         for relation in &source.relations {
-            let tag = |key: &str| relation.get(key).map(String::as_str).unwrap_or("");
+            let tag = |key: &str| relation.get(key).unwrap_or("");
             if tag("waterway") != "river"
                 || tag("name").is_empty()
                 || !matches!(tag("_role"), "" | "main_stream")
