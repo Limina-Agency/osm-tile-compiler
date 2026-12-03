@@ -1681,6 +1681,7 @@ dependencies = [
  "protobuf",
  "rayon",
  "regex",
+ "roaring",
  "rusqlite",
  "rustc-hash",
  "serde",
