@@ -20,7 +20,7 @@ fn inverse(p: Coord<f64>) -> Point<f64> {
 pub(super) fn world_to_latlon(p: Coord<f64>) -> Point<f64> {
     inverse(p)
 }
-fn project(p: Coord<f64>) -> Coord<f64> {
+pub(super) fn project(p: Coord<f64>) -> Coord<f64> {
     let max_lat = inverse(Coord { x: 0.5, y: -0.1 }).y();
     let min_lat = inverse(Coord { x: 0.5, y: 1.1 }).y();
     let sin = p.y.to_radians().sin();
@@ -43,18 +43,26 @@ pub(super) fn projected(geometry: &Geometry<f64>) -> Geometry<f64> {
 // Apply only to original OSM coordinates before geometry operations, never to
 // generated label points or external dataset geometries.
 pub(super) fn projected_osm(geometry: &Geometry<f64>) -> Geometry<f64> {
+    geometry.map_coords(project_osm)
+}
+
+/// One coordinate as `projected_osm` places it.
+#[inline]
+pub(super) fn project_osm(p: Coord<f64>) -> Coord<f64> {
     const HALF_WORLD: f64 = 1_073_741_824.0;
-    geometry.map_coords(|p| {
-        let p = project(p);
-        let quantize = |v: f64| {
-            let packed = ((v + 1.0) * HALF_WORLD) as i64;
-            ((packed as u64 & 0xffff_ffff) as f64 / HALF_WORLD) - 1.0
-        };
-        Coord {
-            x: quantize(p.x),
-            y: quantize(p.y),
-        }
-    })
+    // Dividing by a power of two only changes the exponent, so multiplying by
+    // its reciprocal gives the same bits; the masked value fits an i64, whose
+    // conversion to f64 is one instruction where u64's is several.
+    const INVERSE_HALF_WORLD: f64 = 1.0 / HALF_WORLD;
+    let p = project(p);
+    let quantize = |v: f64| {
+        let packed = ((v + 1.0) * HALF_WORLD) as i64;
+        ((packed & 0xffff_ffff) as f64 * INVERSE_HALF_WORLD) - 1.0
+    };
+    Coord {
+        x: quantize(p.x),
+        y: quantize(p.y),
+    }
 }
 
 #[cfg(test)]

@@ -590,13 +590,13 @@ pub(crate) fn compile(
             request.max_zoom,
         ),
     };
-    let region = Region {
+    let region = Region::new(
         bounds,
-        coverage: request
+        request
             .area
             .as_ref()
             .map(|area| Arc::new(TileCoverage::new(area, request.min_zoom, request.max_zoom))),
-    };
+    );
     if request.output.exists() {
         return Err(format!(
             "refusing to replace existing archive {}",
