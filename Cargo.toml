@@ -46,4 +46,4 @@ unimplemented = "warn"
 # batched node lookups for the read stage). Drop this once those changes are
 # released.
 [patch.crates-io]
-osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", branch = "perf/osm-read" }
+osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", branch = "experiment/continent-scale-integration" }
