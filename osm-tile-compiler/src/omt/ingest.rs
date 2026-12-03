@@ -290,19 +290,110 @@ fn relation_ordinal(id: i64) -> u64 {
 /// object belongs to the shard holding its anchor: a node's location, a way's
 /// first node, a relation's first member way's first node. Objects of other
 /// shards are still read, for relations and junctions, but not rendered.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Ownership {
     pub west: f64,
     pub south: f64,
     pub east: f64,
     pub north: f64,
+    /// Experiment (extracts as shards): the extract's polygon, which then
+    /// replaces the box; objects inside an earlier shard's polygon belong to
+    /// that shard.
+    pub polygon: Option<Arc<AreaPoly>>,
+    pub earlier: Vec<Arc<AreaPoly>>,
+    /// Extracts as shards: an extract holds a relation that crosses its
+    /// polygon with only the member ways inside, so an area relation goes to
+    /// the first shard that holds it complete; these are the ones rendered so
+    /// far and the ones some shard held incomplete.
+    pub rendered: Arc<Mutex<HashSet<i64>>>,
+    pub deferred: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl Ownership {
     fn owns(&self, lat: f64, lng: f64) -> bool {
-        lng >= self.west && lng < self.east && lat >= self.south && lat < self.north
+        match &self.polygon {
+            Some(polygon) => {
+                polygon.contains(lng, lat) && !self.earlier.iter().any(|p| p.contains(lng, lat))
+            }
+            None => lng >= self.west && lng < self.east && lat >= self.south && lat < self.north,
+        }
     }
 }
+
+/// Experiment (extracts as shards): an Osmosis `.poly` area: outer rings
+/// and holes, in degrees as (lng, lat).
+#[derive(Debug)]
+pub(crate) struct AreaPoly {
+    outers: Vec<Vec<(f64, f64)>>,
+    holes: Vec<Vec<(f64, f64)>>,
+    bbox: [f64; 4],
+}
+
+impl AreaPoly {
+    pub(crate) fn read_poly(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        lines.next(); // the area's name
+        let (mut outers, mut holes) = (Vec::new(), Vec::new());
+        while let Some(header) = lines.next() {
+            if header == "END" {
+                break;
+            }
+            let mut ring = Vec::new();
+            for line in lines.by_ref() {
+                if line == "END" {
+                    break;
+                }
+                let mut parts = line.split_whitespace().map(|v| v.parse::<f64>());
+                if let (Some(Ok(lng)), Some(Ok(lat))) = (parts.next(), parts.next()) {
+                    ring.push((lng, lat));
+                }
+            }
+            if header.starts_with('!') {
+                holes.push(ring);
+            } else {
+                outers.push(ring);
+            }
+        }
+        let mut bbox = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        for (lng, lat) in outers.iter().flatten() {
+            bbox = [
+                bbox[0].min(*lng),
+                bbox[1].min(*lat),
+                bbox[2].max(*lng),
+                bbox[3].max(*lat),
+            ];
+        }
+        Ok(Self {
+            outers,
+            holes,
+            bbox,
+        })
+    }
+
+    fn contains(&self, lng: f64, lat: f64) -> bool {
+        if lng < self.bbox[0] || lng > self.bbox[2] || lat < self.bbox[1] || lat > self.bbox[3] {
+            return false;
+        }
+        fn inside(ring: &[(f64, f64)], x: f64, y: f64) -> bool {
+            let mut inside = false;
+            let mut j = ring.len().wrapping_sub(1);
+            for i in 0..ring.len() {
+                let (xi, yi) = ring[i];
+                let (xj, yj) = ring[j];
+                if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+                    inside = !inside;
+                }
+                j = i;
+            }
+            inside
+        }
+        self.outers.iter().any(|r| inside(r, lng, lat))
+            && !self.holes.iter().any(|r| inside(r, lng, lat))
+    }
+}
+
 /// Relations are queued in runs of about this many members: relation cost
 /// tracks size, and a run of small relations should cost about one big one.
 const MEMBERS_PER_RELATION_JOB: usize = 256;
@@ -780,7 +871,7 @@ impl<P> Job<P> {
 impl Index {
     /// Experiment: whether this read renders an object anchored here.
     fn owns(&self, lat: f64, lng: f64) -> bool {
-        let owned = self.own.is_none_or(|own| own.owns(lat, lng));
+        let owned = self.own.as_ref().is_none_or(|own| own.owns(lat, lng));
         if !owned {
             self.foreign.fetch_add(1, Ordering::Relaxed);
         }
@@ -792,8 +883,25 @@ impl Index {
     /// area relations complete, so every shard that holds one finds the same
     /// anchor.
     fn owns_relation(&self, relation: &NormalizedRelation, member_ways: &MemberWays) -> bool {
-        if self.own.is_none() {
+        let Some(own) = &self.own else {
             return true;
+        };
+        let area = relation
+            .tags
+            .get("type")
+            .is_some_and(|t| t == "multipolygon" || t == "boundary");
+        if own.polygon.is_some() && area {
+            let id = relation.relation_id;
+            let complete = relation
+                .members
+                .iter()
+                .filter(|m| m.member_type == RelationMemberType::Way)
+                .all(|m| member_ways.nodes.contains_key(&m.member_id));
+            if !complete {
+                own.deferred.lock().expect("deferred").insert(id);
+                return false;
+            }
+            return own.rendered.lock().expect("rendered").insert(id);
         }
         let mut nodes = self.prepared.node_store.cursor();
         let anchor = relation

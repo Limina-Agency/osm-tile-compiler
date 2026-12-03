@@ -967,27 +967,55 @@ fn render<P: profile::Profile>(
     // reads each shard extract in turn into the same sort; each renders only
     // the objects anchored in its box. The contributions of every shard are
     // replayed together below, so the profile finishes once, globally.
-    let shards = std::env::var("OTC_SHARDS").ok().map(|spec| {
-        spec.split(';')
-            .filter(|s| !s.is_empty())
-            .map(|shard| {
-                let (path, bbox) = shard.split_once('|').expect("path|w,s,e,n");
-                let v = bbox
-                    .split(',')
-                    .map(|x| x.parse::<f64>().expect("number"))
-                    .collect::<Vec<_>>();
-                (
-                    PathBuf::from(path),
-                    ingest::Ownership {
-                        west: v[0],
-                        south: v[1],
-                        east: v[2],
-                        north: v[3],
-                    },
-                )
-            })
-            .collect::<Vec<_>>()
-    });
+    // A shard is `path|w,s,e,n`, or `path|poly:file.poly` for an extract
+    // that owns its polygon less the polygons of the shards before it.
+    let shards = std::env::var("OTC_SHARDS")
+        .ok()
+        .map(
+            |spec| -> Result<Vec<(PathBuf, ingest::Ownership)>, String> {
+                let mut earlier: Vec<Arc<ingest::AreaPoly>> = Vec::new();
+                let rendered = Arc::default();
+                let deferred = Arc::default();
+                spec.split(';')
+                    .filter(|s| !s.is_empty())
+                    .map(|shard| {
+                        let (path, area) = shard.split_once('|').ok_or("path|w,s,e,n")?;
+                        let own = if let Some(poly) = area.strip_prefix("poly:") {
+                            let polygon = Arc::new(ingest::AreaPoly::read_poly(poly.as_ref())?);
+                            let own = ingest::Ownership {
+                                west: 0.0,
+                                south: 0.0,
+                                east: 0.0,
+                                north: 0.0,
+                                polygon: Some(polygon.clone()),
+                                earlier: earlier.clone(),
+                                rendered: Arc::clone(&rendered),
+                                deferred: Arc::clone(&deferred),
+                            };
+                            earlier.push(polygon);
+                            own
+                        } else {
+                            let v = area
+                                .split(',')
+                                .map(|x| x.parse::<f64>().map_err(|e| e.to_string()))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            ingest::Ownership {
+                                west: v[0],
+                                south: v[1],
+                                east: v[2],
+                                north: v[3],
+                                polygon: None,
+                                earlier: Vec::new(),
+                                rendered: Arc::default(),
+                                deferred: Arc::default(),
+                            }
+                        };
+                        Ok((PathBuf::from(path), own))
+                    })
+                    .collect()
+            },
+        )
+        .transpose()?;
     let osm_header = match shards {
         None => ingest::read_osm(
             &request.input_pbf,
@@ -1032,7 +1060,7 @@ fn render<P: profile::Profile>(
                     control,
                     None,
                     budget.as_ref(),
-                    Some(*own),
+                    Some(own.clone()),
                     global.clone(),
                     &mut progress,
                     warnings,
@@ -1043,6 +1071,18 @@ fn render<P: profile::Profile>(
                     serde_json::json!({"shard": number, "path": path,
                         "seconds": shard_start.elapsed().as_secs_f64(),
                         "rss_hwm_kib": shard_hwm_kib()})
+                );
+            }
+            if let Some((_, own)) = shards.first()
+                && own.polygon.is_some()
+            {
+                let rendered = own.rendered.lock().expect("rendered");
+                let deferred = own.deferred.lock().expect("deferred");
+                let nowhere = deferred.iter().filter(|id| !rendered.contains(id)).count();
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"area_relations_rendered": rendered.len(),
+                        "held_incomplete": deferred.len(), "complete_nowhere": nowhere})
                 );
             }
             osm_pbf_ingest::blob_index::PbfBlobIndex::scan(&request.input_pbf)
