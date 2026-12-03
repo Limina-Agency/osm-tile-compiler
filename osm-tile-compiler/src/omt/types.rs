@@ -3,15 +3,25 @@ use geo_types::{Coord, Geometry, MultiLineString};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// An element's tags by key. Every layer asks every element for dozens of
-/// keys and nearly all of them are absent, so `present` keeps one bit per
-/// key held, chosen by a hash of the key: a lookup whose bit is clear is
-/// answered without comparing a string. Everything else is the map's.
-#[derive(Debug, Clone, Default)]
+/// An element's tags by key, as a map of strings would hold them: each key
+/// once, in byte order.
+///
+/// Every source gets its own tags and drops them once evaluated, so they are
+/// stored flat: the keys and values back to back in one string, and where
+/// each ends in a second vector, rather than as a heap string per key and
+/// value. Every layer asks every element for dozens of keys and nearly all of
+/// them are absent, so `present` keeps two bits per key held, chosen by a
+/// hash of the key: a lookup with either bit clear is answered without
+/// comparing a string.
+#[derive(Clone, Default)]
 pub struct Tags {
-    map: BTreeMap<String, String>,
-    /// A superset of the bits of the keys in `map`.
-    present: u64,
+    /// Each tag's key, then its value, in key order.
+    text: String,
+    /// Where each tag's key and value end in `text`; a key starts where the
+    /// tag before it ends.
+    ends: Vec<(u32, u32)>,
+    /// A superset of the filter bits of the keys held.
+    present: u128,
 }
 
 impl Tags {
@@ -19,9 +29,36 @@ impl Tags {
         Self::default()
     }
 
-    /// The filter bit of `key`. With a literal key this folds to a constant.
+    /// Tags from pairs that are already sorted by key, each key once, as
+    /// [`osm_pbf_ingest::Tags`] hands them out.
+    pub fn from_sorted<'a>(pairs: impl ExactSizeIterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut tags = Self {
+            text: String::new(),
+            ends: Vec::with_capacity(pairs.len()),
+            present: 0,
+        };
+        for (key, value) in pairs {
+            debug_assert!(tags.keys().last().is_none_or(|last| last < key));
+            tags.push(key, value);
+        }
+        tags
+    }
+
+    /// Appends a tag whose key sorts after every key held.
+    fn push(&mut self, key: &str, value: &str) {
+        self.present |= Self::bit(key);
+        self.text.push_str(key);
+        let key_end = self.text.len();
+        self.text.push_str(value);
+        self.ends.push((offset(key_end), offset(self.text.len())));
+    }
+
+    /// The filter bits of `key`: two of 128, which leaves an absent key
+    /// passing the filter a few times in a hundred on elements with dozens
+    /// of tags, rather than one time in four with one bit of 64. With a
+    /// literal key this folds to a constant.
     #[inline(always)]
-    fn bit(key: &str) -> u64 {
+    fn bit(key: &str) -> u128 {
         let bytes = key.as_bytes();
         let Some((&first, &last)) = bytes.first().zip(bytes.last()) else {
             return 1;
@@ -31,85 +68,263 @@ impl Tags {
             .wrapping_add(u32::from(first).wrapping_mul(0x85eb_ca6b))
             .wrapping_add(u32::from(last).wrapping_mul(0xc2b2_ae35))
             .wrapping_add(u32::from(bytes[bytes.len() / 2]).wrapping_mul(0x27d4_eb2f));
-        1 << (hash >> 26)
+        (1 << (hash >> 25)) | (1 << ((hash >> 18) & 127))
+    }
+
+    /// The key and value of the tag at `index`.
+    #[inline(always)]
+    fn entry(&self, index: usize) -> (&str, &str) {
+        let start = match index {
+            0 => 0,
+            _ => self.ends[index - 1].1 as usize,
+        };
+        let (key_end, value_end) = self.ends[index];
+        (
+            &self.text[start..key_end as usize],
+            &self.text[key_end as usize..value_end as usize],
+        )
+    }
+
+    /// Where `key` is, or where it would go.
+    fn position(&self, key: &str) -> Result<usize, usize> {
+        let (mut low, mut high) = (0, self.ends.len());
+        while low < high {
+            let middle = (low + high) / 2;
+            match self.entry(middle).0.cmp(key) {
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Equal => return Ok(middle),
+                std::cmp::Ordering::Greater => high = middle,
+            }
+        }
+        Err(low)
     }
 
     #[inline(always)]
-    pub fn get(&self, key: &str) -> Option<&String> {
-        if self.present & Self::bit(key) == 0 {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        let bits = Self::bit(key);
+        if self.present & bits != bits {
             return None;
         }
-        self.map.get(key)
+        self.lookup(key)
+    }
+
+    /// [`get`](Self::get) with the key's filter bits worked out beforehand.
+    #[inline(always)]
+    pub fn get_key(&self, key: TagKey) -> Option<&str> {
+        if self.present & key.bit != key.bit {
+            return None;
+        }
+        self.lookup(key.key)
+    }
+
+    fn lookup(&self, key: &str) -> Option<&str> {
+        // Most elements have a handful of tags: comparing lengths first, a
+        // scan compares the bytes of about one key, where a search orders
+        // strings at every step.
+        if self.ends.len() <= 16 {
+            let mut start = 0;
+            for &(key_end, value_end) in &self.ends {
+                let (key_end, value_end) = (key_end as usize, value_end as usize);
+                if key_end - start == key.len() && &self.text[start..key_end] == key {
+                    return Some(&self.text[key_end..value_end]);
+                }
+                start = value_end;
+            }
+            return None;
+        }
+        self.position(key).ok().map(|index| self.entry(index).1)
     }
 
     #[inline(always)]
     pub fn contains_key(&self, key: &str) -> bool {
-        self.present & Self::bit(key) != 0 && self.map.contains_key(key)
+        self.get(key).is_some()
     }
 
+    /// Sets `key` to `value`, returning the value it had.
     pub fn insert(&mut self, key: String, value: String) -> Option<String> {
-        self.present |= Self::bit(&key);
-        self.map.insert(key, value)
+        let (key, value) = (key.as_str(), value.as_str());
+        let (index, old) = match self.position(key) {
+            Ok(index) => (index, Some(self.entry(index).1.to_owned())),
+            Err(index) => (index, None),
+        };
+        // Rare (tests, and a few tags the reader adds), so rebuild.
+        let mut tags = Self::default();
+        for (i, (k, v)) in self.iter().enumerate() {
+            if i == index {
+                tags.push(key, value);
+            }
+            if k != key {
+                tags.push(k, v);
+            }
+        }
+        if index == self.ends.len() {
+            tags.push(key, value);
+        }
+        // The filter only has to hold every key that is present.
+        tags.present |= self.present;
+        *self = tags;
+        old
     }
 
-    /// Leaves the key's bit set: the filter only has to hold every key that
+    /// Leaves the key's bits set: the filter only has to hold every key that
     /// is present.
     pub fn remove(&mut self, key: &str) -> Option<String> {
-        self.map.remove(key)
+        let index = self.position(key).ok()?;
+        let old = self.entry(index).1.to_owned();
+        let mut tags = Self::default();
+        for (k, v) in self.iter().filter(|(k, _)| *k != key) {
+            tags.push(k, v);
+        }
+        tags.present |= self.present;
+        *self = tags;
+        Some(old)
+    }
+
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// The tags in key order.
+    pub fn iter(&self) -> TagsIter<'_> {
+        TagsIter {
+            tags: self,
+            front: 0,
+            back: self.ends.len(),
+        }
+    }
+
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &str> + '_ {
+        self.iter().map(|(key, _)| key)
+    }
+
+    /// The tags whose key starts with `prefix`, in key order.
+    pub fn with_prefix<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+        let start = self.position(prefix).unwrap_or_else(|index| index);
+        TagsIter {
+            tags: self,
+            front: start,
+            back: self.ends.len(),
+        }
+        .take_while(move |(key, _)| key.starts_with(prefix))
     }
 }
 
-impl std::ops::Deref for Tags {
-    type Target = BTreeMap<String, String>;
-    fn deref(&self) -> &Self::Target {
-        &self.map
+/// A position in [`Tags::text`]. Tags hold far less than 4 GiB.
+fn offset(position: usize) -> u32 {
+    u32::try_from(position).expect("tags over 4 GiB")
+}
+
+/// The tags of a [`Tags`], in key order.
+#[derive(Clone)]
+pub struct TagsIter<'a> {
+    tags: &'a Tags,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for TagsIter<'a> {
+    type Item = (&'a str, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        (self.front < self.back).then(|| {
+            self.front += 1;
+            self.tags.entry(self.front - 1)
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.back - self.front;
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for TagsIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        (self.front < self.back).then(|| {
+            self.back -= 1;
+            self.tags.entry(self.back)
+        })
+    }
+}
+
+impl ExactSizeIterator for TagsIter<'_> {}
+
+/// A key with its [`Tags`] filter bits, for a key that is not a literal at
+/// the lookup (one from a table), whose bits would otherwise be hashed on
+/// every lookup.
+#[derive(Debug, Clone, Copy)]
+pub struct TagKey {
+    key: &'static str,
+    bit: u128,
+}
+
+impl TagKey {
+    pub fn new(key: &'static str) -> Self {
+        Self {
+            key,
+            bit: Tags::bit(key),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.key
+    }
+}
+
+impl std::fmt::Debug for Tags {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_map().entries(self.iter()).finish()
     }
 }
 
 impl PartialEq for Tags {
     fn eq(&self, other: &Self) -> bool {
-        self.map == other.map
+        self.ends.len() == other.ends.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl std::ops::Index<&str> for Tags {
+    type Output = str;
+    fn index(&self, key: &str) -> &str {
+        self.get(key).expect("no such tag")
     }
 }
 
 impl From<BTreeMap<String, String>> for Tags {
     fn from(map: BTreeMap<String, String>) -> Self {
-        let present = map.keys().fold(0, |bits, key| bits | Self::bit(key));
-        Self { map, present }
+        Self::from_sorted(map.iter().map(|(k, v)| (k.as_str(), v.as_str())))
     }
 }
 
-impl FromIterator<(String, String)> for Tags {
-    fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
-        iter.into_iter().collect::<BTreeMap<_, _>>().into()
+/// Collects the pairs as a map would: a repeated key keeps its last value.
+impl<K: AsRef<str> + Ord, V: AsRef<str>> FromIterator<(K, V)> for Tags {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
+        let map = iter.into_iter().collect::<BTreeMap<_, _>>();
+        Self::from_sorted(map.iter().map(|(k, v)| (k.as_ref(), v.as_ref())))
     }
 }
 
-impl<const N: usize> From<[(String, String); N]> for Tags {
-    fn from(pairs: [(String, String); N]) -> Self {
-        BTreeMap::from(pairs).into()
+impl<K: AsRef<str> + Ord, V: AsRef<str>, const N: usize> From<[(K, V); N]> for Tags {
+    fn from(pairs: [(K, V); N]) -> Self {
+        pairs.into_iter().collect()
     }
 }
 
 impl<'de> serde::Deserialize<'de> for Tags {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        BTreeMap::deserialize(deserializer).map(Into::into)
+        BTreeMap::<String, String>::deserialize(deserializer).map(Into::into)
     }
 }
 
 impl<'a> IntoIterator for &'a Tags {
-    type Item = (&'a String, &'a String);
-    type IntoIter = std::collections::btree_map::Iter<'a, String, String>;
+    type Item = (&'a str, &'a str);
+    type IntoIter = TagsIter<'a>;
     fn into_iter(self) -> Self::IntoIter {
-        self.map.iter()
-    }
-}
-
-impl IntoIterator for Tags {
-    type Item = (String, String);
-    type IntoIter = std::collections::btree_map::IntoIter<String, String>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.map.into_iter()
+        self.iter()
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,7 +347,12 @@ pub struct Source {
 impl Source {
     #[inline(always)]
     pub fn tag(&self, key: &str) -> &str {
-        self.tags.get(key).map(String::as_str).unwrap_or("")
+        self.tags.get(key).unwrap_or("")
+    }
+    /// [`tag`](Self::tag) for a [`TagKey`].
+    #[inline(always)]
+    pub fn tag_key(&self, key: TagKey) -> &str {
+        self.tags.get_key(key).unwrap_or("")
     }
     #[inline(always)]
     pub fn has(&self, key: &str) -> bool {
@@ -461,10 +681,38 @@ pub fn add_names(source: &Source, feature: &mut Feature) {
 mod tests {
     use super::*;
 
+    /// Checks every way of reading `tags` against the map it should hold.
+    fn assert_holds(tags: &Tags, map: &BTreeMap<String, String>, keys: &[String]) {
+        for key in keys {
+            assert_eq!(tags.get(key), map.get(key).map(String::as_str), "{key:?}");
+            assert_eq!(tags.contains_key(key), map.contains_key(key), "{key:?}");
+        }
+        assert_eq!(tags.len(), map.len());
+        assert_eq!(tags.is_empty(), map.is_empty());
+        assert!(
+            tags.iter()
+                .eq(map.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        );
+        assert!(
+            tags.iter()
+                .rev()
+                .eq(map.iter().rev().map(|(k, v)| (k.as_str(), v.as_str())))
+        );
+        for prefix in ["", "k", "k1", "name:", "name:7", "x", "zzz"] {
+            assert!(
+                tags.with_prefix(prefix).eq(map
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(prefix))
+                    .map(|(k, v)| (k.as_str(), v.as_str()))),
+                "{prefix:?}"
+            );
+        }
+    }
+
     #[test]
     fn tags_answer_like_the_map_they_hold() {
-        // Enough keys that many share a filter bit, with the shapes the
-        // hash looks at (length, first, middle and last byte) all varied.
+        // Enough keys that many share filter bits, with the shapes the hash
+        // looks at (length, first, middle and last byte) all varied.
         let keys: Vec<String> = (0..400)
             .map(|i| match i % 4 {
                 0 => format!("k{i}"),
@@ -473,30 +721,57 @@ mod tests {
                 _ => format!("{i}:lanes:forward"),
             })
             .collect();
-        let mut map = BTreeMap::new();
-        let mut inserted = Tags::new();
-        for (i, key) in keys.iter().enumerate().filter(|(i, _)| i % 3 != 0) {
-            map.insert(key.clone(), i.to_string());
-            inserted.insert(key.clone(), i.to_string());
-        }
-        let converted = Tags::from(map.clone());
-        let collected: Tags = map.clone().into_iter().collect();
-        for tags in [&inserted, &converted, &collected] {
-            for key in &keys {
-                assert_eq!(tags.get(key), map.get(key), "{key:?}");
-                assert_eq!(tags.contains_key(key), map.contains_key(key), "{key:?}");
+        // Small sets are scanned and large ones searched; check both sides
+        // of the cut and the empty set.
+        for count in [0, 1, 2, 5, 15, 16, 17, 40, 400] {
+            let mut map = BTreeMap::new();
+            let mut inserted = Tags::new();
+            for (i, key) in keys
+                .iter()
+                .enumerate()
+                .take(count)
+                .filter(|(i, _)| i % 3 != 0)
+            {
+                assert_eq!(
+                    inserted.insert(key.clone(), i.to_string()),
+                    map.insert(key.clone(), i.to_string())
+                );
             }
-        }
-        assert_eq!(inserted, converted);
+            let converted = Tags::from(map.clone());
+            let collected: Tags = map.clone().into_iter().collect();
+            let sorted = Tags::from_sorted(map.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            for tags in [&inserted, &converted, &collected, &sorted] {
+                assert_holds(tags, &map, &keys);
+            }
+            assert_eq!(inserted, converted);
 
-        let mut removed = inserted.clone();
-        for key in keys.iter().step_by(2) {
-            assert_eq!(removed.remove(key), map.remove(key), "{key:?}");
+            let mut changed = inserted.clone();
+            for key in keys.iter().take(count).step_by(5) {
+                assert_eq!(
+                    changed.insert(key.clone(), "new".into()),
+                    map.insert(key.clone(), "new".into())
+                );
+            }
+            assert_holds(&changed, &map, &keys);
+            for key in keys.iter().step_by(2) {
+                assert_eq!(changed.remove(key), map.remove(key), "{key:?}");
+            }
+            assert_holds(&changed, &map, &keys);
+            assert_eq!(changed, Tags::from(map));
         }
-        for key in &keys {
-            assert_eq!(removed.get(key), map.get(key), "{key:?}");
-        }
-        assert_eq!(removed, Tags::from(map));
+    }
+
+    #[test]
+    fn tags_collect_like_a_map() {
+        // A repeated key keeps its last value, as collecting into a map does.
+        let tags: Tags = [("b", "1"), ("a", "2"), ("b", "3")].into();
+        assert!(tags.iter().eq([("a", "2"), ("b", "3")]));
+        assert_eq!(&tags["b"], "3");
+        let key = TagKey::new("a");
+        assert_eq!(key.as_str(), "a");
+        assert_eq!(tags.get_key(key), Some("2"));
+        assert_eq!(tags.get_key(TagKey::new("c")), None);
+        assert_eq!(format!("{tags:?}"), r#"{"a": "2", "b": "3"}"#);
     }
 
     #[test]
