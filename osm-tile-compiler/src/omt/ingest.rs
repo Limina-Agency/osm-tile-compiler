@@ -5,6 +5,7 @@
 //! reference's sub-metre damaged-ring repair remain explicit limitations.
 use super::{
     input_area::{Extent, InputArea},
+    member_ways::{MemberWayCollector, MemberWays},
     pipeline::{Pipeline, lock},
     profile::Profile,
     types::{Source, SourceKind, Tags},
@@ -18,8 +19,8 @@ use osm_pbf_ingest::blob_index::{ObjectKind, PbfFileHeader};
 use osm_pbf_ingest::node_store::DecimicroBox;
 use osm_pbf_ingest::{
     IngestBuildProfile, NodeBatch, NodeTags, NormalizedNode, NormalizedRelation, Pass2Options,
-    Pass2Sink, PrepareOptions, PreparedIngestIndex, RelationBatch, RelationMemberType, WayBatch,
-    WayRef, prepare_ingest_index_with_options, run_pass2_with_options,
+    Pass2Sink, PrepareOptions, PreparedIngestIndex, RelationBatch, RelationMemberType, TagLookup,
+    TagsRef, WayBatch, WayRef, prepare_ingest_index_with_options, run_pass2_with_options,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -73,8 +74,8 @@ fn profile_relation_eligible(relation: &NormalizedRelation) -> bool {
 
 /// [`profile_relation_eligible`] by the relation's tags: whether the
 /// membership index, whose size orders every way's relations, counts it.
-pub(crate) fn profile_relation_tags_eligible(tags: &osm_pbf_ingest::Tags) -> bool {
-    let tag = |key| tags.get(key);
+pub(crate) fn profile_relation_tags_eligible<T: TagLookup + ?Sized>(tags: &T) -> bool {
+    let tag = |key| tags.tag(key);
     let building = tag("type") == Some("building");
     let waterway =
         tag("waterway") == Some("river") && tag("name").is_some_and(|name| !name.is_empty());
@@ -88,11 +89,20 @@ pub(crate) fn profile_relation_tags_eligible(tags: &osm_pbf_ingest::Tags) -> boo
 
 /// A route whose name, ref and colour `transportation_name` lists on its
 /// ways as `route_1`, `route_2`, ..., in the membership index's order.
-pub(crate) fn profile_route_relation(tags: &osm_pbf_ingest::Tags) -> bool {
-    matches!(tags.get("route"), Some("road" | "hiking"))
-        && (tags.contains_key("network")
-            || tags.contains_key("osmc:symbol")
-            || tags.contains_key("colour"))
+pub(crate) fn profile_route_relation<T: TagLookup + ?Sized>(tags: &T) -> bool {
+    matches!(tags.tag("route"), Some("road" | "hiking"))
+        && (tags.has_tag("network") || tags.has_tag("osmc:symbol") || tags.has_tag("colour"))
+}
+
+/// Whether the read stage needs the relation: an area `Index::relation`
+/// assembles, or one whose memberships the profile reads. Pass 1 drops the
+/// rest (in Poland 40% of the relations and two thirds of their members:
+/// bus and bicycle routes, restrictions, public transport).
+fn read_stage_relation(tags: &TagsRef<'_>) -> bool {
+    matches!(
+        tags.get("type"),
+        Some("multipolygon" | "boundary" | "land_area")
+    ) || profile_relation_tags_eligible(tags)
 }
 
 fn java_parse_round_int(value: &str) -> Option<i32> {
@@ -474,9 +484,9 @@ pub(super) struct Index {
     profile_memberships: ProfileMembershipIndex,
     /// Highest-ranked highway touching each motorway junction node.
     junction_classes: Mutex<HashMap<i64, (u8, String)>>,
-    /// Node IDs of ways that relations may join, with the ordinal of the way
-    /// and, in an area-only compile, the way's extent.
-    member_ways: Mutex<HashMap<i64, MemberWay>>,
+    /// Node IDs of ways that relations may join and, in an area-only
+    /// compile, the way's extent.
+    member_ways: MemberWayCollector,
     missing_ways: AtomicUsize,
     missing_relations: AtomicUsize,
     skipped_ways: AtomicUsize,
@@ -509,16 +519,6 @@ enum Task {
     Sources(Vec<Source>),
     /// Relations `first..end`.
     Relations(usize, usize, Arc<MemberWays>),
-}
-
-/// A way relations may join: its ordinal, nodes and extent.
-type MemberWay = (u64, Vec<i64>, Extent);
-
-/// The ways relations join, collected while pass 2 reads the ways.
-struct MemberWays {
-    nodes: HashMap<i64, Vec<i64>>,
-    /// Each way's extent, in an area-only compile.
-    extents: HashMap<i64, Extent>,
 }
 
 /// Tagged nodes per job when an area-only read hands on pass 1's nodes.
@@ -578,7 +578,9 @@ pub fn read_osm<P: Profile>(
     let area_boxes = area
         .as_ref()
         .map_or_else(Vec::new, InputArea::decimicro_boxes);
-    let mut options = PrepareOptions::new().worker_threads(workers);
+    let mut options = PrepareOptions::new()
+        .worker_threads(workers)
+        .keep_relations(read_stage_relation);
     if area.is_some() {
         // Every tagged node near the area; `Index::node_in_area` picks.
         options = options.keep_nodes_within(&area_boxes);
@@ -635,7 +637,7 @@ pub fn read_osm<P: Profile>(
         boundary_relations,
         profile_memberships,
         junction_classes: Mutex::new(HashMap::new()),
-        member_ways: Mutex::new(HashMap::new()),
+        member_ways: MemberWayCollector::new(area.is_some()),
         missing_ways: AtomicUsize::new(0),
         missing_relations: AtomicUsize::new(0),
         skipped_ways: AtomicUsize::new(0),
@@ -748,7 +750,7 @@ pub(crate) fn global_membership_keys(pbf: &Path, temp: &Path) -> Result<Vec<i64>
         pbf,
         IngestBuildProfile::DesktopFull,
         temp,
-        PrepareOptions::new(),
+        PrepareOptions::new().keep_relations(|tags| profile_relation_tags_eligible(tags)),
         |_| {},
         || false,
     )?;
@@ -820,18 +822,7 @@ impl<P: Profile> SourceSink<'_, P> {
         if !junctions.is_empty() {
             self.submit_next(Task::Sources(junctions))?;
         }
-        let collected = std::mem::take(&mut *lock(&self.index.member_ways));
-        let mut member_ways = MemberWays {
-            nodes: HashMap::with_capacity(collected.len()),
-            extents: HashMap::new(),
-        };
-        for (id, (_, nodes, extent)) in collected {
-            member_ways.nodes.insert(id, nodes);
-            if self.index.area.is_some() {
-                member_ways.extents.insert(id, extent);
-            }
-        }
-        let member_ways = Arc::new(member_ways);
+        let member_ways = Arc::new(self.index.member_ways.take());
         // Jobs are numbered in relation order but queued heaviest first, so a
         // huge relation does not start last and leave the other workers idle.
         let mut runs = Vec::new();
@@ -974,7 +965,7 @@ impl Index {
                 .members
                 .iter()
                 .filter(|m| m.member_type == RelationMemberType::Way)
-                .all(|m| member_ways.nodes.contains_key(&m.member_id));
+                .all(|m| member_ways.contains(m.member_id));
             if !complete {
                 own.deferred.lock().expect("deferred").insert(id);
                 return false;
@@ -986,9 +977,8 @@ impl Index {
             .members
             .iter()
             .filter(|m| m.member_type == RelationMemberType::Way)
-            .filter_map(|m| member_ways.nodes.get(&m.member_id))
-            .filter_map(|ids| ids.first())
-            .find_map(|id| nodes.get(*id));
+            .filter_map(|m| member_ways.first_node(m.member_id))
+            .find_map(|id| nodes.get(id));
         match anchor {
             Some((lat, lng)) => self.owns(lat, lng),
             // Not an area this read can assemble; `relation` skips it.
@@ -1069,7 +1059,7 @@ impl Index {
             return true;
         };
         let mut extent = Extent::EMPTY;
-        for member in way_ids.iter().filter_map(|id| member_ways.extents.get(id)) {
+        for member in way_ids.iter().filter_map(|&id| member_ways.extent(id)) {
             extent.extend(member);
         }
         area.intersects(&extent)
@@ -1224,13 +1214,7 @@ impl Index {
             }
         }
         if !members.is_empty() {
-            let mut all = lock(&self.member_ways);
-            for (way_id, ordinal, nodes, extent) in members {
-                // A repeated way ID keeps the later way, as serial order did.
-                if all.get(&way_id).is_none_or(|(old, ..)| *old <= ordinal) {
-                    all.insert(way_id, (ordinal, nodes, extent));
-                }
-            }
+            self.member_ways.add(members);
         }
         Ok(())
     }
@@ -1254,7 +1238,7 @@ impl Index {
         if way_ids.is_empty() || !self.relation_in_area(&way_ids, member_ways) {
             return Ok(None);
         }
-        let segments = relation_segments_in_order(way_ids, &member_ways.nodes);
+        let segments = relation_segments_in_order(way_ids, |id| member_ways.nodes(id));
         let mut complete = true;
         let Some(rings) = connect_ring_candidates(segments, true) else {
             self.missing_relations.fetch_add(1, Ordering::Relaxed);
@@ -1293,11 +1277,14 @@ impl Index {
 
 // OsmReader.computeWorldGeometry walks relation.members() in PBF order and
 // keeps only the first occurrence of each way. Join orientation depends on it.
-fn relation_segments_in_order(ids: Vec<i64>, ways: &HashMap<i64, Vec<i64>>) -> Vec<Vec<i64>> {
+fn relation_segments_in_order(
+    ids: Vec<i64>,
+    nodes: impl Fn(i64) -> Option<Vec<i64>>,
+) -> Vec<Vec<i64>> {
     let mut seen = HashSet::new();
     ids.into_iter()
         .filter(|id| seen.insert(*id))
-        .filter_map(|id| ways.get(&id).cloned())
+        .filter_map(nodes)
         .collect()
 }
 
@@ -1687,7 +1674,8 @@ mod tests {
             })
             .collect();
         let expected: Vec<i64> = serde_json::from_value(fixture["expected_outer"].clone()).unwrap();
-        let rings = connect_rings(relation_segments_in_order(ids, &ways)).unwrap();
+        let rings =
+            connect_rings(relation_segments_in_order(ids, |id| ways.get(&id).cloned())).unwrap();
         assert_eq!(rings, vec![expected]);
     }
 
@@ -1695,7 +1683,7 @@ mod tests {
     fn relation_member_sequence_preserves_first_occurrence_not_way_id_order() {
         let ways = HashMap::from([(30, vec![3, 4]), (10, vec![1, 2]), (20, vec![2, 3])]);
         assert_eq!(
-            relation_segments_in_order(vec![30, 10, 30, 99, 20, 10], &ways),
+            relation_segments_in_order(vec![30, 10, 30, 99, 20, 10], |id| ways.get(&id).cloned()),
             vec![vec![3, 4], vec![1, 2], vec![2, 3]]
         );
     }
@@ -1772,7 +1760,7 @@ mod tests {
         assert_ne!(outer.first(), outer.last());
         assert_eq!(nodes[outer.first().unwrap()], nodes[outer.last().unwrap()]);
         let rings = connect_ring_candidates(
-            relation_segments_in_order(vec![95319986, 93277587], &ways),
+            relation_segments_in_order(vec![95319986, 93277587], |id| ways.get(&id).cloned()),
             true,
         )
         .unwrap();
@@ -1852,7 +1840,7 @@ mod tests {
                 members: vec![osm_pbf_ingest::NormalizedRelationMember {
                     member_type: RelationMemberType::Way,
                     member_id: way_id,
-                    role: String::new(),
+                    role: Default::default(),
                 }],
             }
         };

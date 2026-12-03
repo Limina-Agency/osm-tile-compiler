@@ -23,12 +23,14 @@ const RUNS_PER_PBF: (u64, u64) = (9, 10);
 /// The archive (Poland 0.72).
 const ARCHIVE_PER_PBF: (u64, u64) = (17, 20);
 /// What the read stage holds in memory beside the sort and the node store:
-/// every relation, the membership indexes, the node store's block index, the
-/// ways that relations join and the features kept for the end (Poland: 0.92
-/// GiB for a 2.27 GiB extract, 0.40).
-const INGEST_PER_PBF: (u64, u64) = (9, 20);
-/// Of that, what pass 1 leaves (Poland 0.47 GiB, 0.21) and pass 2 adds on top.
-const PASS2_PER_PBF: (u64, u64) = (1, 5);
+/// the relations the profile reads, the membership indexes, the node store's
+/// block index, the ways that relations join and the features kept for the
+/// end. Poland (2.27 GiB): 0.92 GiB, 0.40, while every relation stayed and
+/// member ways were vectors of IDs; half a GiB less since (0.19 to 0.23).
+const INGEST_PER_PBF: (u64, u64) = (3, 10);
+/// Of that, what pass 1 leaves (Poland 0.31 to 0.34 GiB, 0.14) and pass 2
+/// adds on top.
+const PASS2_PER_PBF: (u64, u64) = (3, 20);
 /// Scratch a render or encode thread holds apart from its sort buffer:
 /// decoded blocks, rendered geometry, allocator caches.
 const PER_THREAD: u64 = 96 * MIB;
@@ -665,12 +667,13 @@ mod tests {
     }
 
     #[test]
-    fn europe_on_a_16_gib_laptop_runs_short_of_memory_today() {
-        // 31 GiB of input: ~14 GiB read stage, ~23 GiB node store.
-        // Until the read stage holds less, memory leaves room for 2 threads.
+    fn europe_on_a_16_gib_laptop_keeps_its_threads() {
+        // 31 GiB of input: ~9.3 GiB read stage, ~23 GiB node store. Before
+        // the read stage dropped the relations the profile never reads, it
+        // left room for 2 threads.
         let plan = ResourcePlan::work_out(&inputs(31, Some(16), None), 8);
-        assert!(plan.threads < 8 && plan.threads >= 1);
-        assert!(plan.threads_reason.is_some());
+        assert_eq!(plan.threads, 8);
+        assert!(plan.threads_reason.is_none());
         // The node store warning gives way to the experimental shard plan.
         let warnings = plan.warnings().join("\n");
         assert!(
@@ -712,7 +715,9 @@ mod tests {
         let left = plan.memory.unwrap() - plan.ingest - plan.thread_scratch;
         let sort = plan.sort.unwrap();
         assert!(sort > left / 2, "{sort} of {left}");
-        assert_eq!(plan.node_store_cache, Some(left / 4));
+        assert!(plan.node_store_cache.unwrap() >= left / 4);
+        // Short of what it needs, it stops at three quarters.
+        assert_eq!(sort_ceiling(4 * GIB, 16 * GIB, 8 * GIB, 8), 3 * GIB);
         // With room to spare it takes only what it needs.
         assert_eq!(sort_ceiling(64 * GIB, 4 * GIB, 3 * GIB, 4), 32 * GIB);
         // Runs of 512 MiB need 896 MiB a worker; the node store keeps its 1 GiB.

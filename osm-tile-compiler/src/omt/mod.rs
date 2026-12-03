@@ -17,6 +17,7 @@ mod jts_intersection;
 mod labels;
 mod land;
 mod line_merge;
+mod member_ways;
 mod merge_cache;
 mod pipeline;
 mod polygon_validity;
