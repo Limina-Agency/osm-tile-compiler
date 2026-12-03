@@ -7,8 +7,10 @@
 /// Linux: `MemAvailable`, lowered to the room left under a cgroup memory
 /// limit. The cgroup's own count includes page cache charged to it, which the
 /// kernel drops before it reclaims anything else, so the room is the limit
-/// less the working set (usage less inactive file pages), as the kubelet
-/// counts it. macOS: free, inactive, purgeable and speculative pages, the
+/// less the usage without the file pages no process maps. Those include the
+/// active ones, which a compile that has just read a large extract holds by
+/// the gigabyte: leaving them in made the room, and the sort buffers sized
+/// from it, swing with whatever was read last. macOS: free, inactive, purgeable and speculative pages, the
 /// ones the kernel hands out without compressing or swapping; half the
 /// installed memory where that can't be read. Windows: the available
 /// physical memory.
@@ -62,7 +64,7 @@ mod platform {
                 let limit = number(format!("{base}/memory.max"))?;
                 let used = number(format!("{base}/memory.current")).unwrap_or(0);
                 let cache = read(&format!("{base}/memory.stat"))
-                    .and_then(|stat| stat_value(&stat, "inactive_file"))
+                    .and_then(|stat| unmapped_cache(&stat, ["file", "file_mapped", "shmem"]))
                     .unwrap_or(0);
                 return Some(limit.saturating_sub(used.saturating_sub(cache)));
             }
@@ -76,12 +78,22 @@ mod platform {
                 let used = number(format!("{base}/memory.usage_in_bytes")).unwrap_or(0);
                 // `total_` counts the group's descendants too, as the usage does.
                 let cache = read(&format!("{base}/memory.stat"))
-                    .and_then(|stat| stat_value(&stat, "total_inactive_file"))
+                    .and_then(|stat| {
+                        unmapped_cache(&stat, ["total_cache", "total_mapped_file", "total_shmem"])
+                    })
                     .unwrap_or(0);
                 return Some(limit.saturating_sub(used.saturating_sub(cache)));
             }
         }
         None
+    }
+
+    /// Page cache the kernel can drop without touching a mapping: the
+    /// `[cache, mapped, shmem]` keys of a `memory.stat` file, cache less the
+    /// mapped and shared-memory pages it counts. `None` without the cache key.
+    pub(super) fn unmapped_cache(stat: &str, [cache, mapped, shmem]: [&str; 3]) -> Option<u64> {
+        let value = |key| stat_value(stat, key).unwrap_or(0);
+        Some(stat_value(stat, cache)?.saturating_sub(value(mapped) + value(shmem)))
     }
 
     /// The value of `key` in a cgroup `memory.stat` file.
@@ -215,7 +227,7 @@ mod platform {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::platform::{cgroup_room, mem_available, stat_value};
+    use super::platform::{cgroup_room, mem_available, stat_value, unmapped_cache};
     use std::collections::HashMap;
 
     #[test]
@@ -254,20 +266,34 @@ mod tests {
             ("/sys/fs/cgroup/job/memory.current", "900\n"),
             (
                 "/sys/fs/cgroup/job/memory.stat",
-                "anon 300\nfile 600\nactive_file 100\ninactive_file 500\n",
+                "anon 300\nfile 600\nactive_file 400\ninactive_file 200\n\
+                 file_mapped 50\nshmem 30\n",
             ),
             ("/sys/fs/cgroup/memory/v1/memory.limit_in_bytes", "2000\n"),
             ("/sys/fs/cgroup/memory/v1/memory.usage_in_bytes", "1900\n"),
             (
                 "/sys/fs/cgroup/memory/v1/memory.stat",
-                "inactive_file 10\ntotal_rss 400\ntotal_inactive_file 1200\n",
+                "cache 10\ntotal_rss 400\ntotal_cache 1500\ntotal_mapped_file 200\n\
+                 total_shmem 100\ntotal_active_file 900\n",
             ),
         ]);
         let read = |path: &str| files.get(path).map(|s| s.to_string());
-        // 900 used, 500 of it reclaimable cache: 400 working set.
-        assert_eq!(cgroup_room("0::/job\n", read), Some(600));
-        // v1 takes the hierarchical figure, as the usage is.
+        // 900 used, 600 of it cache, active or not, less 80 mapped or shared:
+        // 380 held.
+        assert_eq!(cgroup_room("0::/job\n", read), Some(620));
+        // v1 takes the hierarchical figures, as the usage is: 1900 less 1200.
         assert_eq!(cgroup_room("4:memory:/v1\n", read), Some(1300));
+    }
+
+    #[test]
+    fn counts_unmapped_cache() {
+        let keys = ["file", "file_mapped", "shmem"];
+        assert_eq!(unmapped_cache("file 10\nfile_mapped 3\n", keys), Some(7));
+        assert_eq!(
+            unmapped_cache("file 10\nfile_mapped 8\nshmem 8\n", keys),
+            Some(0)
+        );
+        assert_eq!(unmapped_cache("anon 10\n", keys), None);
     }
 
     #[test]
