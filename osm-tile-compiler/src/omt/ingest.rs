@@ -121,12 +121,14 @@ fn java_parse_round_int(value: &str) -> Option<i32> {
 /// shared across threads together with the relations it describes.
 #[derive(Clone, Copy)]
 struct ProfileMembership {
-    way_id: i64,
-    relation: usize,
-    member: usize,
+    relation: u32,
+    member: u32,
 }
 
 struct ProfileMembershipIndex {
+    /// The way of each entry, sorted. Apart from `entries`, so that the
+    /// search for a way, which most ways end empty-handed, reads less.
+    way_ids: Vec<i64>,
     entries: Vec<ProfileMembership>,
     /// Experiment (spatial sharding): the way IDs of every profile membership
     /// in the whole input, sorted. Java's binary search lands on a position
@@ -168,18 +170,22 @@ impl ProfileMembershipIndex {
             }
             for (member_index, member) in relation.members.iter().enumerate() {
                 if member.member_type == RelationMemberType::Way {
-                    entries.push(ProfileMembership {
-                        way_id: member.member_id,
-                        relation: index,
-                        member: member_index,
-                    });
+                    entries.push((
+                        member.member_id,
+                        ProfileMembership {
+                            relation: u32::try_from(index).expect("relation index fits u32"),
+                            member: u32::try_from(member_index).expect("member index fits u32"),
+                        },
+                    ));
                 }
             }
         }
         // Java sorts only keys, filling corresponding values in original
         // append order for each key. Stable sort by way ID has that effect.
-        entries.sort_by_key(|entry| entry.way_id);
+        entries.sort_by_key(|(way_id, _)| *way_id);
+        let (way_ids, entries) = entries.into_iter().unzip();
         Self {
+            way_ids,
             entries,
             global: None,
         }
@@ -202,9 +208,20 @@ impl ProfileMembershipIndex {
         keys
     }
 
-    fn get(&self, way_id: i64) -> Vec<&ProfileMembership> {
-        let lower = self.entries.partition_point(|entry| entry.way_id < way_id);
-        let upper = self.entries.partition_point(|entry| entry.way_id <= way_id);
+    /// A way's memberships in Java's order. `hint` is where the last
+    /// lookup ended and its way: for ways in increasing order, as a block
+    /// lists them, each search goes on from there.
+    fn get(&self, way_id: i64, hint: &mut (usize, i64)) -> Vec<&ProfileMembership> {
+        let from = if way_id >= hint.1 { hint.0 } else { 0 };
+        let lower = gallop(&self.way_ids, from, way_id);
+        *hint = (lower, way_id);
+        if self.way_ids.get(lower) != Some(&way_id) {
+            return Vec::new();
+        }
+        let upper = match way_id.checked_add(1) {
+            Some(next) => gallop(&self.way_ids, lower, next),
+            None => self.way_ids.len(),
+        };
         let hit = match &self.global {
             // The run of this way's memberships is the same in the shard as in
             // the whole input; only its position in the array differs.
@@ -234,6 +251,20 @@ impl ProfileMembershipIndex {
 }
 /// A way's coordinates from its nodes' locations, `(lat, lng)`, or `None`
 /// when one is missing.
+/// The first position in `values`, sorted, holding `value` or more, given
+/// that every value before `from` is less: a search that costs little when
+/// the answer lies near `from`.
+fn gallop(values: &[i64], from: usize, value: i64) -> usize {
+    let (mut start, mut end, mut step) = (from, from, 1);
+    while end < values.len() && values[end] < value {
+        start = end;
+        end = from + step;
+        step *= 2;
+    }
+    let end = end.min(values.len());
+    start + values[start..end].partition_point(|&found| found < value)
+}
+
 fn way_coordinates(located: &[Option<(f64, f64)>]) -> Option<Vec<Coord<f64>>> {
     // At its exact size: collecting into an `Option` would grow the vector.
     let mut coords = Vec::with_capacity(located.len());
@@ -242,6 +273,41 @@ fn way_coordinates(located: &[Option<(f64, f64)>]) -> Option<Vec<Coord<f64>>> {
         coords.push(Coord { x: lng, y: lat });
     }
     Some(coords)
+}
+
+/// Membership tests in a set for values that mostly increase, such as the
+/// IDs of a block's ways: each moves on from where the last ended.
+struct SortedProbe<'a> {
+    set: &'a roaring::RoaringTreemap,
+    values: roaring::treemap::Iter<'a>,
+    /// The set's first value at or after `last`, if any.
+    next: Option<u64>,
+    last: Option<u64>,
+}
+
+impl<'a> SortedProbe<'a> {
+    fn new(set: &'a roaring::RoaringTreemap) -> Self {
+        Self {
+            set,
+            values: set.iter(),
+            next: None,
+            last: None,
+        }
+    }
+
+    fn contains(&mut self, value: u64) -> bool {
+        match self.last {
+            Some(last) if value < last => return self.set.contains(value),
+            Some(last) if value == last => return self.next == Some(value),
+            _ => {}
+        }
+        if self.last.is_none() || self.next.is_some_and(|next| next < value) {
+            self.values.advance_to(value);
+            self.next = self.values.next();
+        }
+        self.last = Some(value);
+        self.next == Some(value)
+    }
 }
 
 /// Preserve polygon-first dispatch, cloning only when both views are emitted.
@@ -405,8 +471,8 @@ const MEMBERS_PER_RELATION_JOB: usize = 256;
 /// except for the collectors that ways fill for relation assembly.
 pub(super) struct Index {
     prepared: PreparedIngestIndex,
-    /// Relation ID to position in `prepared.supported_relations`.
-    relations: HashMap<i64, usize>,
+    /// The IDs of the relations tagged `type=boundary`, sorted.
+    boundary_relations: Vec<i64>,
     profile_memberships: ProfileMembershipIndex,
     /// Highest-ranked highway touching each motorway junction node.
     junction_classes: Mutex<HashMap<i64, (u8, String)>>,
@@ -555,9 +621,20 @@ pub fn read_osm<P: Profile>(
             .map(|index| (index, &prepared.supported_relations[index])),
     );
     profile_memberships.global = global_memberships;
+    let mut boundary_relations = relations
+        .iter()
+        .filter(|&(_, &r)| {
+            prepared.supported_relations[r]
+                .tags
+                .get("type")
+                .is_some_and(|t| t == "boundary")
+        })
+        .map(|(&id, _)| id)
+        .collect::<Vec<_>>();
+    boundary_relations.sort_unstable();
     let index = Arc::new(Index {
         prepared,
-        relations,
+        boundary_relations,
         profile_memberships,
         junction_classes: Mutex::new(HashMap::new()),
         member_ways: Mutex::new(HashMap::new()),
@@ -924,14 +1001,9 @@ impl Index {
     /// Whether some relation in `parents` is a boundary, whose rings then
     /// need the way.
     fn has_boundary_parent(&self, parents: &[i64]) -> bool {
-        parents.iter().any(|id| {
-            self.relations.get(id).is_some_and(|&r| {
-                self.prepared.supported_relations[r]
-                    .tags
-                    .get("type")
-                    .is_some_and(|t| t == "boundary")
-            })
-        })
+        parents
+            .iter()
+            .any(|id| self.boundary_relations.binary_search(id).is_ok())
     }
 
     /// In an area-only compile, whether pass 2 can drop `way` before it
@@ -1005,17 +1077,19 @@ impl Index {
         area.intersects(&extent)
     }
 
-    fn memberships(&self, id: i64) -> Vec<Tags> {
+    fn memberships(&self, id: i64, hint: &mut (usize, i64)) -> Vec<Tags> {
         self.profile_memberships
-            .get(id)
+            .get(id, hint)
             .iter()
             .map(|membership| {
-                let relation = &self.prepared.supported_relations[membership.relation];
+                let relation = &self.prepared.supported_relations[membership.relation as usize];
                 let mut t = tags(&relation.tags);
                 t.insert("_id".into(), relation.relation_id.to_string());
                 t.insert(
                     "_role".into(),
-                    relation.members[membership.member].role.to_string(),
+                    relation.members[membership.member as usize]
+                        .role
+                        .to_string(),
                 );
                 t
             })
@@ -1046,15 +1120,16 @@ impl Index {
         // The nodes of every way that needs its geometry are looked up at
         // once, which lets the store fetch blocks ahead of the lookups.
         let mut node_ids = Vec::new();
+        // A block's ways come in ID order, which both lookups follow.
+        let mut polygon_members = SortedProbe::new(&self.prepared.multipolygon_way_ids);
+        let mut way_parents = self.prepared.way_relation_memberships.cursor();
+        let mut membership_hint = (0, i64::MIN);
         let wanted = batch
             .ways
             .iter()
             .map(|way| {
-                let polygon_member = self
-                    .prepared
-                    .multipolygon_way_ids
-                    .contains(way.way_id as u64);
-                let parents = self.prepared.way_relation_memberships.get(way.way_id);
+                let polygon_member = polygon_members.contains(way.way_id as u64);
+                let parents = way_parents.get(way.way_id);
                 // Unlike member ways, these cannot affect rings or junction
                 // state. Missing-node diagnostics intentionally cover only
                 // relevant ways.
@@ -1127,7 +1202,7 @@ impl Index {
                 source_layer: "osm".into(),
                 tags: tags(&way.tags),
                 geometry: Geometry::LineString(LineString::new(coords)),
-                relations: self.memberships(way.way_id),
+                relations: self.memberships(way.way_id, &mut membership_hint),
             };
             for (view, source) in way_views(source, way.is_closed).into_iter().enumerate() {
                 if let Some(source) = source {
@@ -1796,13 +1871,29 @@ mod tests {
         assert_eq!(index.entries.len(), 6);
         assert_eq!(
             index
-                .get(20)
+                .get(20, &mut (0, i64::MIN))
                 .iter()
-                .map(|entry| relations[entry.relation].relation_id)
+                .map(|entry| relations[entry.relation as usize].relation_id)
                 .collect::<Vec<_>>(),
             [4, 5, 2]
         );
-        assert!(index.get(99).is_empty());
+        assert!(index.get(99, &mut (0, i64::MIN)).is_empty());
+        // Searching on from an earlier lookup, or after a later one, finds
+        // the same memberships.
+        let mut hint = (0, i64::MIN);
+        for way in [10, 20, 20, 30, 40, 99, 20, 10, 40] {
+            let on = index.get(way, &mut hint);
+            let fresh = index.get(way, &mut (0, i64::MIN));
+            assert_eq!(
+                on.iter()
+                    .map(|m| (m.relation, m.member))
+                    .collect::<Vec<_>>(),
+                fresh
+                    .iter()
+                    .map(|m| (m.relation, m.member))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -1924,6 +2015,24 @@ mod tests {
         assert!(!skip_way_geometry(false, true, false));
         assert!(!skip_way_geometry(true, false, true));
     }
+    #[test]
+    fn gallop_finds_what_a_full_search_finds() {
+        let values = (0..500).map(|i| i * 3 - (i % 4) * 2).collect::<Vec<i64>>();
+        let mut sorted = values.clone();
+        sorted.sort_unstable();
+        for value in -5..1_510 {
+            let expected = sorted.partition_point(|&v| v < value);
+            for from in [0, expected / 2, expected.saturating_sub(1), expected] {
+                assert_eq!(
+                    gallop(&sorted, from, value),
+                    expected,
+                    "{value} from {from}"
+                );
+            }
+        }
+        assert_eq!(gallop(&[], 0, 7), 0);
+    }
+
     #[test]
     fn missing_member_coordinate_rejects_whole_way_without_joining_survivors() {
         let result = way_coordinates(&[Some((50., 1.)), None, Some((50., 3.))]);
