@@ -232,13 +232,16 @@ impl ProfileMembershipIndex {
             .collect()
     }
 }
-fn way_coordinates(
-    ids: &[i64],
-    mut lookup: impl FnMut(i64) -> Option<(f64, f64)>,
-) -> Option<Vec<Coord<f64>>> {
-    ids.iter()
-        .map(|id| lookup(*id).map(|(lat, lng)| Coord { x: lng, y: lat }))
-        .collect()
+/// A way's coordinates from its nodes' locations, `(lat, lng)`, or `None`
+/// when one is missing.
+fn way_coordinates(located: &[Option<(f64, f64)>]) -> Option<Vec<Coord<f64>>> {
+    // At its exact size: collecting into an `Option` would grow the vector.
+    let mut coords = Vec::with_capacity(located.len());
+    for location in located {
+        let (lat, lng) = (*location)?;
+        coords.push(Coord { x: lng, y: lat });
+    }
+    Some(coords)
 }
 
 /// Preserve polygon-first dispatch, cloning only when both views are emitted.
@@ -1019,8 +1022,9 @@ impl Index {
             .collect()
     }
     fn coordinates(&self, ids: &[i64]) -> Option<Vec<Coord<f64>>> {
-        let mut nodes = self.prepared.node_store.cursor();
-        way_coordinates(ids, |id| nodes.get(id))
+        let mut located = Vec::new();
+        self.prepared.node_store.get_many(ids, &mut located);
+        way_coordinates(&located)
     }
     fn try_close_ring(&self, ring: &mut [i64]) -> bool {
         let mut nodes = self.prepared.node_store.cursor();
@@ -1039,23 +1043,42 @@ impl Index {
         let mut members = Vec::new();
         let (mut missing, mut skipped, mut skipped_nodes) = (0, 0, 0);
         let _ = base;
-        for mut way in batch.ways {
+        // The nodes of every way that needs its geometry are looked up at
+        // once, which lets the store fetch blocks ahead of the lookups.
+        let mut node_ids = Vec::new();
+        let wanted = batch
+            .ways
+            .iter()
+            .map(|way| {
+                let polygon_member = self
+                    .prepared
+                    .multipolygon_way_ids
+                    .contains(way.way_id as u64);
+                let parents = self.prepared.way_relation_memberships.get(way.way_id);
+                // Unlike member ways, these cannot affect rings or junction
+                // state. Missing-node diagnostics intentionally cover only
+                // relevant ways.
+                if skip_way_geometry(way.tags.is_empty(), parents.is_empty(), polygon_member) {
+                    return None;
+                }
+                let start = node_ids.len();
+                node_ids.extend_from_slice(&way.node_ids);
+                Some((polygon_member, parents, start))
+            })
+            .collect::<Vec<_>>();
+        let mut locations = Vec::new();
+        self.prepared.node_store.get_many(&node_ids, &mut locations);
+        drop(node_ids);
+        for (mut way, wanted) in batch.ways.into_iter().zip(wanted) {
             let ordinal = way_ordinal(way.way_id);
-            let polygon_member = self
-                .prepared
-                .multipolygon_way_ids
-                .contains(way.way_id as u64);
-            let parents = self.prepared.way_relation_memberships.get(way.way_id);
-            // Unlike member ways, these cannot affect rings or junction state.
-            // Missing-node diagnostics intentionally cover only relevant ways.
-            if skip_way_geometry(way.tags.is_empty(), parents.is_empty(), polygon_member) {
+            let Some((polygon_member, parents, start)) = wanted else {
                 skipped += 1;
                 skipped_nodes += way.node_ids.len();
                 continue;
-            }
+            };
             let member = polygon_member || self.has_boundary_parent(parents);
-            let mut nodes = self.prepared.node_store.cursor();
-            let Some(coords) = way_coordinates(&way.node_ids, |id| nodes.get(id)) else {
+            let located = &locations[start..start + way.node_ids.len()];
+            let Some(coords) = way_coordinates(located) else {
                 missing += 1;
                 continue;
             };
@@ -1903,15 +1926,10 @@ mod tests {
     }
     #[test]
     fn missing_member_coordinate_rejects_whole_way_without_joining_survivors() {
-        let mut visited = vec![];
-        let result = way_coordinates(&[1, 2, 3], |id| {
-            visited.push(id);
-            (id != 2).then_some((50., id as f64))
-        });
+        let result = way_coordinates(&[Some((50., 1.)), None, Some((50., 3.))]);
         assert!(result.is_none());
-        assert_eq!(visited, [1, 2]);
         assert_eq!(
-            way_coordinates(&[3, 1], |id| Some((50., id as f64))).unwrap(),
+            way_coordinates(&[Some((50., 3.)), Some((50., 1.))]).unwrap(),
             vec![Coord { x: 3., y: 50. }, Coord { x: 1., y: 50. }]
         );
     }
