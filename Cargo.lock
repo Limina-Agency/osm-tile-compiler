@@ -1631,7 +1631,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "osm-pbf-ingest"
 version = "0.7.0"
-source = "git+https://github.com/Limina-Agency/osm-pbf-ingest?branch=experiment%2Fcheaper-sharding#2f64bf71bc2a0b0a2d76b8344d3842ea8a2a7207"
+source = "git+https://github.com/Limina-Agency/osm-pbf-ingest?branch=perf%2Fosm-read#afd067ffd4f1053965c63d9392084708d8f5f75a"
 dependencies = [
  "buffa",
  "compact_str",
@@ -1681,6 +1681,7 @@ dependencies = [
  "protobuf",
  "rayon",
  "regex",
+ "roaring",
  "rusqlite",
  "rustc-hash",
  "serde",
