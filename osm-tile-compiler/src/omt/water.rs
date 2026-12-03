@@ -200,33 +200,43 @@ impl State {
             } else {
                 13
             };
+            // The attributes are the same at every zoom; only the zooms and
+            // the size thresholds differ.
+            let mut template = Feature::new_original_geometry(
+                source,
+                "waterway",
+                source.geometry.clone(),
+                min,
+                min,
+            );
+            template
+                .attrs
+                .insert("class".into(), json!(source.tag("waterway")));
+            add_names(source, &mut template);
+            brunnel(source, &mut template);
+            template.attrs.insert(
+                "intermittent".into(),
+                json!(u8::from(truth(source.tag("intermittent")))),
+            );
+            template.attr_minzoom.insert("intermittent".into(), 12);
             // Split zooms with overrides so the encoder applies the exact source policy.
-            for zoom in min..=14 {
-                let mut f = Feature::new_original_geometry(
-                    source,
-                    "waterway",
-                    source.geometry.clone(),
-                    zoom,
-                    // z14 has no override, so it stands for every zoom above.
-                    if zoom == 14 { TOP } else { zoom },
-                );
-                f.attrs
-                    .insert("class".into(), json!(source.tag("waterway")));
-                add_names(source, &mut f);
-                brunnel(source, &mut f);
-                f.attrs.insert(
-                    "intermittent".into(),
-                    json!(u8::from(truth(source.tag("intermittent")))),
-                );
-                f.attr_minzoom.insert("intermittent".into(), 12);
+            let zoomed = |mut f: Feature, zoom: u8| {
+                f.min_zoom = zoom;
+                // z14 has no override, so it stands for every zoom above.
+                f.max_zoom = if zoom == 14 { TOP } else { zoom };
                 if zoom <= 11 {
                     f.min_size = 0.;
                 }
                 if let Some(buffer) = merge_min_length_pixels(zoom) {
                     f.buffer_pixels = buffer;
                 }
-                output.push(f);
+                f
+            };
+            // `min` is at most 13; z14 takes the template itself.
+            for zoom in min..14 {
+                output.push(zoomed(template.clone(), zoom));
             }
+            output.push(zoomed(template, 14));
         }
         if source.is_point()
             && !source.tag("name").trim().is_empty()

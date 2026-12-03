@@ -42,6 +42,15 @@ impl Tags {
         self.map.get(key)
     }
 
+    /// [`get`](Self::get) with the key's filter bit worked out beforehand.
+    #[inline(always)]
+    pub fn get_key(&self, key: TagKey) -> Option<&String> {
+        if self.present & key.bit == 0 {
+            return None;
+        }
+        self.map.get(key.key)
+    }
+
     #[inline(always)]
     pub fn contains_key(&self, key: &str) -> bool {
         self.present & Self::bit(key) != 0 && self.map.contains_key(key)
@@ -56,6 +65,28 @@ impl Tags {
     /// is present.
     pub fn remove(&mut self, key: &str) -> Option<String> {
         self.map.remove(key)
+    }
+}
+
+/// A key with its [`Tags`] filter bit, for a key that is not a literal at
+/// the lookup (one from a table), whose bit would otherwise be hashed on
+/// every lookup.
+#[derive(Debug, Clone, Copy)]
+pub struct TagKey {
+    key: &'static str,
+    bit: u64,
+}
+
+impl TagKey {
+    pub fn new(key: &'static str) -> Self {
+        Self {
+            key,
+            bit: Tags::bit(key),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.key
     }
 }
 
@@ -133,6 +164,11 @@ impl Source {
     #[inline(always)]
     pub fn tag(&self, key: &str) -> &str {
         self.tags.get(key).map(String::as_str).unwrap_or("")
+    }
+    /// [`tag`](Self::tag) for a [`TagKey`].
+    #[inline(always)]
+    pub fn tag_key(&self, key: TagKey) -> &str {
+        self.tags.get_key(key).map(String::as_str).unwrap_or("")
     }
     #[inline(always)]
     pub fn has(&self, key: &str) -> bool {
