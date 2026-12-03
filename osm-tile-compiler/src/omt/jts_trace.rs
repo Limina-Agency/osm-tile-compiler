@@ -123,8 +123,8 @@ fn winding(p: Point, ring: &[Point]) -> i64 {
 #[cfg(test)]
 thread_local! {
     /// Why curves were not traced, by reason.
-    pub(in crate::omt) static REASONS: std::cell::Cell<[usize; 8]> =
-        const { std::cell::Cell::new([0; 8]) };
+    pub(in crate::omt) static REASONS: std::cell::Cell<[usize; 16]> =
+        const { std::cell::Cell::new([0; 16]) };
 }
 
 /// Counts a reason for not tracing; always `None`.
@@ -169,6 +169,7 @@ struct Scratch {
     subgraphs: Vec<(f64, u32, u32)>,
     found: Vec<u32>,
     ring_order: Vec<u32>,
+    touches: Vec<(Point, [u32; 2])>,
 }
 
 thread_local! {
@@ -295,6 +296,29 @@ fn trace_apart(curves: &[Curve], mode: Mode, boxes: &[Envelope]) -> Option<Multi
             p[0].total_cmp(&q[0]).then(p[1].total_cmp(&q[1]))
         });
         order.sort_by(|&a, &b| boxes[b].1[0].total_cmp(&boxes[a].1[0]));
+        let mut sides = vec![(0, 0); curves.len()];
+        for &c in &order {
+            let (_, left, right) = sides_at_rightmost(curves, boxes, c)?;
+            sides[c] = (left, right);
+        }
+        // Each curve is one edge from its start back to it.
+        let subgraphs = order
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (boxes[c].1[0], i as u32, i as u32 + 1))
+            .collect::<Vec<_>>();
+        let found = order.iter().map(|&c| 2 * c as u32).collect::<Vec<_>>();
+        if !stabbed_depths_agree(
+            curves,
+            boxes,
+            &subgraphs,
+            &found,
+            &|k| curves[k].points.iter().copied(),
+            &|k| k,
+            &|k| sides[k],
+        ) {
+            return refuse(14);
+        }
         for c in order {
             ring(c)?;
         }
@@ -330,6 +354,7 @@ fn trace_inner(
         subgraphs,
         found,
         ring_order,
+        touches,
     } = scratch;
     let total: usize = curves.iter().map(|c| c.points.len()).sum();
     if total > MAX_SEGMENTS {
@@ -375,9 +400,14 @@ fn trace_inner(
     first_segment.push(segments.len() as u32);
     let (segments, first_segment, boxes) = (&*segments, &*first_segment, &*boxes);
     crossings.clear();
+    touches.clear();
     // Every pair of segments whose boxes meet, the one `node_float` sorts
     // first as the first.
-    let pair = |i: usize, j: usize, crossings: &mut Vec<Crossing>| -> Option<()> {
+    let pair = |i: usize,
+                j: usize,
+                crossings: &mut Vec<Crossing>,
+                touches: &mut Vec<(Point, [u32; 2])>|
+     -> Option<()> {
         let (s, t) = (&segments[i], &segments[j]);
         if s.max[1] < t.min[1] || t.max[1] < s.min[1] || s.max[0] < t.min[0] || t.max[0] < s.min[0]
         {
@@ -393,8 +423,19 @@ fn trace_inner(
         }
         match meet(s.a, s.b, t.a, t.b) {
             Meeting::Apart => Some(()),
-            Meeting::Touching => refuse(2),
-            Meeting::Degenerate => refuse(3),
+            // Segments that meet at a vertex of one of them: the point
+            // `node_float` nodes them at, unless they overlap.
+            Meeting::Touching | Meeting::Degenerate => {
+                let found = intersections(s.a, s.b, t.a, t.b);
+                match found.len() {
+                    0 => Some(()),
+                    1 => {
+                        touches.push((found[0], [i as u32, j as u32]));
+                        Some(())
+                    }
+                    _ => refuse(2),
+                }
+            }
             Meeting::Proper(point, leftwards) => {
                 crossings.push(Crossing {
                     point,
@@ -412,9 +453,9 @@ fn trace_inner(
             for j in i + 1..segments.len() {
                 // A stable sort by the least x: ties stay in index order.
                 if segments[j].min[0].total_cmp(&segments[i].min[0]).is_lt() {
-                    pair(j, i, crossings)?;
+                    pair(j, i, crossings, touches)?;
                 } else {
-                    pair(i, j, crossings)?;
+                    pair(i, j, crossings, touches)?;
                 }
             }
         }
@@ -428,9 +469,23 @@ fn trace_inner(
                 if segments[j as usize].min[0] > max_x {
                     break;
                 }
-                pair(i as usize, j as usize, crossings)?;
+                pair(i as usize, j as usize, crossings, touches)?;
             }
         }
+    }
+    if !touches.is_empty() {
+        if apart_only {
+            return refuse(7);
+        }
+        return trace_vertex_nodes(
+            curves,
+            mode,
+            segments,
+            first_segment,
+            boxes,
+            crossings,
+            touches,
+        );
     }
     if crossings.is_empty() {
         return trace_apart(curves, mode, boxes);
@@ -717,6 +772,29 @@ fn trace_inner(
             subgraphs.push((rightmost, from, found.len() as u32));
         }
         subgraphs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if subgraphs.len() > 1 {
+            let edge_points = |k: usize| {
+                let edge = &edges[k];
+                std::iter::once(node_point(edge.start))
+                    .chain(
+                        curve_points(edge)[edge.from as usize..edge.to as usize]
+                            .iter()
+                            .copied(),
+                    )
+                    .chain(std::iter::once(node_point(edge.end)))
+            };
+            if !stabbed_depths_agree(
+                curves,
+                boxes,
+                subgraphs,
+                found,
+                &edge_points,
+                &|k| edges[k].curve as usize,
+                &|k| (edges[k].left, edges[k].right),
+            ) {
+                return refuse(14);
+            }
+        }
         for &(_, from, to) in subgraphs.iter() {
             ring_order.extend_from_slice(&found[from as usize..to as usize]);
         }
@@ -766,4 +844,669 @@ fn trace_inner(
         }
     }
     to_polygons(shells, free_holes)
+}
+
+/// One place where a curve passes a node of [`trace_vertex_nodes`]: at one
+/// of its vertices, or inside one of its segments.
+struct Pass {
+    curve: u32,
+    node: u32,
+    /// The segment the node lies inside (`u32::MAX` at a vertex).
+    segment: u32,
+    /// The curve's vertices before the node end before `before`; those after
+    /// it start at `after`.
+    before: u32,
+    after: u32,
+    point: Point,
+}
+
+/// Most passes a node of [`trace_vertex_nodes`] may have.
+const MAX_NODE_PASSES: usize = 16;
+
+/// [`trace_inner`] for curves of which some meet at a vertex: one ends on
+/// another (`node_float` nodes both at that vertex), or a crossing is
+/// computed onto a vertex. Every node must be a curve's start where nothing
+/// else passes, or where passes meet with distinct edge directions. Each
+/// pass that crosses another changes its depths as a proper crossing does;
+/// one that touches it changes nothing. Result edges are linked as
+/// `DirectedEdgeStar.linkResultDirectedEdges` does, and a ring that would
+/// pass one node twice (which `build` would split into minimal rings) is
+/// refused.
+fn trace_vertex_nodes(
+    curves: &[Curve],
+    mode: Mode,
+    segments: &[Segment],
+    first_segment: &[u32],
+    boxes: &[Envelope],
+    crossings: &[Crossing],
+    touches: &[(Point, [u32; 2])],
+) -> Option<MultiPolygon<f64>> {
+    let negative_zero = |p: Point| p.iter().any(|v| *v == 0.0 && v.is_sign_negative());
+    // The node points on each segment, as `node_float` collects them.
+    let mut hits = Vec::with_capacity(2 * (crossings.len() + touches.len()));
+    for crossing in crossings {
+        hits.push((crossing.segments[0], crossing.point));
+        hits.push((crossing.segments[1], crossing.point));
+    }
+    for &(point, [i, j]) in touches {
+        hits.push((i, point));
+        hits.push((j, point));
+    }
+    if hits.iter().any(|&(_, p)| negative_zero(p)) {
+        return refuse(4);
+    }
+    hits.sort_by_key(|&(segment, _)| segment);
+    // The passes of each curve, in order along it from its start.
+    let mut passes = Vec::<Pass>::with_capacity(hits.len() + curves.len());
+    let mut first_pass = Vec::with_capacity(curves.len() + 1);
+    let mut vertex_node = Vec::<bool>::new();
+    let mut inner = Vec::<Point>::new();
+    let mut cursor = 0;
+    for (c, curve) in curves.iter().enumerate() {
+        first_pass.push(passes.len() as u32);
+        let points = &curve.points;
+        let n = points.len() - 1;
+        let base = first_segment[c];
+        let start = cursor;
+        while cursor < hits.len() && hits[cursor].0 < base + n as u32 {
+            cursor += 1;
+        }
+        vertex_node.clear();
+        vertex_node.resize(n + 1, false);
+        vertex_node[0] = true;
+        for &(segment, p) in &hits[start..cursor] {
+            let i = (segment - base) as usize;
+            if p == points[i] {
+                vertex_node[i] = true;
+            } else if p == points[i + 1] {
+                vertex_node[i + 1] = true;
+            }
+        }
+        let pass = |segment: u32, before: usize, after: usize, point: Point| Pass {
+            curve: c as u32,
+            node: u32::MAX,
+            segment,
+            before: before as u32,
+            after: after as u32,
+            point,
+        };
+        passes.push(pass(u32::MAX, 0, 1, points[0]));
+        let mut h = start;
+        for i in 0..n {
+            let (a, b) = (points[i], points[i + 1]);
+            inner.clear();
+            while h < cursor && hits[h].0 == base + i as u32 {
+                let p = hits[h].1;
+                h += 1;
+                if p != a && p != b {
+                    inner.push(p);
+                }
+            }
+            inner.sort_by(|p, q| along(a, b, *p, *q));
+            inner.dedup_by(|p, q| key(*p) == key(*q));
+            for &p in &inner {
+                passes.push(pass(base + i as u32, i + 1, i + 1, p));
+            }
+            if i + 1 < n && vertex_node[i + 1] {
+                if negative_zero(b) {
+                    return refuse(4);
+                }
+                passes.push(pass(u32::MAX, i + 1, i + 2, b));
+            }
+        }
+    }
+    first_pass.push(passes.len() as u32);
+    // Nodes by coordinate; the passes of node `n` are
+    // `node_pass[node_first[n]..node_first[n + 1]]`.
+    let mut by_key = (0..passes.len() as u32)
+        .map(|k| (key(passes[k as usize].point), k))
+        .collect::<Vec<_>>();
+    by_key.sort_unstable();
+    let mut node_first = Vec::<u32>::new();
+    let mut node_pass = Vec::<u32>::with_capacity(passes.len());
+    let mut node_points = Vec::<Point>::new();
+    let mut run = 0;
+    while run < by_key.len() {
+        let mut end = run + 1;
+        while end < by_key.len() && by_key[end].0 == by_key[run].0 {
+            end += 1;
+        }
+        let node = node_first.len() as u32;
+        let first = by_key[run].1 as usize;
+        // Only a curve's start may be a node of one pass.
+        if end - run == 1 && (passes[first].before != 0 || passes[first].segment != u32::MAX) {
+            return refuse(15);
+        }
+        if end - run > MAX_NODE_PASSES {
+            return refuse(9);
+        }
+        node_first.push(node_pass.len() as u32);
+        node_points.push(passes[first].point);
+        for &(_, k) in &by_key[run..end] {
+            node_pass.push(k);
+            passes[k as usize].node = node;
+        }
+        run = end;
+    }
+    node_first.push(node_pass.len() as u32);
+    let node_count = node_points.len();
+    // A vertex at a node's coordinate that is not noded there would leave
+    // the node with an edge passing through it.
+    for (c, curve) in curves.iter().enumerate() {
+        let (from, to) = (first_pass[c] as usize, first_pass[c + 1] as usize);
+        let mut next_vertex_pass = from + 1;
+        for (v, &p) in curve.points[..curve.points.len() - 1]
+            .iter()
+            .enumerate()
+            .skip(1)
+        {
+            while next_vertex_pass < to
+                && (passes[next_vertex_pass].segment != u32::MAX
+                    || (passes[next_vertex_pass].before as usize) < v)
+            {
+                next_vertex_pass += 1;
+            }
+            let noded = next_vertex_pass < to && passes[next_vertex_pass].before as usize == v;
+            if !noded
+                && by_key
+                    .binary_search_by(|probe| probe.0.cmp(&key(p)))
+                    .is_ok()
+            {
+                return refuse(10);
+            }
+        }
+    }
+    let passes_len = passes.len();
+    let passes_at = |n: usize| &node_pass[node_first[n] as usize..node_first[n + 1] as usize];
+    // Edge `k` runs from pass `k` to the next pass of its curve.
+    let curve_of = |k: usize| passes[k].curve as usize;
+    let next_pass = |k: usize| {
+        let c = passes[k].curve as usize;
+        if k + 1 == first_pass[c + 1] as usize {
+            first_pass[c] as usize
+        } else {
+            k + 1
+        }
+    };
+    let previous_pass = |k: usize| {
+        let c = passes[k].curve as usize;
+        if k == first_pass[c] as usize {
+            first_pass[c + 1] as usize - 1
+        } else {
+            k - 1
+        }
+    };
+    // The curve vertices strictly inside edge `k`.
+    let inner_of = |k: usize| -> &[Point] {
+        let c = curve_of(k);
+        let next = next_pass(k);
+        let to = if next == first_pass[c] as usize {
+            curves[c].points.len() - 1
+        } else {
+            passes[next].before as usize
+        };
+        let from = passes[k].after as usize;
+        &curves[c].points[from.min(to)..to]
+    };
+    let start_node = |k: usize| passes[k].node;
+    let end_node_of_edge = |k: usize| passes[next_pass(k)].node;
+    // An edge from a node back to it needs two vertices between to have
+    // two distinct directions there.
+    for k in 0..passes_len {
+        if start_node(k) == end_node_of_edge(k) && inner_of(k).len() < 2 {
+            return refuse(11);
+        }
+    }
+    // Directed edges: 2k along edge k, 2k + 1 against it.
+    let second_of = |d: u32| {
+        let k = d as usize / 2;
+        let inner = inner_of(k);
+        if d.is_multiple_of(2) {
+            inner
+                .first()
+                .copied()
+                .unwrap_or(node_points[end_node_of_edge(k) as usize])
+        } else {
+            inner
+                .last()
+                .copied()
+                .unwrap_or(node_points[start_node(k) as usize])
+        }
+    };
+    // The points of edge `k`, from node to node.
+    let edge_points = |k: usize| {
+        std::iter::once(node_points[start_node(k) as usize])
+            .chain(inner_of(k).iter().copied())
+            .chain(std::iter::once(node_points[end_node_of_edge(k) as usize]))
+    };
+    // Splitting segments at nodes computed onto vertices can leave the noded
+    // edges crossing where nothing noded them, and JTS's graph then fails or
+    // follows the unnoded crossing. Only a planar noding is traced.
+    let noded = (0..passes_len)
+        .map(|k| {
+            let inner = inner_of(k);
+            let mut points = Vec::with_capacity(inner.len() + 2);
+            points.push(node_points[start_node(k) as usize]);
+            points.extend_from_slice(inner);
+            points.push(node_points[end_node_of_edge(k) as usize]);
+            Noded {
+                points,
+                delta: curves[curve_of(k)].delta,
+            }
+        })
+        .collect::<Vec<_>>();
+    if noding_valid(&noded) != Some(true) {
+        return refuse(12);
+    }
+    drop(noded);
+    // The star of each node in JTS order (the edges leaving it, two per
+    // pass), and the depth change on both sides of a curve where it passes
+    // a node: each other pass that crosses it, with one end on its left and
+    // one on its right, changes them by its delta.
+    let mut star_ends = Vec::<u32>::with_capacity(2 * passes_len);
+    let mut changes = vec![0i64; passes_len];
+    let mut crossing_node = vec![false; node_count];
+    let mut ends = Vec::<u32>::new();
+    let mut seconds = Vec::<Point>::new();
+    let mut order = Vec::<usize>::new();
+    let mut position = Vec::<usize>::new();
+    for n in 0..node_count {
+        let at = passes_at(n);
+        let m = 2 * at.len();
+        let point = node_points[n];
+        // `ends[2i]` leaves along pass `i`'s edge, `ends[2i + 1]` back along
+        // the edge that arrives at it.
+        ends.clear();
+        for &p in at {
+            ends.push(2 * p);
+            ends.push(2 * previous_pass(p as usize) as u32 + 1);
+        }
+        seconds.clear();
+        seconds.extend(ends.iter().map(|&d| second_of(d)));
+        order.clear();
+        order.extend(0..m);
+        order.sort_by(|&x, &y| edge_end_order(point, seconds[x], seconds[y]));
+        if order
+            .windows(2)
+            .any(|w| edge_end_order(point, seconds[w[0]], seconds[w[1]]).is_eq())
+        {
+            return refuse(5);
+        }
+        position.clear();
+        position.resize(m, 0);
+        for (r, &e) in order.iter().enumerate() {
+            position[e] = r;
+        }
+        star_ends.extend(order.iter().map(|&e| ends[e]));
+        for (i, &p) in at.iter().enumerate() {
+            // The ends counter-clockwise strictly between where `p` leaves
+            // and where it came from are on its left.
+            let out = position[2 * i];
+            let span = (position[2 * i + 1] + m - out) % m;
+            let left = |e: usize| {
+                let r = (position[e] + m - out) % m;
+                r > 0 && r < span
+            };
+            let mut change = 0;
+            for (j, &q) in at.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                let (leaves_left, arrives_left) = (left(2 * j), left(2 * j + 1));
+                if leaves_left != arrives_left {
+                    crossing_node[n] = true;
+                    let delta = curves[curve_of(q as usize)].delta;
+                    change += if leaves_left { -delta } else { delta };
+                }
+            }
+            changes[p as usize] = change;
+        }
+    }
+    let star_of = |n: usize| &star_ends[2 * node_first[n] as usize..2 * node_first[n + 1] as usize];
+    // A proper crossing must cross the way its orientations said.
+    for crossing in crossings {
+        let Ok(found) = by_key.binary_search_by(|probe| probe.0.cmp(&key(crossing.point))) else {
+            return None;
+        };
+        let n = passes[by_key[found].1 as usize].node as usize;
+        let at = passes_at(n);
+        if at.len() != 2 || !crossing_node[n] {
+            return refuse(5);
+        }
+        let p = if passes[at[0] as usize].segment == crossing.segments[0] {
+            at[0]
+        } else {
+            at[1]
+        };
+        // `leftwards`: the second segment runs from the right of the first
+        // to its left, so the first pass changes by minus its delta.
+        let delta_q = curves[segments[crossing.segments[1] as usize].curve as usize].delta;
+        let expected = if crossing.leftwards {
+            -delta_q
+        } else {
+            delta_q
+        };
+        if passes[p as usize].segment != crossing.segments[0] || changes[p as usize] != expected {
+            return refuse(5);
+        }
+    }
+    // Depths: along each curve from its rightmost vertex.
+    let mut depths = vec![(0i64, 0i64); passes_len];
+    for c in 0..curves.len() {
+        let (rightmost, mut left, mut right) = sides_at_rightmost(curves, boxes, c)?;
+        let (from, to) = (first_pass[c] as usize, first_pass[c + 1] as usize);
+        let count = to - from;
+        let holder = if rightmost == 0 {
+            if passes_at(passes[from].node as usize).len() != 1 {
+                return refuse(13);
+            }
+            0
+        } else {
+            let mut holder = None;
+            for k in from..to {
+                let next = next_pass(k);
+                let end = if next == from {
+                    curves[c].points.len() - 1
+                } else {
+                    passes[next].before as usize
+                };
+                if (passes[k].after as usize) <= rightmost && rightmost < end {
+                    holder = Some(k - from);
+                    break;
+                }
+            }
+            // The rightmost vertex is a node.
+            holder.or_else(|| refuse(13))?
+        };
+        for step in 0..count {
+            let k = from + (holder + step) % count;
+            depths[k] = (left, right);
+            let change = changes[next_pass(k)];
+            left += change;
+            right += change;
+        }
+    }
+    let in_result = |d: u32| {
+        let (left, right) = depths[d as usize / 2];
+        if d.is_multiple_of(2) {
+            right >= 1 && left <= 0
+        } else {
+            left >= 1 && right <= 0
+        }
+    };
+    // DirectedEdgeStar.linkResultDirectedEdges
+    let mut next = vec![u32::MAX; passes_len * 2];
+    let mut pinch = vec![false; node_count];
+    for n in 0..node_count {
+        let star = star_of(n);
+        let incoming = star.iter().filter(|&&d| in_result(d ^ 1)).count();
+        let outgoing = star.iter().filter(|&&d| in_result(d)).count();
+        if incoming != outgoing {
+            return refuse(6);
+        }
+        if outgoing == 0 {
+            continue;
+        }
+        let mut first_out = None;
+        let mut arriving = None;
+        for &out in star {
+            let sym = out ^ 1;
+            if first_out.is_none() && in_result(out) {
+                first_out = Some(out);
+            }
+            match arriving {
+                None => {
+                    if in_result(sym) {
+                        arriving = Some(sym);
+                    }
+                }
+                Some(i) => {
+                    if in_result(out) {
+                        next[i as usize] = out;
+                        arriving = None;
+                    }
+                }
+            }
+        }
+        if let Some(i) = arriving {
+            next[i as usize] = first_out?;
+        }
+        pinch[n] = outgoing > 1;
+    }
+    // The order PolygonBuilder meets the directed edges in.
+    let mut ring_order = Vec::with_capacity(passes_len * 2);
+    if mode == Mode::Buffer {
+        let nodes = node_count;
+        let mut sorted = (0..nodes as u32).collect::<Vec<_>>();
+        sorted.sort_by(|&a, &b| {
+            let (p, q) = (node_points[a as usize], node_points[b as usize]);
+            p[0].total_cmp(&q[0]).then(p[1].total_cmp(&q[1]))
+        });
+        let edge_max_x = |d: u32| {
+            let k = d as usize / 2;
+            inner_of(k).iter().map(|p| p[0]).fold(
+                node_points[start_node(k) as usize][0]
+                    .max(node_points[end_node_of_edge(k) as usize][0]),
+                f64::max,
+            )
+        };
+        let end_node = |d: u32| {
+            let k = d as usize / 2;
+            if d.is_multiple_of(2) {
+                end_node_of_edge(k)
+            } else {
+                start_node(k)
+            }
+        };
+        let mut visited = vec![false; nodes];
+        let mut subgraphs = Vec::<(f64, u32, u32)>::new();
+        let mut found = Vec::<u32>::with_capacity(passes_len * 2);
+        let mut stack = Vec::new();
+        for &n in &sorted {
+            if visited[n as usize] {
+                continue;
+            }
+            let from = found.len() as u32;
+            let mut rightmost = f64::NEG_INFINITY;
+            stack.clear();
+            stack.push(n);
+            while let Some(node) = stack.pop() {
+                visited[node as usize] = true;
+                for &d in star_of(node as usize) {
+                    found.push(d);
+                    if d.is_multiple_of(2) {
+                        rightmost = rightmost.max(edge_max_x(d));
+                    }
+                    let other = end_node(d);
+                    if !visited[other as usize] {
+                        stack.push(other);
+                    }
+                }
+            }
+            subgraphs.push((rightmost, from, found.len() as u32));
+        }
+        subgraphs.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if subgraphs.len() > 1
+            && !stabbed_depths_agree(
+                curves,
+                boxes,
+                &subgraphs,
+                &found,
+                &edge_points,
+                &curve_of,
+                &|k| depths[k],
+            )
+        {
+            return refuse(14);
+        }
+        for &(_, from, to) in &subgraphs {
+            ring_order.extend_from_slice(&found[from as usize..to as usize]);
+        }
+    } else {
+        ring_order.extend(0..passes_len as u32 * 2);
+    }
+    let mut assigned = vec![false; passes_len * 2];
+    let mut ring_mark = vec![u32::MAX; node_count];
+    let mut shells = Vec::<(Vec<Point>, Vec<Vec<Point>>)>::new();
+    let mut free_holes = Vec::<Vec<Point>>::new();
+    for (ring, &d) in ring_order.iter().enumerate() {
+        if !in_result(d) || assigned[d as usize] {
+            continue;
+        }
+        let mut points = Vec::<Point>::new();
+        let mut e = d;
+        loop {
+            if e == u32::MAX || assigned[e as usize] {
+                return None;
+            }
+            assigned[e as usize] = true;
+            let k = e as usize / 2;
+            let inner = inner_of(k);
+            let (from_node, to_node) = if e.is_multiple_of(2) {
+                (start_node(k), end_node_of_edge(k))
+            } else {
+                (end_node_of_edge(k), start_node(k))
+            };
+            if pinch[from_node as usize] {
+                // `build` would split this ring into minimal rings.
+                if ring_mark[from_node as usize] == ring as u32 {
+                    return refuse(6);
+                }
+                ring_mark[from_node as usize] = ring as u32;
+            }
+            if points.is_empty() {
+                points.push(node_points[from_node as usize]);
+            }
+            if e.is_multiple_of(2) {
+                points.extend_from_slice(inner);
+            } else {
+                points.extend(inner.iter().rev().copied());
+            }
+            points.push(node_points[to_node as usize]);
+            e = next[e as usize];
+            if e == d {
+                break;
+            }
+        }
+        if signed_area(&points) > 0.0 {
+            free_holes.push(points);
+        } else {
+            shells.push((points, vec![]));
+        }
+    }
+    to_polygons(shells, free_holes)
+}
+
+/// Whether JTS's `SubgraphDepthLocater` gives each subgraph after the
+/// first, at its rightmost coordinate, the winding there of the curves
+/// outside it, as the depths traced from each curve's own rightmost vertex
+/// assume. It takes the depth of the stabbed segment it orders least, which
+/// near segments that touch need not be the nearest one. `subgraphs` are
+/// (rightmost x, range of `found`) in processing order; `found` holds
+/// directed edges, `2k` along edge `k`, whose depths (left, right) are
+/// `depth_of(k)`.
+fn stabbed_depths_agree<I: Iterator<Item = Point>>(
+    curves: &[Curve],
+    boxes: &[Envelope],
+    subgraphs: &[(f64, u32, u32)],
+    found: &[u32],
+    edge_points: &impl Fn(usize) -> I,
+    curve_of: &impl Fn(usize) -> usize,
+    depth_of: &impl Fn(usize) -> (i64, i64),
+) -> bool {
+    let forward = |from: u32, to: u32| {
+        found[from as usize..to as usize]
+            .iter()
+            .filter(|d| d.is_multiple_of(2))
+            .map(|&d| d as usize / 2)
+    };
+    // The y range of each subgraph's points.
+    let ranges = subgraphs
+        .iter()
+        .map(|&(_, from, to)| {
+            forward(from, to)
+                .flat_map(edge_points)
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| {
+                    (lo.min(q[1]), hi.max(q[1]))
+                })
+        })
+        .collect::<Vec<_>>();
+    let mut subgraph_of_curve = vec![usize::MAX; curves.len()];
+    for (index, &(_, from, to)) in subgraphs.iter().enumerate() {
+        for k in forward(from, to) {
+            subgraph_of_curve[curve_of(k)] = index;
+        }
+    }
+    let mut ties = Vec::<Point>::new();
+    for (index, &(rightmost, from, to)) in subgraphs.iter().enumerate().skip(1) {
+        // JTS stabs from a point of this subgraph at its greatest x.
+        ties.clear();
+        for k in forward(from, to) {
+            ties.extend(edge_points(k).filter(|p| p[0] == rightmost));
+        }
+        for &p in &ties {
+            if !subgraphs[..index]
+                .iter()
+                .zip(&ranges)
+                .any(|(_, &(low, high))| low <= p[1] && p[1] <= high)
+            {
+                // Nothing processed is stabbed, and nothing to the right
+                // winds around `p`.
+                continue;
+            }
+            // SubgraphDepthLocater.getDepth
+            let mut least: Option<([Point; 2], i64)> = None;
+            for (&(_, from, to), &(low, high)) in subgraphs[..index].iter().zip(&ranges) {
+                if p[1] < low || p[1] > high {
+                    continue;
+                }
+                for k in forward(from, to) {
+                    let mut points = edge_points(k);
+                    let Some(mut a) = points.next() else {
+                        continue;
+                    };
+                    for b in points {
+                        let pair = [a, b];
+                        a = b;
+                        let flipped = pair[0][1] > pair[1][1];
+                        let seg = if flipped { [pair[1], pair[0]] } else { pair };
+                        if seg[0][0].max(seg[1][0]) < p[0]
+                            || seg[0][1] == seg[1][1]
+                            || p[1] < seg[0][1]
+                            || p[1] > seg[1][1]
+                            || orientation(seg[0], seg[1], p) == Orientation::Clockwise
+                        {
+                            continue;
+                        }
+                        let (left, right) = depth_of(k);
+                        let depth = if flipped { right } else { left };
+                        match &least {
+                            Some((best, _)) if depth_segment_cmp(seg, *best).is_ge() => {}
+                            _ => least = Some((seg, depth)),
+                        }
+                    }
+                }
+            }
+            let stabbed = least.map_or(0, |(_, depth)| depth);
+            // The winding of the curves outside this subgraph: those of the
+            // subgraphs processed before it, as the others lie left of `p`.
+            let mut winding_outside = 0;
+            for (c, curve) in curves.iter().enumerate() {
+                let (min, max) = boxes[c];
+                if subgraph_of_curve[c] >= index
+                    || p[0] < min[0]
+                    || p[0] > max[0]
+                    || p[1] < min[1]
+                    || p[1] > max[1]
+                {
+                    continue;
+                }
+                winding_outside += curve.delta * winding(p, &curve.points);
+            }
+            if stabbed != winding_outside {
+                return false;
+            }
+        }
+    }
+    true
 }

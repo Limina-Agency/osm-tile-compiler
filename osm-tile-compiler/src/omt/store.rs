@@ -6935,7 +6935,8 @@ mod merge_replay {
             return;
         };
         let only = std::env::var("OTC_BENCH_LAYER").ok();
-        let text = fs::read_to_string(path).unwrap();
+        // Streamed: a whole-country dump is several gigabytes.
+        let lines = std::io::BufRead::lines(std::io::BufReader::new(fs::File::open(path).unwrap()));
         // OTC_TRACE: 0 the graph build only, 1 tracing (default), 2 tracing
         // with every traced result compared with the graph build's.
         let trace_mode: u8 = std::env::var("OTC_TRACE")
@@ -6958,8 +6959,8 @@ mod merge_replay {
         }
         let mut rows: BTreeMap<(String, u8), Row> = BTreeMap::new();
         let mut digest = std::collections::hash_map::DefaultHasher::new();
-        for line in text.lines() {
-            let g: Full = serde_json::from_str(line).unwrap();
+        for line in lines {
+            let g: Full = serde_json::from_str(&line.unwrap()).unwrap();
             if only.as_ref().is_some_and(|l| *l != g.layer) {
                 continue;
             }
@@ -7077,6 +7078,11 @@ mod merge_replay {
             super::super::jts_buffer::TRACE_SITES.with(std::cell::Cell::get)[0],
             super::super::jts_buffer::TRACE_SITES.with(std::cell::Cell::get)[1],
             super::super::jts_buffer::TRACE_SITES.with(std::cell::Cell::get)[2]
+        );
+        println!(
+            "refusals by site [member, unbuffer, union]: {:?}; reduced precision [+, -, 0]: {:?}",
+            super::super::jts_buffer::SITE_REASONS.with(std::cell::Cell::get),
+            super::super::jts_buffer::REDUCED.with(std::cell::Cell::get)
         );
         super::super::jts_buffer::TRACE_MODE.with(|m| m.set(1));
     }
