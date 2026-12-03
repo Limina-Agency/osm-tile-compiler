@@ -299,6 +299,7 @@ pub fn read_osm<P: Profile>(
     profile: &Arc<P>,
     control: &Control,
     area: Option<InputArea>,
+    budget: Option<&crate::resources::Budget>,
     progress: &mut dyn FnMut(&str),
     warnings: &mut Vec<String>,
 ) -> Result<Option<PbfFileHeader>, String> {
@@ -346,6 +347,11 @@ pub fn read_osm<P: Profile>(
     )?;
     drop(prepare_phase);
     drop(index_stage);
+    // Pass 1 has built what the read stage keeps; the sort gets what the
+    // budget leaves beside it and what pass 2 is still expected to add.
+    if let Some(sort) = budget.and_then(crate::resources::Budget::sort_after_index) {
+        pipeline.resize_sort_memory(sort);
+    }
     let area_nodes = std::mem::take(&mut prepared.tagged_nodes);
     let message = "Reading OSM and preparing vector tiles";
     progress(message);

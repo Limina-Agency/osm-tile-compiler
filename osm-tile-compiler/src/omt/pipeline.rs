@@ -115,6 +115,8 @@ pub(super) struct Pipeline<P: Profile> {
     batch: Vec<(u64, u32, Feature)>,
     sent: u64,
     blocked: crate::profiling::Accumulator,
+    budget: Arc<SortBudget>,
+    threads: usize,
 }
 
 impl<P: Profile> Pipeline<P> {
@@ -156,6 +158,8 @@ impl<P: Profile> Pipeline<P> {
             batch: Vec::with_capacity(BATCH_FEATURES),
             sent: 0,
             blocked: crate::profiling::Accumulator::new("omt_render_channel_blocked"),
+            budget: worker_budget.clone(),
+            threads,
         };
         // On a spawn error `pipeline` drops, which stops and joins any workers.
         for worker in 0..threads {
@@ -235,6 +239,12 @@ impl<P: Profile> Pipeline<P> {
             }
             Err(()) => Err(self.abort()),
         }
+    }
+
+    /// Sets the memory the workers' sort buffers may hold together from
+    /// their next spill on.
+    pub fn resize_sort_memory(&self, memory: u64) {
+        self.budget.resize(memory, self.threads);
     }
 
     /// Whether a worker failed or the compile was cancelled.

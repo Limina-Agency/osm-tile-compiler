@@ -122,6 +122,9 @@ pub(crate) struct OpenMapTilesRequest {
     /// The memory the tile sort may hold [default: half of what is available
     /// when rendering starts]; see [`crate::BasemapRequest::sort_memory`].
     pub sort_memory: Option<u64>,
+    /// The memory plan's budget, to resize the sort's share once the extract
+    /// is indexed; `None` keeps `sort_memory` throughout.
+    pub memory_budget: Option<crate::resources::Budget>,
     /// The archive format to write.
     pub format: crate::OutputFormat,
     /// The merge cache to write and reuse.
@@ -970,6 +973,7 @@ fn render<P: profile::Profile>(
         request
             .area_only
             .then(|| input_area::InputArea::new(bounds, request.max_zoom)),
+        request.memory_budget.as_ref(),
         &mut progress,
         warnings,
     )?;
