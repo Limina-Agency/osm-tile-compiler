@@ -8,7 +8,7 @@ use super::{
     ingest::Job,
     profile::{Contribution as _, FeatureFilter, Profile},
     render,
-    store::{EncodedRecord, MetadataSummary, Seq, SortBudget, Sorter, Store},
+    store::{MetadataSummary, Seq, SortBudget, Sorter, Store},
     types::{Feature, Source},
 };
 use crate::compile_area::Region;
@@ -393,7 +393,7 @@ struct Worker<'a, P: Profile> {
     /// Set when work stopped because another worker failed.
     stopped: bool,
     /// The encoded attributes of the records being rendered.
-    attrs_scratch: Vec<u8>,
+    attrs_scratch: super::record_codec::AttrParts,
 }
 
 impl<P: Profile> Worker<'_, P> {
@@ -495,11 +495,10 @@ impl<P: Profile> Worker<'_, P> {
                 }
                 if attrs_zoom != Some(record.zoom) {
                     attrs.clear();
-                    super::record_codec::encode_attrs(&record.attrs, attrs);
+                    super::record_codec::encode_split_attrs(&record.attrs, attrs);
                     attrs_zoom = Some(record.zoom);
                 }
-                self.sorter
-                    .add(EncodedRecord::encode_with_attrs(record, seq, attrs)?)
+                self.sorter.add_record(record, seq, attrs)
             },
         )
     }
@@ -520,7 +519,7 @@ fn work<P: Profile>(
         sources: 0,
         feature_count: 0,
         stopped: false,
-        attrs_scratch: Vec::new(),
+        attrs_scratch: Default::default(),
     };
     let mut busy = crate::profiling::Accumulator::new("omt_render_worker_busy");
     while let Ok(work) = receiver.recv() {
