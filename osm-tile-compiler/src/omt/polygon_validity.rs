@@ -8,7 +8,7 @@ use geo::{
     algorithm::kernels::{Kernel, Orientation, RobustKernel},
     algorithm::{coordinate_position::CoordPos, dimensions::Dimensions},
 };
-use geo_types::{LineString, MultiPolygon, Polygon};
+use geo_types::{Coord, LineString, MultiPolygon, Polygon};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn is_valid(polygons: &MultiPolygon<f64>) -> bool {
@@ -116,18 +116,24 @@ pub(super) fn polygon_valid(polygon: &Polygon<f64>) -> bool {
     if !polygon.interiors().is_empty() {
         return holed_polygon_valid(polygon).unwrap_or_else(|| polygon.is_valid());
     }
-    let ring = polygon.exterior();
-    if ring.0.is_empty() {
-        return true;
-    }
-    ring_valid(ring) && !ring_self_intersects(ring)
+    shell_valid(&polygon.exterior().0)
+}
+
+/// `polygon_valid` of a polygon without holes whose exterior is `ring`, which
+/// must already be closed as `Polygon::new` closes it.
+pub(super) fn shell_valid(ring: &[Coord<f64>]) -> bool {
+    ring.is_empty() || ring_points_valid(ring) && !ring_points_self_intersect(ring)
 }
 
 /// geo's per-ring checks other than self-intersection: at least four distinct
 /// points (consecutive repeats removed) and finite coordinates.
 fn ring_valid(ring: &LineString<f64>) -> bool {
-    let distinct = 1 + ring.0.windows(2).filter(|w| w[0] != w[1]).count();
-    distinct >= 4 && ring.0.iter().all(|c| c.x.is_finite() && c.y.is_finite())
+    ring_points_valid(&ring.0)
+}
+
+fn ring_points_valid(ring: &[Coord<f64>]) -> bool {
+    let distinct = 1 + ring.windows(2).filter(|w| w[0] != w[1]).count();
+    distinct >= 4 && ring.iter().all(|c| c.x.is_finite() && c.y.is_finite())
 }
 
 /// geo validates a polygon with holes by checking every non-empty ring, then
@@ -214,7 +220,49 @@ fn all_collinear(ring: &LineString<f64>) -> bool {
 /// segments whose bounding boxes are disjoint cannot intersect (the kernel is
 /// exact, so an intersection implies a shared point), so only pairs whose boxes
 /// overlap are tested, found by sweeping segments sorted by minimum x.
+#[cfg(test)]
 fn ring_self_intersects(ring: &LineString<f64>) -> bool {
+    ring_points_self_intersect(&ring.0)
+}
+
+/// Rings of at most this many segments are checked pair by pair: the same
+/// pairs pass the box test, without sorting or allocating.
+const SMALL_RING_SEGMENTS: usize = 32;
+
+fn ring_points_self_intersect(ring: &[Coord<f64>]) -> bool {
+    let hit =
+        |a: &Line<f64>, b: &Line<f64>| a.start != b.end && a.end != b.start && a.intersects(b);
+    if ring.len() <= SMALL_RING_SEGMENTS + 1 {
+        // The sweep below tests exactly the pairs whose closed boxes overlap.
+        let mut boxes = [[0.0; 4]; SMALL_RING_SEGMENTS];
+        let mut lines = [Line::new(Coord::zero(), Coord::zero()); SMALL_RING_SEGMENTS];
+        let segments = ring.len().saturating_sub(1);
+        for (i, w) in ring.windows(2).enumerate() {
+            let line = Line::new(w[0], w[1]);
+            lines[i] = line;
+            boxes[i] = [
+                line.start.x.min(line.end.x),
+                line.start.x.max(line.end.x),
+                line.start.y.min(line.end.y),
+                line.start.y.max(line.end.y),
+            ];
+        }
+        for i in 0..segments {
+            let [a_min_x, a_max_x, a_min_y, a_max_y] = boxes[i];
+            for j in i + 1..segments {
+                let [b_min_x, b_max_x, b_min_y, b_max_y] = boxes[j];
+                if (b_min_x <= a_max_x)
+                    & (a_min_x <= b_max_x)
+                    & (b_min_y <= a_max_y)
+                    & (a_min_y <= b_max_y)
+                    && (hit(&lines[i], &lines[j]) || hit(&lines[j], &lines[i]))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     struct Segment {
         line: Line<f64>,
         min_x: f64,
@@ -223,7 +271,8 @@ fn ring_self_intersects(ring: &LineString<f64>) -> bool {
         max_y: f64,
     }
     let mut segments = ring
-        .lines()
+        .windows(2)
+        .map(|w| Line::new(w[0], w[1]))
         .map(|line| Segment {
             line,
             min_x: line.start.x.min(line.end.x),
@@ -232,9 +281,9 @@ fn ring_self_intersects(ring: &LineString<f64>) -> bool {
             max_y: line.start.y.max(line.end.y),
         })
         .collect::<Vec<_>>();
-    segments.sort_by(|a, b| a.min_x.total_cmp(&b.min_x));
-    let hit =
-        |a: &Line<f64>, b: &Line<f64>| a.start != b.end && a.end != b.start && a.intersects(b);
+    // Which of two segments with the same minimum x comes first makes no
+    // difference: the pair is tested either way, so no stable sort is needed.
+    segments.sort_unstable_by(|a, b| a.min_x.total_cmp(&b.min_x));
     for (i, a) in segments.iter().enumerate() {
         for b in &segments[i + 1..] {
             if b.min_x > a.max_x {
@@ -304,7 +353,9 @@ fn sweep_rings(
             }
         }
     }
-    segments.sort_by(|a, b| a.min_x.total_cmp(&b.min_x));
+    // Which of two segments with the same minimum x comes first makes no
+    // difference: the pair is tested either way, so no stable sort is needed.
+    segments.sort_unstable_by(|a, b| a.min_x.total_cmp(&b.min_x));
     let hit =
         |a: &Line<f64>, b: &Line<f64>| a.start != b.end && a.end != b.start && a.intersects(b);
     let mut touch = false;

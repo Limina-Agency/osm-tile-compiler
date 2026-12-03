@@ -23,6 +23,7 @@ mod polygon_validity;
 pub(crate) mod profile;
 mod record_codec;
 mod render;
+mod render_dump;
 mod repair;
 mod sar;
 pub(crate) mod schema;
@@ -592,13 +593,13 @@ pub(crate) fn compile(
             request.max_zoom,
         ),
     };
-    let region = Region {
+    let region = Region::new(
         bounds,
-        coverage: request
+        request
             .area
             .as_ref()
             .map(|area| Arc::new(TileCoverage::new(area, request.min_zoom, request.max_zoom))),
-    };
+    );
     if request.output.exists() {
         return Err(format!(
             "refusing to replace existing archive {}",
