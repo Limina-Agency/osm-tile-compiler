@@ -442,6 +442,7 @@ pub(super) struct SortKey {
     pub seq: Seq,
 }
 impl SortKey {
+    #[cfg(test)]
     fn of(record: &Record, seq: Seq) -> Self {
         Self {
             tile_id: record.tile_id,
@@ -484,6 +485,7 @@ impl EncodedRecord {
     }
 }
 /// Refuses a record whose layer name is too long for a frame.
+#[cfg(test)]
 fn check_layer(record: &Record) -> Result<(), String> {
     if layer_id(&record.layer).is_none() && record.layer.len() > MAX_LAYER_BYTES {
         return Err("OMT sort layer exceeds frame limit".into());
@@ -629,6 +631,8 @@ pub(super) struct Sorter {
     last_seq: Option<Seq>,
     /// The parts of the record being added, but for its attributes.
     scratch: Parts,
+    /// The layer of the record added last.
+    last_layer: Option<Layer>,
     runs: Vec<PathBuf>,
     /// Frame bytes and records this sorter has spilled.
     spilled_frames: u64,
@@ -877,7 +881,24 @@ impl Sorter {
             super::record_codec::encode_split_attrs(&record.attrs, &mut own);
             debug_assert!(own.keys == attrs.keys && own.values == attrs.values);
         }
-        check_layer(record)?;
+        // A feature's records share their layer, so the last one's is
+        // usually this one's.
+        let layer = match self.last_layer.take() {
+            Some(layer) if layer.name() == &*record.layer => layer,
+            _ => Layer::new(&record.layer),
+        };
+        if let Layer::Other(name) = &layer
+            && name.len() > MAX_LAYER_BYTES
+        {
+            return Err("OMT sort layer exceeds frame limit".into());
+        }
+        let key = SortKey {
+            tile_id: record.tile_id,
+            layer,
+            sort_key: record.sort_key,
+            id: record.id,
+            seq,
+        };
         let mut scratch = std::mem::take(&mut self.scratch);
         for part in &mut scratch {
             part.clear();
@@ -886,8 +907,9 @@ impl Sorter {
         // The head leaves the attribute streams to `attrs`.
         let [meta, counts, coords, ..] = &scratch;
         let parts = [&meta[..], counts, coords, &attrs.keys, &attrs.values];
-        let added = check_parts(&parts).and_then(|()| self.push(&SortKey::of(record, seq), parts));
+        let added = check_parts(&parts).and_then(|()| self.push(&key, parts));
         self.scratch = scratch;
+        self.last_layer = Some(key.layer);
         added
     }
     #[cfg(test)]
@@ -1210,6 +1232,7 @@ impl Store {
             in_order: true,
             last_seq: None,
             scratch: Parts::default(),
+            last_layer: None,
             runs: vec![],
             spilled_frames: 0,
             spilled_records: 0,
