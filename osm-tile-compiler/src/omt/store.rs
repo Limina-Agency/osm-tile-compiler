@@ -27,7 +27,7 @@ use geo_types::{Coord, LineString, MultiPolygon, Polygon, Rect};
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
 use std::collections::binary_heap::PeekMut;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, hash_map};
 use std::fs::{self, File};
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -381,9 +381,20 @@ impl MetadataSummary {
 fn order(a: &Record, b: &Record) -> Ordering {
     a.tile_id
         .cmp(&b.tile_id)
-        .then_with(|| a.layer.cmp(&b.layer))
+        .then_with(|| layer_order(&a.layer, &b.layer))
         .then_with(|| a.sort_key.cmp(&b.sort_key))
         .then_with(|| a.id.cmp(&b.id))
+}
+
+/// Two layer names in text order. Records of one tile layer share the same
+/// static name, so that case is settled without comparing the bytes.
+#[inline]
+fn layer_order(a: &str, b: &str) -> Ordering {
+    if std::ptr::eq(a, b) {
+        Ordering::Equal
+    } else {
+        a.cmp(b)
+    }
 }
 
 // A record's size, for the sort budget and the merge's progress, is that of a
@@ -2423,50 +2434,72 @@ fn gzip(bytes: &[u8], level: u32) -> std::io::Result<Vec<u8>> {
 }
 
 fn point_density(records: Vec<Record>) -> Vec<Record> {
+    // Without points or housenumbers nothing is counted, ranked or dropped,
+    // and records sorted by `order` stay as they are.
+    if !records
+        .iter()
+        .any(|r| matches!(r.geometry, TileGeometry::Point(_)) || r.layer == "housenumber")
+        && records.is_sorted_by(|a, b| order(a, b).is_le())
+    {
+        return records;
+    }
     let mut grids: BTreeMap<(i64, i64), usize> = BTreeMap::new();
-    let mut house_best: BTreeMap<String, Record> = BTreeMap::new();
     // Every partition in encounter order: groupingBy's computeIfAbsent can
-    // resize the map even on a call that finds an existing key.
+    // resize the map even on a call that finds an existing key. `houses`
+    // holds the housenumber of each, until one per partition is kept.
     let mut house_partitions = vec![];
-    let mut ordinary = vec![];
+    let mut houses = vec![];
+    let mut ordinary = Vec::with_capacity(records.len());
     for record in records {
         if record.layer == "housenumber"
             && let Some(AttrValue::String(partition)) = record.attrs.get("__housenumber_partition")
         {
-            let has_name = matches!(
-                record.attrs.get("__housenumber_has_name"),
-                Some(AttrValue::Bool(true))
-            );
             house_partitions.push(partition.clone());
-            let replace = house_best.get(partition).is_none_or(|old| {
-                !has_name
-                    && matches!(
-                        old.attrs.get("__housenumber_has_name"),
-                        Some(AttrValue::Bool(true))
-                    )
-            });
-            if replace {
-                house_best.insert(partition.clone(), record);
-            }
+            houses.push(Some(record));
             continue;
         }
         ordinary.push(record);
     }
     ordinary.sort_by(order);
-    for index in super::java_hashmap::grouping_by_partition_order(&house_partitions) {
-        ordinary.push(
-            house_best
-                .remove(&house_partitions[index])
-                .expect("one selected housenumber per partition"),
-        );
+    if !houses.is_empty() {
+        let has_name = |record: &Option<Record>| {
+            matches!(
+                record
+                    .as_ref()
+                    .and_then(|r| r.attrs.get("__housenumber_has_name")),
+                Some(AttrValue::Bool(true))
+            )
+        };
+        // Each partition keeps its first housenumber, unless that has a name
+        // and a later one has none.
+        let mut best: HashMap<&str, usize> = HashMap::with_capacity(houses.len());
+        for (index, partition) in house_partitions.iter().enumerate() {
+            match best.entry(partition.as_str()) {
+                hash_map::Entry::Vacant(entry) => {
+                    entry.insert(index);
+                }
+                hash_map::Entry::Occupied(mut entry) => {
+                    if !has_name(&houses[index]) && has_name(&houses[*entry.get()]) {
+                        entry.insert(index);
+                    }
+                }
+            }
+        }
+        for index in super::java_hashmap::grouping_by_partition_order(&house_partitions) {
+            let kept = best[house_partitions[index].as_str()];
+            ordinary.push(
+                houses[kept]
+                    .take()
+                    .expect("one selected housenumber per partition"),
+            );
+        }
     }
-    let mut output = vec![];
-    for mut record in ordinary {
+    // Kept in place, in order: the counts depend on it.
+    ordinary.retain_mut(|record| {
         // Park.postProcess counts and ranks only the points in a label grid
         // group, which ends at z14; above it a park point has no rank.
         if record.layer == "park" && record.grid_cell.is_none() {
-            output.push(record);
-            continue;
+            return true;
         }
         if let TileGeometry::Point(points) = &record.geometry
             && let Some(point) = points.first()
@@ -2484,7 +2517,7 @@ fn point_density(records: Vec<Record>) -> Vec<Record> {
                 *count
             };
             if record.grid_limit > 0 && record.grid_cell.is_some() && count > record.grid_limit {
-                continue;
+                return false;
             }
             if (record.rank || matches!(&*record.layer, "place" | "mountain_peak"))
                 && !record.attrs.contains_key("rank")
@@ -2495,15 +2528,15 @@ fn point_density(records: Vec<Record>) -> Vec<Record> {
                 );
             }
             if record.layer == "mountain_peak" && !(-1024..=5120).contains(&point.x) {
-                continue;
+                return false;
             }
             if record.layer == "mountain_peak" && !(-1024..=5120).contains(&point.y) {
-                continue;
+                return false;
             }
         }
-        output.push(record);
-    }
-    output
+        true
+    });
+    ordinary
 }
 
 #[cfg(test)]
