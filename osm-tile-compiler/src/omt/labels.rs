@@ -35,7 +35,7 @@ See https://github.com/openmaptiles/openmaptiles/blob/master/LICENSE.md for deta
 */
 // Native port of pinned planetiler-openmaptiles 91516fdf label layer rules.
 use super::types::{
-    Feature, Source, TOP, add_names, java_meters, parse_number, parse_profile_long,
+    Feature, Source, TOP, TagKey, add_names, java_meters, parse_number, parse_profile_long,
 };
 use geo::{Area, BoundingRect, Centroid, Intersects, MapCoords};
 use geo_types::{Coord, Geometry};
@@ -60,6 +60,10 @@ pub const LANGUAGES: &[&str] = &[
 ];
 
 fn only_latin(value: &str) -> bool {
+    // ASCII letters are all Latin and the rest of ASCII is not a letter.
+    if value.is_ascii() {
+        return !value.is_empty();
+    }
     static NON_LATIN: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r"[\p{L}&&\P{Latin}]").unwrap());
     !value.is_empty() && !NON_LATIN.is_match(value)
@@ -73,6 +77,10 @@ static LANGUAGE_KEYS: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::ne
         .filter(|key| valid_name_key(key))
         .collect()
 });
+
+/// `LANGUAGE_KEYS` as a set.
+static LANGUAGE_KEY_SET: std::sync::LazyLock<rustc_hash::FxHashSet<&'static str>> =
+    std::sync::LazyLock::new(|| LANGUAGE_KEYS.iter().map(String::as_str).collect());
 
 fn valid_name_key(key: &str) -> bool {
     // Locale.Builder rejects underscore variants even when listed in schema.
@@ -188,14 +196,9 @@ fn add_profile_names_inner(source: &Source, feature: &mut Feature, translations:
     let en = source.tag("name:en");
     let de = source.tag("name:de");
     let int = source.tag("int_name");
-    let fallback = |values: &[&str]| {
-        values
-            .iter()
-            .find(|v| !v.is_empty())
-            .copied()
-            .unwrap_or("")
-            .to_string()
-    };
+    fn fallback<'v>(values: &[&'v str]) -> &'v str {
+        values.iter().find(|v| !v.is_empty()).copied().unwrap_or("")
+    }
     let name_is_latin = only_latin(name);
     let latin = if name_is_latin {
         name
@@ -218,10 +221,10 @@ fn add_profile_names_inner(source: &Source, feature: &mut Feature, translations:
     };
     let latin = transliterated.as_deref().unwrap_or(latin);
     string_attr(feature, "name", name);
-    string_attr(feature, "name_en", &fallback(&[en, name]));
-    string_attr(feature, "name_de", &fallback(&[de, name, en]));
+    string_attr(feature, "name_en", fallback(&[en, name]));
+    string_attr(feature, "name_de", fallback(&[de, name, en]));
     string_attr(feature, "name:latin", latin);
-    string_attr(feature, "name_int", &fallback(&[int, en, latin, name]));
+    string_attr(feature, "name_int", fallback(&[int, en, latin, name]));
     if !name_is_latin {
         let nonlatin = nonlatin_name(name);
         if nonlatin != latin {
@@ -229,8 +232,14 @@ fn add_profile_names_inner(source: &Source, feature: &mut Feature, translations:
         }
     }
     if translations {
-        for key in LANGUAGE_KEYS.iter() {
-            if let Some(value) = source.tags.get(key) {
+        // The source's `name:` tags that are language keys: walking those is
+        // cheaper than asking for each of the schema's languages, and the
+        // attributes are a map, so the order they are added in is moot.
+        for (key, value) in source.tags.range::<str, _>((
+            std::ops::Bound::Included("name:"),
+            std::ops::Bound::Excluded("name;"),
+        )) {
+            if LANGUAGE_KEY_SET.contains(key.as_str()) {
                 feature.attrs.insert(key.clone(), json!(value));
             }
         }
@@ -956,15 +965,13 @@ fn housenumber(source: &Source, out: &mut Vec<Feature>) {
         let number = display_housenumber(source.tag("addr:housenumber"));
         f.buffer_pixels = 8.0;
         f.attrs.insert("housenumber".into(), json!(number));
-        f.attrs.insert(
-            "__housenumber_partition".into(),
-            json!(format!(
-                "{}{}{}",
-                source.tag("addr:street"),
-                source.tag("addr:block_number"),
-                number
-            )),
-        );
+        let (street, block) = (source.tag("addr:street"), source.tag("addr:block_number"));
+        let mut partition = String::with_capacity(street.len() + block.len() + number.len());
+        partition.push_str(street);
+        partition.push_str(block);
+        partition.push_str(&number);
+        f.attrs
+            .insert("__housenumber_partition".into(), json!(partition));
         f.attrs.insert(
             "__housenumber_has_name".into(),
             json!(!source.tag("name").is_empty()),
@@ -989,11 +996,36 @@ fn poi_class<'a>(subclass: &'a str, key: &str) -> &'a str {
     if matches!(subclass, "halt" | "tram_stop" | "subway") {
         return "railway";
     }
-    POI_CLASSES
-        .iter()
-        .find(|(_, values)| values.contains(&subclass))
-        .map_or(subclass, |(class, _)| *class)
+    POI_CLASS_OF.get(subclass).copied().unwrap_or(subclass)
 }
+
+/// `POI_CLASSES` by subclass: the first class that lists it.
+static POI_CLASS_OF: std::sync::LazyLock<rustc_hash::FxHashMap<&str, &str>> =
+    std::sync::LazyLock::new(|| {
+        let mut classes = rustc_hash::FxHashMap::default();
+        for (class, subclasses) in POI_CLASSES {
+            for subclass in subclasses.iter() {
+                classes.entry(*subclass).or_insert(*class);
+            }
+        }
+        classes
+    });
+
+/// A POI table with each key's values in a set. Nearly every source holds
+/// none of the keys or a value no list has, and every source is asked.
+type PoiFilter = Vec<(TagKey, rustc_hash::FxHashSet<&'static str>)>;
+
+fn poi_filter(table: &[(&'static str, &[&'static str])]) -> PoiFilter {
+    table
+        .iter()
+        .map(|(key, values)| (TagKey::new(key), values.iter().copied().collect()))
+        .collect()
+}
+
+static POI_POINT_FILTER: std::sync::LazyLock<PoiFilter> =
+    std::sync::LazyLock::new(|| poi_filter(POI_POINT));
+static POI_POLYGON_FILTER: std::sync::LazyLock<PoiFilter> =
+    std::sync::LazyLock::new(|| poi_filter(POI_POLYGON));
 
 fn class_rank(class: &str) -> i64 {
     match class {
@@ -1025,16 +1057,17 @@ fn class_rank(class: &str) -> i64 {
 
 fn poi(source: &Source, out: &mut Vec<Feature>) {
     let filters = if source.is_point() {
-        POI_POINT
+        &*POI_POINT_FILTER
     } else if source.is_polygon() {
-        POI_POLYGON
+        &*POI_POLYGON_FILTER
     } else {
         return;
     };
-    let Some((key, _)) = filters
-        .iter()
-        .find(|(key, values)| values.contains(&source.tag(key)))
-    else {
+    // No list holds an empty value, which is what an absent key gives.
+    let Some(key) = filters.iter().find_map(|(key, values)| {
+        let value = source.tag_key(*key);
+        (!value.is_empty() && values.contains(value)).then_some(key.as_str())
+    }) else {
         return;
     };
     let original = source.tag(key);
@@ -1047,7 +1080,7 @@ fn poi(source: &Source, out: &mut Vec<Feature>) {
     };
     let z = if matches!(raw, "university" | "college") {
         10
-    } else if (original == "station" && *key == "railway")
+    } else if (original == "station" && key == "railway")
         || matches!(original, "halt" | "ferry_terminal")
     {
         12

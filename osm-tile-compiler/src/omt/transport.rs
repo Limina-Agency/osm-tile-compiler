@@ -11,8 +11,22 @@ use geo_types::{Coord, Geometry};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn listed(value: &str, values: &str) -> bool {
-    !value.is_empty() && values.split_whitespace().any(|v| v == value)
+/// Whether `value` is one of the listed words. Upstream lists them in one
+/// space-separated string; a `match` on the words answers the same (an empty
+/// value is never a word) without splitting the list on every call.
+macro_rules! listed {
+    ($value:expr, $($word:literal)|+) => {
+        matches!($value, $($word)|+)
+    };
+}
+/// `class` without its `_construction` suffixes, as
+/// `trim_end_matches("_construction")` gives it, without building a substring
+/// searcher on every call.
+fn without_construction(mut class: &str) -> &str {
+    while let Some(rest) = class.strip_suffix("_construction") {
+        class = rest;
+    }
+    class
 }
 fn yes(value: &str) -> bool {
     !matches!(value, "" | "0" | "false" | "no")
@@ -105,15 +119,24 @@ fn class(
                 construction
             };
             let c = class(construction, public_transport, "", "")?;
-            return listed(
-                &c,
-                "motorway trunk primary secondary tertiary minor path service track raceway",
+            return listed!(
+                c.as_str(),
+                "motorway"
+                    | "trunk"
+                    | "primary"
+                    | "secondary"
+                    | "tertiary"
+                    | "minor"
+                    | "path"
+                    | "service"
+                    | "track"
+                    | "raceway"
             )
             .then(|| format!("{c}_construction"));
         }
         // Transportation.highwayClass reads man_made only when highway and
         // public_transport are both empty.
-        "" if public_transport.is_empty() && listed(man_made, "bridge pier") => man_made,
+        "" if public_transport.is_empty() && listed!(man_made, "bridge" | "pier") => man_made,
         _ => return None,
     };
     Some(base.into())
@@ -131,8 +154,8 @@ fn network(network: &str, reference: &str) -> Option<(&'static str, u8)> {
             ("ca-provincial-arterial", 4)
         }
         "CA:MB:PTH" if reference == "75" => ("ca-provincial-arterial", 4),
-        "CA:AB:primary" if listed(reference, "2 3 4") => ("ca-provincial-arterial", 4),
-        "CA:BC" if listed(reference, "3 5 99") => ("ca-provincial-arterial", 4),
+        "CA:AB:primary" if listed!(reference, "2" | "3" | "4") => ("ca-provincial-arterial", 4),
+        "CA:BC" if listed!(reference, "3" | "5" | "99") => ("ca-provincial-arterial", 4),
         n if n.starts_with("CA:") && (n.len() == 5 || n.as_bytes().get(5) == Some(&b':')) => {
             ("ca-provincial", 5)
         }
@@ -151,7 +174,7 @@ fn relations(source: &Source) -> Vec<&Tags> {
         .iter()
         .filter(|r| {
             let route = r.get("route").map(String::as_str).unwrap_or("");
-            listed(route, "road hiking")
+            listed!(route, "road" | "hiking")
                 && (r.contains_key("network")
                     || r.contains_key("osmc:symbol")
                     || r.contains_key("colour"))
@@ -176,7 +199,7 @@ fn relations(source: &Source) -> Vec<&Tags> {
     result
 }
 fn road_zoom(source: &Source, class: &str, relations: &[&Tags]) -> u8 {
-    let base = class.trim_end_matches("_construction");
+    let base = without_construction(class);
     let rank = relations
         .iter()
         .map(
@@ -206,7 +229,7 @@ fn road_zoom(source: &Source, class: &str, relations: &[&Tags]) -> u8 {
         .any(|(_, n)| matches!(n, 0 | 3 | 4 | 6 | 9 | 10));
     let mut zoom = if source.tag("man_made") == "pier" {
         13
-    } else if listed(source.tag("highway"), "residential unclassified") {
+    } else if listed!(source.tag("highway"), "residential" | "unclassified") {
         12
     } else {
         match base {
@@ -232,7 +255,7 @@ fn road_zoom(source: &Source, class: &str, relations: &[&Tags]) -> u8 {
             "raceway" => 12,
             "minor" => 13,
             "service" => {
-                if listed(source.tag("service"), "driveway parking_aisle") {
+                if listed!(source.tag("service"), "driveway" | "parking_aisle") {
                     14
                 } else {
                     13
@@ -286,7 +309,10 @@ fn structural(source: &Source, f: &mut Feature, brunnel_zoom: u8, layer_zoom: u8
 }
 fn service(source: &Source, f: &mut Feature, min: u8) {
     let s = source.tag("service");
-    if listed(s, "spur yard siding crossover driveway alley parking_aisle") {
+    if listed!(
+        s,
+        "spur" | "yard" | "siding" | "crossover" | "driveway" | "alley" | "parking_aisle"
+    ) {
         set(f, "service", s);
         f.attr_minzoom.insert("service".into(), min);
     }
@@ -304,14 +330,41 @@ fn surface(source: &Source) -> &'static str {
     } else {
         source.tag("tracktype")
     };
-    if listed(
+    if listed!(
         value,
-        "paved asphalt cobblestone concrete concrete:lanes concrete:plates metal paving_stones sett unhewn_cobblestone wood grade1",
+        "paved"
+            | "asphalt"
+            | "cobblestone"
+            | "concrete"
+            | "concrete:lanes"
+            | "concrete:plates"
+            | "metal"
+            | "paving_stones"
+            | "sett"
+            | "unhewn_cobblestone"
+            | "wood"
+            | "grade1"
     ) {
         "paved"
-    } else if listed(
+    } else if listed!(
         value,
-        "unpaved compacted dirt earth fine_gravel grass grass_paver gravel gravel_turf ground ice mud pebblestone salt sand snow woodchips",
+        "unpaved"
+            | "compacted"
+            | "dirt"
+            | "earth"
+            | "fine_gravel"
+            | "grass"
+            | "grass_paver"
+            | "gravel"
+            | "gravel_turf"
+            | "ground"
+            | "ice"
+            | "mud"
+            | "pebblestone"
+            | "salt"
+            | "sand"
+            | "snow"
+            | "woodchips"
     ) {
         "unpaved"
     } else {
@@ -336,9 +389,14 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
     let a = source.tag("aeroway");
     let aa = source.tag("area:aeroway");
     if (source.is_polygon()
-        && (listed(a, "aerodrome heliport runway helipad taxiway apron")
-            || listed(aa, "aerodrome heliport runway helipad taxiway apron")))
-        || (source.is_line() && listed(a, "runway taxiway"))
+        && (listed!(
+            a,
+            "aerodrome" | "heliport" | "runway" | "helipad" | "taxiway" | "apron"
+        ) || listed!(
+            aa,
+            "aerodrome" | "heliport" | "runway" | "helipad" | "taxiway" | "apron"
+        )))
+        || (source.is_line() && listed!(a, "runway" | "taxiway"))
         || (source.is_point() && a == "gate")
     {
         let mut f = Feature::new_original_geometry(
@@ -351,7 +409,10 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
         set(
             &mut f,
             "class",
-            if listed(a, "aerodrome heliport runway helipad taxiway apron gate") {
+            if listed!(
+                a,
+                "aerodrome" | "heliport" | "runway" | "helipad" | "taxiway" | "apron" | "gate"
+            ) {
                 a
             } else {
                 aa
@@ -396,14 +457,14 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
     if source.is_polygon() {
         let h = source.tag("highway");
         let m = source.tag("man_made");
-        if (listed(m, "bridge pier")
+        if (listed!(m, "bridge" | "pier")
             || ((yes(source.tag("area")) || matches!(source.kind, SourceKind::Relation))
                 && layer(source) >= 0))
-            && (listed(
+            && (listed!(
                 h,
-                "path cycleway bridleway footway corridor pedestrian steps",
+                "path" | "cycleway" | "bridleway" | "footway" | "corridor" | "pedestrian" | "steps"
             ) || source.tag("public_transport") == "platform"
-                || listed(m, "bridge pier"))
+                || listed!(m, "bridge" | "pier"))
             && let Some(c) = class(h, source.tag("public_transport"), "", m)
         {
             let mut f = Feature::new_original_geometry(
@@ -444,12 +505,38 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
     let h = source.tag("highway");
     // Tables.OsmHighwayLinestring accepts man_made=pier, but bridge alone
     // belongs only to the polygon table. Other eligible tags still permit it.
-    let highway_mapping = listed(
+    let highway_mapping = listed!(
         h,
-        "motorway motorway_link trunk trunk_link primary primary_link secondary secondary_link tertiary tertiary_link unclassified residential living_street road pedestrian path footway cycleway steps bridleway corridor service track raceway busway bus_guideway construction",
+        "motorway"
+            | "motorway_link"
+            | "trunk"
+            | "trunk_link"
+            | "primary"
+            | "primary_link"
+            | "secondary"
+            | "secondary_link"
+            | "tertiary"
+            | "tertiary_link"
+            | "unclassified"
+            | "residential"
+            | "living_street"
+            | "road"
+            | "pedestrian"
+            | "path"
+            | "footway"
+            | "cycleway"
+            | "steps"
+            | "bridleway"
+            | "corridor"
+            | "service"
+            | "track"
+            | "raceway"
+            | "busway"
+            | "bus_guideway"
+            | "construction"
     ) || source.tag("public_transport") == "platform"
         || source.tag("man_made") == "pier"
-        || listed(source.tag("service"), "driveway parking_aisle");
+        || listed!(source.tag("service"), "driveway" | "parking_aisle");
     if !yes(source.tag("area"))
         && highway_mapping
         && let Some(c) = class(
@@ -502,7 +589,7 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
             set(&mut f, dest, source.tag(key));
             f.attr_minzoom.insert(dest.into(), 9);
         }
-        if listed(source.tag("access"), "private no") {
+        if listed!(source.tag("access"), "private" | "no") {
             set(&mut f, "access", "no");
             f.attr_minzoom.insert("access".into(), 9);
         }
@@ -510,7 +597,7 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
             f.attrs.insert("toll".into(), json!(1));
             f.attr_minzoom.insert("toll".into(), 9);
         }
-        if listed(h, "path footway cycleway bridleway") {
+        if listed!(h, "path" | "footway" | "cycleway" | "bridleway") {
             let official = if source.tag("informal") == "yes" {
                 Some(0)
             } else if source.tag("informal") == "no" || source.has("operator") {
@@ -542,7 +629,7 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
         }
         set(&mut f, "surface", surface(source));
         f.attr_minzoom.insert("surface".into(), 12);
-        if listed(h, "footway steps") {
+        if listed!(h, "footway" | "steps") {
             if let Some(value) = level(source) {
                 f.attrs.insert("level".into(), json!(value));
             }
@@ -550,7 +637,7 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
                 f.attrs.insert("indoor".into(), json!(1));
             }
         }
-        if c.trim_end_matches("_construction") == "trunk"
+        if without_construction(&c) == "trunk"
             && min == 5
             && world_length(source) < TRUNK_Z0_UPGRADE_LENGTH
         {
@@ -572,9 +659,16 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
         }
     }
     let rail = source.tag("railway");
-    if listed(
+    if listed!(
         rail,
-        "rail narrow_gauge preserved funicular subway light_rail monorail tram",
+        "rail"
+            | "narrow_gauge"
+            | "preserved"
+            | "funicular"
+            | "subway"
+            | "light_rail"
+            | "monorail"
+            | "tram"
     ) {
         let min = if source.has("service") {
             14
@@ -600,7 +694,7 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
         set(
             &mut f,
             "class",
-            if listed(rail, "rail narrow_gauge preserved funicular") {
+            if listed!(rail, "rail" | "narrow_gauge" | "preserved" | "funicular") {
                 "rail"
             } else {
                 "transit"
@@ -616,9 +710,16 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
     }
     let aerial = source.tag("aerialway");
     let ferry = source.tag("route") == "ferry";
-    if listed(
+    if listed!(
         aerial,
-        "chair_lift drag_lift platter t-bar gondola cable_car j-bar mixed_lift",
+        "chair_lift"
+            | "drag_lift"
+            | "platter"
+            | "t-bar"
+            | "gondola"
+            | "cable_car"
+            | "j-bar"
+            | "mixed_lift"
     ) || ferry
     {
         let mut f = Feature::new_original_geometry(
@@ -696,7 +797,7 @@ fn road_name(
     if !source.has("name") && reference.is_empty() {
         return;
     }
-    let base = class.trim_end_matches("_construction");
+    let base = without_construction(class);
     let min = match base {
         "trunk" => 8,
         "motorway" => 6,
@@ -757,7 +858,7 @@ fn road_name(
             }
         }
     }
-    if listed(source.tag("highway"), "footway steps") {
+    if listed!(source.tag("highway"), "footway" | "steps") {
         for key in ["layer", "level"] {
             let value = if key == "level" {
                 level(source)
