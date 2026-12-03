@@ -276,6 +276,37 @@ mod tests {
     }
 
     #[test]
+    fn default_layers_answer_like_the_lookup() {
+        let names: Vec<String> = LAYERS
+            .iter()
+            .chain([&sar::LAYER, &"", &"roads", &"my_data", &"water_name2"])
+            .map(|name| name.to_string())
+            .collect();
+        let full = Selection::new(None, None)
+            .unwrap()
+            .with_data_layers(["my_data"]);
+        let all = strings(&LAYERS);
+        let listed = Selection::new(Some(&all), None)
+            .unwrap()
+            .with_data_layers(["my_data"]);
+        assert!(full.default_layers && listed.default_layers);
+        let looked_up = Selection {
+            default_layers: false,
+            ..listed.clone()
+        };
+        for name in &names {
+            assert_eq!(full.has_layer(name), looked_up.has_layer(name), "{name}");
+            assert_eq!(listed.has_layer(name), looked_up.has_layer(name), "{name}");
+        }
+        assert!(!full.has_layer(sar::LAYER));
+        assert!(
+            !Selection::new(Some(&strings(&["poi"])), None)
+                .unwrap()
+                .default_layers
+        );
+    }
+
+    #[test]
     fn layers_are_checked_against_the_schema() {
         let select = |only: Option<&[&str]>, excluded: Option<&[&str]>| {
             select_layers(

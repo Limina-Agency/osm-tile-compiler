@@ -1060,7 +1060,7 @@ mod tests {
                 bounds,
                 &Control::detached(),
                 &mut |source| {
-                    ids.push((source.id, source.tags["name"].clone()));
+                    ids.push((source.id, source.tags["name"].to_owned()));
                     Ok(())
                 },
             )
@@ -1142,7 +1142,7 @@ mod tests {
             bounds,
             &Control::detached(),
             &mut |source| {
-                read.push((source.id, source.tags["name"].clone()));
+                read.push((source.id, source.tags["name"].to_owned()));
                 Ok(())
             },
         )

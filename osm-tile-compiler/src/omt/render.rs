@@ -3786,7 +3786,7 @@ mod tests {
                 osm_id: way as i64,
                 kind: SourceKind::Way,
                 source_layer: String::new(),
-                tags: [("addr:housenumber".into(), "1".into())].into(),
+                tags: [("addr:housenumber", "1")].into(),
                 geometry: Geometry::Polygon(Polygon::new(LineString::from(ring), vec![])),
                 relations: vec![],
             };

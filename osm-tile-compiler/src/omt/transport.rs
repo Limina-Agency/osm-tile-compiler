@@ -173,7 +173,7 @@ fn relations(source: &Source) -> Vec<&Tags> {
         .relations
         .iter()
         .filter(|r| {
-            let route = r.get("route").map(String::as_str).unwrap_or("");
+            let route = r.get("route").unwrap_or("");
             listed!(route, "road" | "hiking")
                 && (r.contains_key("network")
                     || r.contains_key("osmc:symbol")
@@ -183,11 +183,11 @@ fn relations(source: &Source) -> Vec<&Tags> {
     // Planetiler's RELATION_ORDERING compares Java strings: lengths and
     // characters in UTF-16 code units, not UTF-8 bytes ("SŁ-162s" is 7 long).
     result.sort_by_cached_key(|r| {
-        let n = r.get("network").map(String::as_str).unwrap_or("");
-        let reference = r.get("ref").map(String::as_str).unwrap_or("");
+        let n = r.get("network").unwrap_or("");
+        let reference = r.get("ref").unwrap_or("");
         let reference = reference.encode_utf16().collect::<Vec<_>>();
         (
-            network(n, r.get("ref").map(String::as_str).unwrap_or(""))
+            network(n, r.get("ref").unwrap_or(""))
                 .map(|x| x.1)
                 .unwrap_or(255),
             n.encode_utf16().collect::<Vec<_>>(),
@@ -202,24 +202,17 @@ fn road_zoom(source: &Source, class: &str, relations: &[&Tags]) -> u8 {
     let base = without_construction(class);
     let rank = relations
         .iter()
-        .map(
-            |r| match r.get("network").map(String::as_str).unwrap_or("") {
-                "iwn" | "nwn" | "rwn" => 1,
-                "lwn" => 2,
-                _ if r.contains_key("osmc:symbol") || r.contains_key("colour") => 2,
-                _ => 3,
-            },
-        )
+        .map(|r| match r.get("network").unwrap_or("") {
+            "iwn" | "nwn" | "rwn" => 1,
+            "lwn" => 2,
+            _ if r.contains_key("osmc:symbol") || r.contains_key("colour") => 2,
+            _ => 3,
+        })
         .min()
         .unwrap_or(3);
     let networks = relations
         .iter()
-        .filter_map(|r| {
-            network(
-                r.get("network").map(String::as_str).unwrap_or(""),
-                r.get("ref").map(String::as_str).unwrap_or(""),
-            )
-        })
+        .filter_map(|r| network(r.get("network").unwrap_or(""), r.get("ref").unwrap_or("")))
         .collect::<Vec<_>>();
     let main_network = networks
         .iter()
@@ -571,10 +564,8 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
             );
         }
         if let Some(r) = relations.first()
-            && let Some((network, _)) = network(
-                r.get("network").map(String::as_str).unwrap_or(""),
-                r.get("ref").map(String::as_str).unwrap_or(""),
-            )
+            && let Some((network, _)) =
+                network(r.get("network").unwrap_or(""), r.get("ref").unwrap_or(""))
         {
             set(&mut f, "network", network);
         }
@@ -782,17 +773,12 @@ fn road_name(
     relations: &[&Tags],
     out: &mut Vec<Feature>,
 ) {
-    let first = relations.iter().find(|r| {
-        network(
-            r.get("network").map(String::as_str).unwrap_or(""),
-            r.get("ref").map(String::as_str).unwrap_or(""),
-        )
-        .is_some()
-    });
+    let first = relations
+        .iter()
+        .find(|r| network(r.get("network").unwrap_or(""), r.get("ref").unwrap_or("")).is_some());
     let reference = first
         .and_then(|r| r.get("ref"))
         .filter(|v| !v.is_empty())
-        .map(String::as_str)
         .unwrap_or(source.tag("ref"));
     if !source.has("name") && reference.is_empty() {
         return;
@@ -824,12 +810,7 @@ fn road_name(
             &mut f,
             "network",
             first
-                .and_then(|r| {
-                    network(
-                        r.get("network").map(String::as_str).unwrap_or(""),
-                        reference,
-                    )
-                })
+                .and_then(|r| network(r.get("network").unwrap_or(""), reference))
                 .map(|v| v.0)
                 .unwrap_or("road"),
         );
@@ -844,10 +825,10 @@ fn road_name(
     for r in relations {
         let signature = format!(
             "{}={}={}={}",
-            r.get("network").map(String::as_str).unwrap_or("null"),
-            r.get("ref").map(String::as_str).unwrap_or(""),
-            r.get("name").map(String::as_str).unwrap_or(""),
-            r.get("colour").map(String::as_str).unwrap_or(""),
+            r.get("network").unwrap_or("null"),
+            r.get("ref").unwrap_or(""),
+            r.get("name").unwrap_or(""),
+            r.get("colour").unwrap_or(""),
         );
         if !seen_routes.insert(signature) {
             continue;
@@ -895,9 +876,9 @@ fn road_name(
     out.push(f);
 }
 
-fn disputed(tags: &BTreeMap<String, String>) -> bool {
-    tags.get("disputed").is_some_and(|v| yes(v))
-        || tags.get("dispute").is_some_and(|v| yes(v))
+fn disputed(tags: &Tags) -> bool {
+    tags.get("disputed").is_some_and(yes)
+        || tags.get("dispute").is_some_and(yes)
         || tags.get("border_status").is_some_and(|v| v == "dispute")
         || tags.contains_key("disputed_by")
         || tags.contains_key("claimed_by")
@@ -974,7 +955,7 @@ fn boundary(source: &Source, out: &mut Vec<Feature>, contribution: &mut Contribu
             r.get("type").is_some_and(|v| v == "boundary")
                 && r.get("boundary").is_some_and(|v| v == "administrative")
                 && r.get("admin_level")
-                    .and_then(|v| parse_number(v))
+                    .and_then(parse_number)
                     .is_some_and(|v| (2.0..=10.0).contains(&v))
         })
         .collect::<Vec<_>>();
@@ -982,7 +963,7 @@ fn boundary(source: &Source, out: &mut Vec<Feature>, contribution: &mut Contribu
         .iter()
         .filter_map(|r| {
             r.get("admin_level")
-                .and_then(|v| parse_number(v))
+                .and_then(parse_number)
                 .map(|v| v.round() as i64)
         })
         .min()
@@ -998,14 +979,14 @@ fn boundary(source: &Source, out: &mut Vec<Feature>, contribution: &mut Contribu
     for rel in &rels {
         if let Some(relation_level) = rel
             .get("admin_level")
-            .and_then(|v| parse_number(v))
+            .and_then(parse_number)
             .map(|v| v.round() as i64)
         {
             running_level = running_level.min(relation_level);
             if running_level == 2
                 && let Some(code) = rel.get("ISO3166-1:alpha3")
             {
-                regions.push((relation_id(rel), code.clone()));
+                regions.push((relation_id(rel), code.to_owned()));
             }
         }
     }
@@ -1097,12 +1078,12 @@ fn boundary(source: &Source, out: &mut Vec<Feature>, contribution: &mut Contribu
     });
 }
 
-fn relation_id(rel: &BTreeMap<String, String>) -> i64 {
+fn relation_id(rel: &Tags) -> i64 {
     rel.get("_id").and_then(|v| v.parse().ok()).unwrap_or(0)
 }
-fn relation_level(rel: &BTreeMap<String, String>) -> i64 {
+fn relation_level(rel: &Tags) -> i64 {
     rel.get("admin_level")
-        .and_then(|v| parse_number(v))
+        .and_then(parse_number)
         .map_or(i64::MAX, |v| v.round() as i64)
 }
 

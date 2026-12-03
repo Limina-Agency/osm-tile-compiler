@@ -29,10 +29,8 @@ use std::sync::{
 };
 
 fn tags(input: &NodeTags) -> Tags {
-    input
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
+    // The reader's tags are sorted by key, each key once.
+    Tags::from_sorted(input.iter())
 }
 fn encoded_id(id: i64, kind: SourceKind) -> Result<u64, String> {
     let id = u64::try_from(id).map_err(|_| format!("Negative OSM ID {id} is unsupported"))?;
