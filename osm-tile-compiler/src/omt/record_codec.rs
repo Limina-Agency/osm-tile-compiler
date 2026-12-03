@@ -5,6 +5,12 @@
 //! varint deltas, and attributes whose keys are one-byte ids from a static
 //! table. Ids never reach the output: they decode back to the exact strings,
 //! and keys outside the table are stored verbatim.
+//!
+//! Run files hold a payload split by kind into streams (`split_payload`). The
+//! compiler encodes records straight into those parts (`encode_split`) and
+//! decodes them from the parts (`decode_split`); the payload as one buffer
+//! (`encode_payload`, `join_payload`) is what the parts are defined by, and
+//! what the merge cache's keys hash.
 use super::{
     render::Record,
     store::{AttrKey, AttrMap, AttrValue},
@@ -375,27 +381,122 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| "OMT record coordinate out of range".into())
     }
 
-    fn points(&mut self, previous: &mut TilePoint) -> Result<Vec<TilePoint>, String> {
-        let count = self.length()?;
-        let mut points = Vec::with_capacity(count);
-        for _ in 0..count {
-            let point = TilePoint::new(self.coordinate(previous.x)?, self.coordinate(previous.y)?);
-            points.push(point);
-            *previous = point;
+    /// Skips `count` varints.
+    fn skip_varints(&mut self, count: usize) -> Result<(), String> {
+        let mut left = count;
+        let mut at = 0;
+        let bytes = self.0;
+        while left > 0 {
+            // Eight bytes at a time: each byte below 0x80 ends a varint.
+            if let Some(chunk) = bytes.get(at..at + 8) {
+                let word = u64::from_le_bytes(chunk.try_into().unwrap());
+                let ends = (!word & 0x8080_8080_8080_8080).count_ones() as usize;
+                // Taken whole only when it ends no varint past the last one.
+                if ends < left || (ends == left && chunk[7] < 0x80) {
+                    left -= ends;
+                    at += 8;
+                    continue;
+                }
+            }
+            let byte = *bytes.get(at).ok_or("Truncated OMT record")?;
+            at += 1;
+            if byte < 0x80 {
+                left -= 1;
+            }
         }
-        Ok(points)
+        self.0 = &bytes[at..];
+        Ok(())
+    }
+}
+
+/// Where an encoder writes a payload: one buffer for the payload as a frame
+/// holds it (`Joined`), or the stream parts `split_payload` would make of it
+/// (`Split`), written directly so that nothing is split later.
+trait Sink {
+    /// Whether rings are written as `split_payload` writes them: without a
+    /// closing point equal to the first, and with a count that says so.
+    const SPLIT: bool;
+    fn part(&mut self, stream: usize) -> &mut Vec<u8>;
+}
+
+#[cfg(test)]
+struct Joined<'a>(&'a mut Vec<u8>);
+#[cfg(test)]
+impl Sink for Joined<'_> {
+    const SPLIT: bool = false;
+    #[inline]
+    fn part(&mut self, _: usize) -> &mut Vec<u8> {
+        self.0
+    }
+}
+
+/// The parts of payloads in their streams, as `split_payload` writes them.
+pub(super) type Parts = [Vec<u8>; PAYLOAD_STREAMS];
+
+struct Split<'a>(&'a mut Parts);
+impl Sink for Split<'_> {
+    const SPLIT: bool = true;
+    #[inline]
+    fn part(&mut self, stream: usize) -> &mut Vec<u8> {
+        &mut self.0[stream]
     }
 }
 
 #[cfg(test)]
 pub(super) fn encode_payload(record: &Record, out: &mut Vec<u8>) {
-    encode_payload_head(record, out);
-    put_attrs(out, &record.attrs);
+    put_head(&mut Joined(out), record);
+    put_attrs(&mut Joined(out), &record.attrs);
 }
 
-/// The payload up to its attributes, which `encode_attrs` writes and which
-/// come last: `encode_payload` is the two in turn.
-pub(super) fn encode_payload_head(record: &Record, out: &mut Vec<u8>) {
+/// Appends the parts of `record`'s payload to `parts`, as `split_payload`
+/// would split `encode_payload`'s output.
+#[cfg(test)]
+pub(super) fn encode_split(record: &Record, parts: &mut Parts) {
+    put_head(&mut Split(parts), record);
+    put_attrs(&mut Split(parts), &record.attrs);
+}
+
+/// `encode_split` up to the attributes, which `encode_split_attrs` writes
+/// and which come last.
+pub(super) fn encode_split_head(record: &Record, parts: &mut Parts) {
+    put_head(&mut Split(parts), record);
+}
+
+/// A record's attributes as parts: those of the attribute keys and the
+/// attribute values streams. Records that share their attributes share
+/// these.
+#[derive(Default)]
+pub(super) struct AttrParts {
+    pub keys: Vec<u8>,
+    pub values: Vec<u8>,
+}
+
+impl AttrParts {
+    pub(super) fn clear(&mut self) {
+        self.keys.clear();
+        self.values.clear();
+    }
+}
+
+impl Sink for AttrParts {
+    const SPLIT: bool = true;
+    #[inline]
+    fn part(&mut self, stream: usize) -> &mut Vec<u8> {
+        match stream {
+            ATTR_KEYS_STREAM => &mut self.keys,
+            ATTR_VALUES => &mut self.values,
+            _ => unreachable!("attributes write only their own streams"),
+        }
+    }
+}
+
+/// Encodes `attrs` as the parts `encode_split` ends with.
+pub(super) fn encode_split_attrs(attrs: &AttrMap, out: &mut AttrParts) {
+    put_attrs(out, attrs);
+}
+
+fn put_head<S: Sink>(sink: &mut S, record: &Record) {
+    let out = sink.part(META);
     out.push(record.zoom);
     let grid_size = record.grid_size.to_bits();
     out.push(
@@ -415,51 +516,65 @@ pub(super) fn encode_payload_head(record: &Record, out: &mut Vec<u8>) {
         put_zigzag(out, y.into());
     }
     put_varint(out, record.grid_limit as u64);
-    put_geometry(out, &record.geometry);
+    put_geometry(sink, &record.geometry);
 }
 
-/// The attribute part of a payload, the bytes `encode_payload` ends with.
-pub(super) fn encode_attrs(attrs: &AttrMap, out: &mut Vec<u8>) {
-    put_attrs(out, attrs);
-}
-
-fn put_points(out: &mut Vec<u8>, previous: &mut TilePoint, points: &[TilePoint]) {
-    put_varint(out, points.len() as u64);
-    for point in points {
+/// Writes a path's count and points. A ring of a split payload leaves out a
+/// last point equal to its first, and its count says whether it did.
+fn put_path<S: Sink>(sink: &mut S, previous: &mut TilePoint, points: &[TilePoint], ring: bool) {
+    let mut stored = points;
+    if S::SPLIT && ring {
+        let closed = points.len() >= 2 && points.first() == points.last();
+        if closed {
+            stored = &points[..points.len() - 1];
+        }
+        put_varint(
+            sink.part(COUNTS),
+            (points.len() as u64) << 1 | u64::from(closed),
+        );
+    } else {
+        put_varint(sink.part(COUNTS), points.len() as u64);
+    }
+    let out = sink.part(COORDS);
+    for point in stored {
         put_zigzag(out, i64::from(point.x) - i64::from(previous.x));
         put_zigzag(out, i64::from(point.y) - i64::from(previous.y));
         *previous = *point;
     }
+    // The next path's deltas start from the last point, kept or not.
+    if let Some(last) = points.last() {
+        *previous = *last;
+    }
 }
 
 // Deltas run on through every path of a tile geometry: its paths are close.
-fn put_geometry(out: &mut Vec<u8>, geometry: &TileGeometry) {
+fn put_geometry<S: Sink>(sink: &mut S, geometry: &TileGeometry) {
     let mut previous = TilePoint::default();
     match geometry {
         TileGeometry::Point(points) => {
-            out.push(GEOMETRY_POINT);
-            put_points(out, &mut previous, points);
+            sink.part(META).push(GEOMETRY_POINT);
+            put_path(sink, &mut previous, points, false);
         }
         TileGeometry::Line { scale_exp, paths } => {
-            out.push(GEOMETRY_LINE);
-            out.push(*scale_exp);
-            put_varint(out, paths.len() as u64);
+            sink.part(META).extend_from_slice(&[GEOMETRY_LINE, *scale_exp]);
+            put_varint(sink.part(COUNTS), paths.len() as u64);
             for path in paths {
-                put_points(out, &mut previous, path);
+                put_path(sink, &mut previous, path, false);
             }
         }
         TileGeometry::Polygon(groups) => {
-            out.push(GEOMETRY_POLYGON);
-            put_varint(out, groups.len() as u64);
+            sink.part(META).push(GEOMETRY_POLYGON);
+            put_varint(sink.part(COUNTS), groups.len() as u64);
             for group in groups {
-                put_points(out, &mut previous, &group.exterior);
-                put_varint(out, group.holes.len() as u64);
+                put_path(sink, &mut previous, &group.exterior, true);
+                put_varint(sink.part(COUNTS), group.holes.len() as u64);
                 for hole in &group.holes {
-                    put_points(out, &mut previous, hole);
+                    put_path(sink, &mut previous, hole, true);
                 }
             }
         }
         TileGeometry::FilledPolygon { buffer_pixels } => {
+            let out = sink.part(META);
             out.push(GEOMETRY_FILLED);
             put_zigzag(out, (*buffer_pixels).into());
         }
@@ -469,16 +584,17 @@ fn put_geometry(out: &mut Vec<u8>, geometry: &TileGeometry) {
 // The name variants of a feature (`name`, `name:latin`, `name_en`, ...) mostly
 // share one value, so a string equal to one of the last few string values of
 // the record is stored as the distance back to it.
-fn put_attrs(out: &mut Vec<u8>, attrs: &AttrMap) {
-    put_varint(out, attrs.len() as u64);
+fn put_attrs<S: Sink>(sink: &mut S, attrs: &AttrMap) {
+    put_varint(sink.part(ATTR_KEYS_STREAM), attrs.len() as u64);
     let mut recent = [""; REPEAT_WINDOW];
     let mut strings = 0;
     for (key, value) in attrs {
+        let keys = sink.part(ATTR_KEYS_STREAM);
         match ATTR_KEYS.binary_search(&&**key) {
-            Ok(index) => out.push(index as u8 + 1),
+            Ok(index) => keys.push(index as u8 + 1),
             Err(_) => {
-                out.push(KEY_VERBATIM);
-                put_str(out, key);
+                keys.push(KEY_VERBATIM);
+                put_str(keys, key);
             }
         }
         match value {
@@ -490,33 +606,65 @@ fn put_attrs(out: &mut Vec<u8>, attrs: &AttrMap) {
                     })
                     .flatten();
                 if let Some(back) = back {
-                    out.extend_from_slice(&[VALUE_REPEAT, back as u8]);
+                    sink.part(ATTR_KEYS_STREAM).push(VALUE_REPEAT);
+                    sink.part(ATTR_VALUES).push(back as u8);
                 } else {
-                    out.push(VALUE_STRING);
-                    put_str(out, value);
+                    sink.part(ATTR_KEYS_STREAM).push(VALUE_STRING);
+                    put_str(sink.part(ATTR_VALUES), value);
                 }
                 recent[strings % REPEAT_WINDOW] = value;
                 strings += 1;
             }
             AttrValue::Int(value) => {
-                out.push(VALUE_INT);
-                put_zigzag(out, *value);
+                sink.part(ATTR_KEYS_STREAM).push(VALUE_INT);
+                put_zigzag(sink.part(ATTR_VALUES), *value);
             }
             AttrValue::UInt(value) => {
-                out.push(VALUE_UINT);
-                put_varint(out, *value);
+                sink.part(ATTR_KEYS_STREAM).push(VALUE_UINT);
+                put_varint(sink.part(ATTR_VALUES), *value);
             }
             AttrValue::Double(value) => {
-                out.push(VALUE_DOUBLE);
-                out.extend_from_slice(&value.to_bits().to_le_bytes());
+                sink.part(ATTR_KEYS_STREAM).push(VALUE_DOUBLE);
+                sink.part(ATTR_VALUES)
+                    .extend_from_slice(&value.to_bits().to_le_bytes());
             }
-            AttrValue::Bool(value) => out.push(if *value { VALUE_TRUE } else { VALUE_FALSE }),
+            AttrValue::Bool(value) => sink
+                .part(ATTR_KEYS_STREAM)
+                .push(if *value { VALUE_TRUE } else { VALUE_FALSE }),
         }
+    }
+}
+
+/// Where a decoder reads a payload from: one reader over the payload as a
+/// frame holds it, or one reader per stream over its parts.
+trait Source<'a> {
+    /// Whether rings are read as `split_payload` wrote them.
+    const SPLIT: bool;
+    fn part(&mut self, stream: usize) -> &mut Reader<'a>;
+}
+
+#[cfg(test)]
+struct JoinedSource<'r, 'a>(&'r mut Reader<'a>);
+#[cfg(test)]
+impl<'a> Source<'a> for JoinedSource<'_, 'a> {
+    const SPLIT: bool = false;
+    #[inline]
+    fn part(&mut self, _: usize) -> &mut Reader<'a> {
+        self.0
+    }
+}
+
+impl<'a> Source<'a> for [Reader<'a>; PAYLOAD_STREAMS] {
+    const SPLIT: bool = true;
+    #[inline]
+    fn part(&mut self, stream: usize) -> &mut Reader<'a> {
+        &mut self[stream]
     }
 }
 
 /// Rebuilds the record whose sort-key fields are given and whose remaining
 /// fields `bytes` hold; every byte must be consumed.
+#[cfg(test)]
 pub(super) fn decode_payload(
     bytes: &[u8],
     tile_id: u64,
@@ -525,6 +673,40 @@ pub(super) fn decode_payload(
     id: u64,
 ) -> Result<Record, String> {
     let mut reader = Reader::new(bytes);
+    let record = read_record(&mut JoinedSource(&mut reader), tile_id, layer, sort_key, id)?;
+    if !reader.is_empty() {
+        return Err("Trailing bytes in OMT record".into());
+    }
+    Ok(record)
+}
+
+/// `decode_payload` of the payload whose parts, one per stream, `parts`
+/// holds, as `split_payload` wrote them; every byte of every part must be
+/// consumed. The record is the one `decode_payload` gives for the payload
+/// `join_payload` would rebuild, without rebuilding it.
+pub(super) fn decode_split(
+    parts: [&[u8]; PAYLOAD_STREAMS],
+    tile_id: u64,
+    layer: AttrKey,
+    sort_key: i64,
+    id: u64,
+) -> Result<Record, String> {
+    let mut readers = parts.map(Reader::new);
+    let record = read_record(&mut readers, tile_id, layer, sort_key, id)?;
+    if !readers.iter().all(Reader::is_empty) {
+        return Err("Trailing bytes in OMT record".into());
+    }
+    Ok(record)
+}
+
+fn read_record<'a, S: Source<'a>>(
+    source: &mut S,
+    tile_id: u64,
+    layer: AttrKey,
+    sort_key: i64,
+    id: u64,
+) -> Result<Record, String> {
+    let reader = source.part(META);
     let zoom = reader.u8()?;
     let flags = reader.u8()?;
     if flags & !(FLAG_RANK | FLAG_GRID_CELL | FLAG_GRID_SIZE) != 0 {
@@ -546,11 +728,8 @@ pub(super) fn decode_payload(
         None
     };
     let grid_limit = usize::try_from(reader.varint()?).map_err(|e| e.to_string())?;
-    let geometry = read_geometry(&mut reader)?;
-    let attrs = read_attrs(&mut reader)?;
-    if !reader.is_empty() {
-        return Err("Trailing bytes in OMT record".into());
-    }
+    let geometry = read_geometry(source)?;
+    let attrs = read_attrs(source)?;
     Ok(Record {
         tile_id,
         zoom,
@@ -566,52 +745,95 @@ pub(super) fn decode_payload(
     })
 }
 
-fn read_geometry(reader: &mut Reader) -> Result<TileGeometry, String> {
+/// A path's points. A ring of a split payload that left out its closing
+/// point gets it back.
+fn read_path<'a, S: Source<'a>>(
+    source: &mut S,
+    previous: &mut TilePoint,
+    ring: bool,
+) -> Result<Vec<TilePoint>, String> {
+    let (stored, closed) = if S::SPLIT {
+        let count = source.part(COUNTS).varint()?;
+        let (count, closed) = if ring {
+            (count >> 1, count & 1 == 1)
+        } else {
+            (count, false)
+        };
+        if closed && count < 2 {
+            return Err("Invalid OMT run ring".into());
+        }
+        // Every point takes at least two bytes.
+        let stored = usize::try_from(count - u64::from(closed))
+            .ok()
+            .filter(|&stored| stored <= source.part(COORDS).remaining() / 2)
+            .ok_or("Truncated OMT record")?;
+        (stored, closed)
+    } else {
+        (source.part(COUNTS).length()?, false)
+    };
+    let coords = source.part(COORDS);
+    let mut points = Vec::with_capacity(stored + usize::from(closed));
+    for _ in 0..stored {
+        let point = TilePoint::new(coords.coordinate(previous.x)?, coords.coordinate(previous.y)?);
+        points.push(point);
+        *previous = point;
+    }
+    if closed {
+        let first = points[0];
+        points.push(first);
+        *previous = first;
+    }
+    Ok(points)
+}
+
+fn read_geometry<'a, S: Source<'a>>(source: &mut S) -> Result<TileGeometry, String> {
     let mut previous = TilePoint::default();
-    Ok(match reader.u8()? {
-        GEOMETRY_POINT => TileGeometry::Point(reader.points(&mut previous)?),
+    Ok(match source.part(META).u8()? {
+        GEOMETRY_POINT => TileGeometry::Point(read_path(source, &mut previous, false)?),
         GEOMETRY_LINE => {
-            let scale_exp = reader.u8()?;
-            let count = reader.length()?;
+            let scale_exp = source.part(META).u8()?;
+            let count = source.part(COUNTS).length()?;
             let mut paths = Vec::with_capacity(count);
             for _ in 0..count {
-                paths.push(reader.points(&mut previous)?);
+                paths.push(read_path(source, &mut previous, false)?);
             }
             TileGeometry::Line { scale_exp, paths }
         }
         GEOMETRY_POLYGON => {
-            let count = reader.length()?;
+            let count = source.part(COUNTS).length()?;
             let mut groups = Vec::with_capacity(count);
             for _ in 0..count {
-                let exterior = reader.points(&mut previous)?;
-                let hole_count = reader.length()?;
+                let exterior = read_path(source, &mut previous, true)?;
+                let hole_count = source.part(COUNTS).length()?;
                 let mut holes = Vec::with_capacity(hole_count);
                 for _ in 0..hole_count {
-                    holes.push(reader.points(&mut previous)?);
+                    holes.push(read_path(source, &mut previous, true)?);
                 }
                 groups.push(TileRingGroup { exterior, holes });
             }
             TileGeometry::Polygon(groups)
         }
         GEOMETRY_FILLED => TileGeometry::FilledPolygon {
-            buffer_pixels: i16::try_from(reader.zigzag()?).map_err(|e| e.to_string())?,
+            buffer_pixels: i16::try_from(source.part(META).zigzag()?)
+                .map_err(|e| e.to_string())?,
         },
         _ => return Err("Unknown OMT record geometry".into()),
     })
 }
 
-fn read_attrs(reader: &mut Reader) -> Result<AttrMap, String> {
-    let count = reader.length()?;
+fn read_attrs<'a, S: Source<'a>>(source: &mut S) -> Result<AttrMap, String> {
+    let count = source.part(ATTR_KEYS_STREAM).length()?;
     let mut attrs = Vec::with_capacity(count);
     // Keys from the table, each after the one before: the table is in key
     // order, so the keys are too, without comparing the names.
     let mut ascending = true;
     let mut previous = 0u8;
     for _ in 0..count {
-        let key = match reader.u8()? {
+        let keys = source.part(ATTR_KEYS_STREAM);
+        let key = match keys.u8()? {
             KEY_VERBATIM => {
                 ascending = false;
-                AttrKey::Owned(reader.str()?.to_owned())
+                AttrKey::Owned(keys.str()?.to_owned())
             }
             id => {
                 ascending &= id > previous;
@@ -624,10 +846,12 @@ fn read_attrs(reader: &mut Reader) -> Result<AttrMap, String> {
                 )
             }
         };
-        let value = match reader.u8()? {
-            VALUE_STRING => AttrValue::String(reader.str()?.to_owned()),
+        let tag = keys.u8()?;
+        let values = source.part(ATTR_VALUES);
+        let value = match tag {
+            VALUE_STRING => AttrValue::String(values.str()?.to_owned()),
             VALUE_REPEAT => {
-                let back = usize::from(reader.u8()?);
+                let back = usize::from(values.u8()?);
                 let repeated = attrs
                     .iter()
                     .rev()
@@ -639,10 +863,10 @@ fn read_attrs(reader: &mut Reader) -> Result<AttrMap, String> {
                     .ok_or("Invalid OMT record string repeat")?;
                 AttrValue::String(repeated.clone())
             }
-            VALUE_INT => AttrValue::Int(reader.zigzag()?),
-            VALUE_UINT => AttrValue::UInt(reader.varint()?),
+            VALUE_INT => AttrValue::Int(values.zigzag()?),
+            VALUE_UINT => AttrValue::UInt(values.varint()?),
             VALUE_DOUBLE => AttrValue::Double(f64::from_bits(u64::from_le_bytes(
-                reader.take(8)?.try_into().unwrap(),
+                values.take(8)?.try_into().unwrap(),
             ))),
             VALUE_FALSE => AttrValue::Bool(false),
             VALUE_TRUE => AttrValue::Bool(true),
@@ -671,6 +895,7 @@ const ATTR_VALUES: usize = 4;
 /// `streams`. `join_payload` rebuilds the payload byte for byte. Every ring
 /// of a polygon closes on its first point, so a ring's last point is dropped
 /// when it equals its first and its count says so.
+#[cfg(test)]
 pub(super) fn split_payload(
     payload: &[u8],
     streams: &mut [Vec<u8>; PAYLOAD_STREAMS],
@@ -747,6 +972,7 @@ pub(super) fn split_payload(
     Ok(())
 }
 
+#[cfg(test)]
 fn split_path(
     reader: &mut Reader,
     streams: &mut [Vec<u8>; PAYLOAD_STREAMS],
@@ -886,6 +1112,167 @@ fn join_path(
         put_zigzag(out, y.wrapping_neg());
     }
     Ok(())
+}
+
+/// A payload in its split form: its part in each payload stream of the run
+/// block it was read from, which records of one block share rather than
+/// each holding a copy.
+#[derive(Clone)]
+pub(super) struct Payload {
+    block: std::sync::Arc<Vec<u8>>,
+    /// Each part's start and end in `block`.
+    ranges: [(u32, u32); PAYLOAD_STREAMS],
+}
+
+impl Payload {
+    /// The payload whose parts are `ranges` of `block`.
+    pub(super) fn new(block: std::sync::Arc<Vec<u8>>, ranges: [(u32, u32); PAYLOAD_STREAMS]) -> Self {
+        debug_assert!(ranges.iter().all(|&(start, end)| start <= end && end as usize <= block.len()));
+        Self { block, ranges }
+    }
+
+    /// A payload of its own, holding a copy of `parts`.
+    #[cfg(test)]
+    pub(super) fn of_parts(parts: [&[u8]; PAYLOAD_STREAMS]) -> Self {
+        let mut block = Vec::with_capacity(parts.iter().map(|part| part.len()).sum());
+        let ranges = parts.map(|part| {
+            let start = block.len() as u32;
+            block.extend_from_slice(part);
+            (start, block.len() as u32)
+        });
+        Self::new(std::sync::Arc::new(block), ranges)
+    }
+
+    /// The parts, one per payload stream.
+    pub(super) fn parts(&self) -> [&[u8]; PAYLOAD_STREAMS] {
+        self.ranges
+            .map(|(start, end)| &self.block[start as usize..end as usize])
+    }
+
+    /// Each part's length.
+    pub(super) fn lens(&self) -> [usize; PAYLOAD_STREAMS] {
+        self.ranges.map(|(start, end)| (end - start) as usize)
+    }
+
+    /// The bytes of the parts together.
+    pub(super) fn len(&self) -> usize {
+        self.lens().iter().sum()
+    }
+
+    /// Appends the payload as a frame would hold it, as `join_payload`
+    /// rebuilds it.
+    pub(super) fn join(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        let mut readers = self.parts().map(Reader::new);
+        join_payload(&mut readers, out)?;
+        if !readers.iter().all(Reader::is_empty) {
+            return Err("Trailing bytes in OMT record".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Payload {
+    /// A copy of the payload with its parts changed by `edit`.
+    pub(super) fn edited(&self, edit: impl FnOnce(&mut Parts)) -> Self {
+        let mut parts: Parts = self.parts().map(<[u8]>::to_vec);
+        edit(&mut parts);
+        Self::of_parts(parts.each_ref().map(Vec::as_slice))
+    }
+}
+
+impl PartialEq for Payload {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl std::fmt::Debug for Payload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Payload").field(&self.parts()).finish()
+    }
+}
+
+/// Reads past the payload whose parts `split_payload` wrote to `streams`
+/// (now being read), as `join_payload` would, without rebuilding it: the
+/// readers end where the next payload's parts start.
+pub(super) fn skip_payload(streams: &mut [Reader; PAYLOAD_STREAMS]) -> Result<(), String> {
+    let meta = &mut streams[META];
+    meta.u8()?;
+    let flags = meta.u8()?;
+    if flags & FLAG_GRID_SIZE != 0 {
+        meta.take(8)?;
+    }
+    if flags & FLAG_GRID_CELL != 0 {
+        meta.varint()?;
+        meta.varint()?;
+    }
+    meta.varint()?;
+    match meta.u8()? {
+        GEOMETRY_POINT => skip_path(streams, false)?,
+        GEOMETRY_LINE => {
+            streams[META].u8()?;
+            for _ in 0..streams[COUNTS].varint()? {
+                skip_path(streams, false)?;
+            }
+        }
+        GEOMETRY_POLYGON => {
+            for _ in 0..streams[COUNTS].varint()? {
+                skip_path(streams, true)?;
+                for _ in 0..streams[COUNTS].varint()? {
+                    skip_path(streams, true)?;
+                }
+            }
+        }
+        GEOMETRY_FILLED => {
+            streams[META].varint()?;
+        }
+        _ => return Err("Unknown OMT record geometry".into()),
+    }
+    for _ in 0..streams[ATTR_KEYS_STREAM].length()? {
+        let keys = &mut streams[ATTR_KEYS_STREAM];
+        if keys.u8()? == KEY_VERBATIM {
+            let len = keys.length()?;
+            keys.take(len)?;
+        }
+        let tag = keys.u8()?;
+        let values = &mut streams[ATTR_VALUES];
+        match tag {
+            VALUE_STRING => {
+                let len = values.length()?;
+                values.take(len)?;
+            }
+            VALUE_REPEAT => {
+                values.u8()?;
+            }
+            VALUE_INT | VALUE_UINT => {
+                values.varint()?;
+            }
+            VALUE_DOUBLE => {
+                values.take(8)?;
+            }
+            VALUE_FALSE | VALUE_TRUE => {}
+            _ => return Err("Unknown OMT record attribute value".into()),
+        }
+    }
+    Ok(())
+}
+
+fn skip_path(streams: &mut [Reader; PAYLOAD_STREAMS], ring: bool) -> Result<(), String> {
+    let count = streams[COUNTS].varint()?;
+    let (count, closed) = if ring {
+        (count >> 1, count & 1 == 1)
+    } else {
+        (count, false)
+    };
+    if closed && count < 2 {
+        return Err("Invalid OMT run ring".into());
+    }
+    let varints = usize::try_from(count - u64::from(closed))
+        .ok()
+        .and_then(|points| points.checked_mul(2))
+        .ok_or("Truncated OMT record")?;
+    streams[COORDS].skip_varints(varints)
 }
 
 /// Offline timing of the codec on payloads dumped with `OTC_PAYLOAD_DUMP`:
@@ -1182,6 +1569,131 @@ pub(super) mod tests {
             )
             .is_err()
         );
+    }
+
+    /// The parts of every payload of `records`, one after another, as
+    /// `split_payload` writes them.
+    fn split_all(payloads: &[Vec<u8>]) -> Parts {
+        let mut streams: Parts = Default::default();
+        for payload in payloads {
+            split_payload(payload, &mut streams).unwrap();
+        }
+        streams
+    }
+
+    #[test]
+    fn records_encode_and_decode_split_as_their_payloads_split() {
+        let mut rng = Lcg(0x5911);
+        let mut records: Vec<Record> = (0..20_000).map(|_| rng.record()).collect();
+        // Rings that close on their first point, and that come close.
+        for (index, points) in [
+            vec![(0, 0), (40, 0), (40, 40), (0, 0)],
+            vec![(0, 0), (40, 0), (40, 40), (0, 1)],
+            vec![(5, 5), (5, 5)],
+            vec![(5, 5)],
+            vec![(i32::MIN, i32::MAX), (i32::MAX, i32::MIN), (i32::MIN, i32::MAX)],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ring: Vec<_> = points.iter().map(|&(x, y)| TilePoint::new(x, y)).collect();
+            records[index].geometry = TileGeometry::Polygon(vec![TileRingGroup {
+                exterior: ring.clone(),
+                holes: vec![ring.clone(), vec![]],
+            }]);
+            records[index + 10].geometry = TileGeometry::Line {
+                scale_exp: 3,
+                paths: vec![ring.clone(), ring],
+            };
+        }
+        let payloads: Vec<Vec<u8>> = records
+            .iter()
+            .map(|record| {
+                let mut payload = vec![];
+                encode_payload(record, &mut payload);
+                payload
+            })
+            .collect();
+        let streams = split_all(&payloads);
+        // Encoded straight into parts, byte for byte as split, attributes
+        // apart or not.
+        let mut direct: Parts = Default::default();
+        let mut apart: Parts = Default::default();
+        for record in &records {
+            encode_split(record, &mut direct);
+            encode_split_head(record, &mut apart);
+            let mut attrs = AttrParts::default();
+            encode_split_attrs(&record.attrs, &mut attrs);
+            apart[ATTR_KEYS_STREAM].extend_from_slice(&attrs.keys);
+            apart[ATTR_VALUES].extend_from_slice(&attrs.values);
+        }
+        assert_eq!(direct, streams);
+        assert_eq!(apart, streams);
+        // Skipped part by part, each payload decodes to its record from its
+        // parts alone, and joins back to its payload.
+        let mut readers = streams.each_ref().map(|s| Reader::new(s));
+        for (record, payload) in records.iter().zip(&payloads) {
+            let before = readers.each_ref().map(Reader::remaining);
+            skip_payload(&mut readers).unwrap();
+            let parts: [&[u8]; PAYLOAD_STREAMS] = std::array::from_fn(|i| {
+                let start = streams[i].len() - before[i];
+                &streams[i][start..streams[i].len() - readers[i].remaining()]
+            });
+            let decoded = decode_split(
+                parts,
+                record.tile_id,
+                record.layer.clone(),
+                record.sort_key,
+                record.id,
+            )
+            .unwrap();
+            assert_same(record, &decoded);
+            let mut joined = vec![];
+            Payload::of_parts(parts).join(&mut joined).unwrap();
+            assert_eq!(&joined, payload);
+            // A part cut short or overlong is refused.
+            for stream in 0..PAYLOAD_STREAMS {
+                let decode = |parts| {
+                    decode_split(parts, record.tile_id, record.layer.clone(), 0, 0)
+                };
+                let mut long = parts.map(<[u8]>::to_vec);
+                long[stream].push(0);
+                assert!(decode(long.each_ref().map(Vec::as_slice)).is_err());
+                if let Some((_, short)) = parts[stream].split_last() {
+                    let mut cut = parts;
+                    cut[stream] = short;
+                    assert!(decode(cut).is_err(), "stream {stream}");
+                }
+            }
+        }
+        assert!(readers.iter().all(Reader::is_empty));
+    }
+
+    #[test]
+    fn varints_skip_exactly() {
+        let mut rng = Lcg(3);
+        for _ in 0..2000 {
+            let values: Vec<u64> = (0..rng.below(40))
+                .map(|_| rng.next() >> rng.below(64))
+                .collect();
+            let mut bytes = vec![];
+            for &value in &values {
+                put_varint(&mut bytes, value);
+            }
+            let tail = [0x81, 0x01, 7];
+            bytes.extend_from_slice(&tail);
+            for count in 0..=values.len() {
+                let mut reader = Reader::new(&bytes);
+                reader.skip_varints(count).unwrap();
+                let mut expected = Reader::new(&bytes);
+                for _ in 0..count {
+                    expected.varint().unwrap();
+                }
+                assert_eq!(reader.remaining(), expected.remaining());
+            }
+            let mut reader = Reader::new(&bytes);
+            assert!(reader.skip_varints(values.len() + 3).is_err());
+        }
     }
 
     #[test]

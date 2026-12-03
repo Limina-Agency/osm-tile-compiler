@@ -9,12 +9,17 @@
 //! that look alike. Keys and sequences are deltas from the previous record of
 //! the block, which in a sorted run are mostly zero.
 //!
+//! Records reach the writer already split (`record_codec::encode_split`)
+//! and leave the reader still split: a record read back holds its parts of
+//! the block's payload streams (`Payload`), which `record_codec::decode_split`
+//! decodes without rebuilding the payload.
+//!
 //! Blocks are compressed independently so that a reader holds one raw block,
 //! not a zstd window: a merge keeps up to `MERGE_FAN_IN` readers open at
 //! once. The decompression context and the compressed bytes are per thread
 //! and shared by every reader on it.
 use super::record_codec::{
-    LAYER_NAMES, PAYLOAD_STREAMS, Reader, join_payload, put_varint, put_zigzag, split_payload,
+    LAYER_NAMES, PAYLOAD_STREAMS, Payload, Reader, put_varint, put_zigzag, skip_payload,
 };
 use super::store::{
     EncodedRecord, LAYER_VERBATIM, Layer, MAX_LAYER_BYTES, MAX_RECORD_BYTES, Seq, SortKey,
@@ -24,6 +29,7 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Raw bytes per block, give or take the last record. Larger blocks
 /// compress a little better and cost each open reader as much memory.
@@ -135,13 +141,20 @@ impl<W: Write> RunWriter<W> {
 
     /// Appends `record`, which sorts after the previous one.
     pub(super) fn write(&mut self, record: &EncodedRecord) -> Result<(), String> {
-        self.write_parts(&record.key, &record.payload)
+        self.write_split(&record.key, record.payload.parts())
     }
 
-    /// Appends the record of `key` and `payload`, which sorts after the
+    /// Appends the record of `key` whose payload `parts` hold, one per
+    /// payload stream, as `split_payload` would split it; it sorts after the
     /// previous one.
-    pub(super) fn write_parts(&mut self, key: &SortKey, payload: &[u8]) -> Result<(), String> {
-        if payload.is_empty() || payload.len() > MAX_RECORD_BYTES {
+    pub(super) fn write_split(
+        &mut self,
+        key: &SortKey,
+        parts: [&[u8]; PAYLOAD_STREAMS],
+    ) -> Result<(), String> {
+        let lens = parts.map(<[u8]>::len);
+        let stored = lens.iter().sum::<usize>();
+        if stored == 0 || stored > MAX_RECORD_BYTES {
             return Err("OMT record exceeds bounded frame limit".into());
         }
         if let Layer::Other(name) = &key.layer
@@ -149,16 +162,11 @@ impl<W: Write> RunWriter<W> {
         {
             return Err("OMT record exceeds bounded frame limit".into());
         }
-        let record_payload = payload;
         #[cfg(feature = "benchmark-profiling")]
-        payload_dump::record(key.tile_id, record_payload);
-        let lengths = self.streams.each_ref().map(Vec::len);
+        payload_dump::record(key.tile_id, parts);
         let [keys, sequences, payload @ ..] = &mut self.streams;
-        if let Err(error) = split_payload(record_payload, payload) {
-            for (stream, len) in self.streams.iter_mut().zip(lengths) {
-                stream.truncate(len);
-            }
-            return Err(error);
+        for (stream, part) in payload.iter_mut().zip(parts) {
+            stream.extend_from_slice(part);
         }
         let sort_base = self.previous.sort_base(key.tile_id, &key.layer);
         let id_base = self.previous.id_base(key.tile_id, &key.layer, key.sort_key);
@@ -185,7 +193,7 @@ impl<W: Write> RunWriter<W> {
         put_varint(sequences, u64::from(key.seq.record));
         self.previous.set(key);
         self.records += 1;
-        self.raw_bytes += frame_bytes(key, record_payload.len()) as u64;
+        self.raw_bytes += frame_bytes(key, &lens) as u64;
         if self.streams.iter().map(Vec::len).sum::<usize>() >= BLOCK_BYTES {
             self.write_block().map_err(|e| e.to_string())?;
         }
@@ -250,7 +258,13 @@ mod payload_dump {
     type Dump = Mutex<(std::io::BufWriter<std::fs::File>, usize)>;
     static FILE: OnceLock<Option<Dump>> = OnceLock::new();
 
-    pub(super) fn record(tile_id: u64, payload: &[u8]) {
+    pub(super) fn record(tile_id: u64, parts: [&[u8]; super::PAYLOAD_STREAMS]) {
+        let mut payload = Vec::new();
+        let mut readers = parts.map(super::Reader::new);
+        if super::super::record_codec::join_payload(&mut readers, &mut payload).is_err() {
+            return;
+        }
+        let payload = &payload[..];
         let Some(file) = FILE.get_or_init(|| {
             std::env::var_os("OTC_PAYLOAD_DUMP").map(|p| {
                 let file = std::fs::File::create(p).expect("payload dump file");
@@ -283,8 +297,15 @@ thread_local! {
 /// Reads a run written by `RunWriter`, record by record.
 pub(super) struct RunReader<R: Read = File> {
     input: R,
-    streams: [Vec<u8>; STREAMS],
-    /// How far each stream has been read.
+    /// The block's keys and sequences streams.
+    keys: Vec<u8>,
+    sequences: Vec<u8>,
+    /// The block's payload streams, one after another, which its records'
+    /// payloads share, and where each stream ends.
+    payload: Arc<Vec<u8>>,
+    ends: [usize; PAYLOAD_STREAMS],
+    /// How far the keys and sequences streams have been read, then where in
+    /// `payload` each payload stream has been read to.
     positions: [usize; STREAMS],
     records: u32,
     previous: Previous,
@@ -303,7 +324,10 @@ impl<R: Read> RunReader<R> {
     pub(super) fn new(input: R) -> Self {
         Self {
             input,
-            streams: Default::default(),
+            keys: Vec::new(),
+            sequences: Vec::new(),
+            payload: Arc::default(),
+            ends: [0; PAYLOAD_STREAMS],
             positions: [0; STREAMS],
             records: 0,
             previous: Previous::default(),
@@ -353,31 +377,59 @@ impl<R: Read> RunReader<R> {
         if records == 0 || records > sizes[KEYS].1 || total == 0 {
             return Err(other("Malformed OMT run block header"));
         }
+        let payload_bytes = sizes[2..].iter().map(|&(_, raw)| raw).sum::<usize>();
+        // The records of the last block may still hold its payload streams,
+        // so each block's go into a buffer of their own.
+        let mut payload = vec![0u8; payload_bytes];
+        let mut ends = [0; PAYLOAD_STREAMS];
         DECOMPRESS.with_borrow_mut(|state| {
             let (decompressor, frame) = match state {
                 Some(state) => state,
                 None => state.insert((zstd::bulk::Decompressor::new()?, Vec::new())),
             };
-            for (stream, (compressed, raw)) in self.streams.iter_mut().zip(sizes) {
-                stream.clear();
+            let mut start = 0;
+            for (index, (compressed, raw)) in sizes.into_iter().enumerate() {
+                if index >= 2 {
+                    ends[index - 2] = start + raw;
+                }
                 if raw == 0 {
+                    match index {
+                        KEYS => self.keys.clear(),
+                        1 => self.sequences.clear(),
+                        _ => {}
+                    }
                     continue;
                 }
                 frame.resize(compressed, 0);
                 self.input
                     .read_exact(frame)
                     .map_err(|e| other(format!("Truncated OMT run block: {e}")))?;
-                stream.reserve_exact(raw);
-                let size = decompressor
-                    .decompress_to_buffer(frame.as_slice(), stream)
-                    .map_err(|e| other(format!("Corrupt OMT run block: {e}")))?;
+                let size = if index < 2 {
+                    let stream = match index {
+                        KEYS => &mut self.keys,
+                        _ => &mut self.sequences,
+                    };
+                    stream.clear();
+                    stream.reserve_exact(raw);
+                    decompressor.decompress_to_buffer(frame.as_slice(), stream)
+                } else {
+                    let part = &mut payload[start..start + raw];
+                    start += raw;
+                    decompressor.decompress_to_buffer(frame.as_slice(), part)
+                }
+                .map_err(|e| other(format!("Corrupt OMT run block: {e}")))?;
                 if size != raw {
                     return Err(other("OMT run block has the wrong length"));
                 }
             }
             Ok(())
         })?;
+        self.payload = Arc::new(payload);
         self.positions = [0; STREAMS];
+        for stream in 1..PAYLOAD_STREAMS {
+            self.positions[2 + stream] = ends[stream - 1];
+        }
+        self.ends = ends;
         self.records = records as u32;
         self.previous = Previous::default();
         Ok(true)
@@ -397,24 +449,25 @@ impl<R: Read> RunReader<R> {
         Ok(records)
     }
 
+    /// Whether every stream of the block has been read to its end.
+    fn block_read(&self) -> bool {
+        self.positions[KEYS] == self.keys.len()
+            && self.positions[1] == self.sequences.len()
+            && self.positions[2..] == self.ends
+    }
+
     /// The next record, or `None` at the end of the run.
     pub(super) fn next(&mut self) -> Result<Option<EncodedRecord>, String> {
         if self.records == 0 {
-            if self
-                .positions
-                .iter()
-                .zip(&self.streams)
-                .any(|(p, s)| *p != s.len())
-            {
+            if !self.block_read() {
                 return Err("Trailing bytes in OMT run block".into());
             }
             if !self.next_block().map_err(|e| e.to_string())? {
                 return Ok(None);
             }
         }
-        let mut readers: [Reader; STREAMS] =
-            std::array::from_fn(|index| Reader::new(&self.streams[index][self.positions[index]..]));
-        let [keys, sequences, payload_streams @ ..] = &mut readers;
+        let mut keys = Reader::new(&self.keys[self.positions[KEYS]..]);
+        let mut sequences = Reader::new(&self.sequences[self.positions[1]..]);
         let tile_id = keys.varint()?.wrapping_add(self.previous.tile_id);
         let layer = match keys.u8()? {
             LAYER_VERBATIM => {
@@ -442,18 +495,23 @@ impl<R: Read> RunReader<R> {
             .varint()?
             .try_into()
             .map_err(|_| "Invalid OMT record sequence")?;
-        let mut payload = Vec::new();
-        let payload_streams: &mut [Reader; PAYLOAD_STREAMS] = payload_streams;
-        join_payload(payload_streams, &mut payload)?;
-        if payload.len() > MAX_RECORD_BYTES {
+        let starts: [usize; PAYLOAD_STREAMS] = std::array::from_fn(|i| self.positions[2 + i]);
+        let mut parts: [Reader; PAYLOAD_STREAMS] =
+            std::array::from_fn(|i| Reader::new(&self.payload[starts[i]..self.ends[i]]));
+        skip_payload(&mut parts)?;
+        let ranges: [(u32, u32); PAYLOAD_STREAMS] = std::array::from_fn(|i| {
+            let end = self.ends[i] - parts[i].remaining();
+            (starts[i] as u32, end as u32)
+        });
+        if ranges.iter().map(|&(start, end)| (end - start) as usize).sum::<usize>()
+            > MAX_RECORD_BYTES
+        {
             return Err("OMT record exceeds bounded record limit".into());
         }
-        for (position, (reader, stream)) in self
-            .positions
-            .iter_mut()
-            .zip(readers.iter().zip(&self.streams))
-        {
-            *position = stream.len() - reader.remaining();
+        self.positions[KEYS] = self.keys.len() - keys.remaining();
+        self.positions[1] = self.sequences.len() - sequences.remaining();
+        for (position, (_, end)) in self.positions[2..].iter_mut().zip(ranges) {
+            *position = end as usize;
         }
         self.records -= 1;
         let key = SortKey {
@@ -468,7 +526,10 @@ impl<R: Read> RunReader<R> {
             },
         };
         self.previous.set(&key);
-        Ok(Some(EncodedRecord { key, payload }))
+        Ok(Some(EncodedRecord {
+            key,
+            payload: Payload::new(self.payload.clone(), ranges),
+        }))
     }
 }
 
@@ -608,7 +669,7 @@ mod tests {
         long.key.layer = Layer::Other("z".repeat(MAX_LAYER_BYTES + 1).into());
         assert!(writer.write(&long).is_err());
         let mut empty = records(1, true).pop().unwrap();
-        empty.payload.clear();
+        empty.payload = Payload::of_parts([&[]; PAYLOAD_STREAMS]);
         assert!(writer.write(&empty).is_err());
         assert!(read(&writer.into_inner()).unwrap().is_empty());
     }

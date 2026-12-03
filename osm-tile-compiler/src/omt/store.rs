@@ -1,10 +1,10 @@
 //! Bounded external tile-record sort and OpenMapTiles MVT archive publication.
 use super::merge_cache::{self, LayerEntry, MergeCache, OldTile, TileEntry};
 #[cfg(test)]
-use super::record_codec::encode_payload;
+use super::record_codec::encode_split;
 use super::record_codec::{
-    LAYER_NAMES, Reader, decode_payload, encode_attrs, encode_payload_head, encode_varint,
-    layer_id, zigzag,
+    AttrParts, LAYER_NAMES, PAYLOAD_STREAMS, Parts, Payload, Reader, decode_split,
+    encode_split_head, encode_varint, layer_id, zigzag,
 };
 use super::render::Record;
 use super::spill::{RunReader, RunWriter};
@@ -387,9 +387,10 @@ fn order(a: &Record, b: &Record) -> Ordering {
 }
 
 // A record's size, for the sort budget and the merge's progress, is that of a
-// frame: a magic byte, the header length, the header, then the payload. The
-// header holds the payload length and the sort key as varints. Run files
-// store records differently (see `spill`).
+// frame: a magic byte, the header length, the header, then the payload's
+// parts (see `record_codec::split_payload`). The header holds the parts'
+// lengths and the sort key as varints. Run files store records differently
+// (see `spill`).
 pub(super) const LAYER_VERBATIM: u8 = 0xFF;
 pub(super) const MAX_LAYER_BYTES: usize = 128;
 const MAX_HEADER_BYTES: usize = 255;
@@ -451,87 +452,64 @@ impl SortKey {
         }
     }
 }
+/// A record as the merge passes it on: its sort key, and its payload still
+/// split (`Payload`), decoded only when its tile is encoded.
 pub(super) struct EncodedRecord {
     pub key: SortKey,
-    pub payload: Vec<u8>,
-}
-thread_local! {
-    // Payloads are built here, then copied out at their exact size.
-    static PAYLOAD_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub payload: Payload,
 }
 impl EncodedRecord {
     #[cfg(test)]
     pub(super) fn encode(record: &Record, seq: Seq) -> Result<Self, String> {
-        Self::encode_with(record, seq, |scratch| encode_payload(record, scratch))
-    }
-    /// `encode`, with the record's attributes already encoded as `attrs`
-    /// (by `encode_attrs`), as records that share them can be.
-    pub(super) fn encode_with_attrs(
-        record: &Record,
-        seq: Seq,
-        attrs: &[u8],
-    ) -> Result<Self, String> {
-        debug_assert_eq!(
-            attrs,
-            &{
-                let mut own = Vec::new();
-                encode_attrs(&record.attrs, &mut own);
-                own
-            }[..]
-        );
-        Self::encode_with(record, seq, |scratch| {
-            encode_payload_head(record, scratch);
-            scratch.extend_from_slice(attrs);
-        })
-    }
-    fn encode_with(
-        record: &Record,
-        seq: Seq,
-        encode: impl FnOnce(&mut Vec<u8>),
-    ) -> Result<Self, String> {
-        if layer_id(&record.layer).is_none() && record.layer.len() > MAX_LAYER_BYTES {
-            return Err("OMT sort layer exceeds frame limit".into());
-        }
-        let payload = PAYLOAD_SCRATCH.with_borrow_mut(|scratch| {
-            scratch.clear();
-            encode(scratch);
-            scratch.clone()
-        });
-        if payload.len() > MAX_RECORD_BYTES {
-            return Err("OMT record exceeds bounded record limit".into());
-        }
+        check_layer(record)?;
+        let mut parts: Parts = Default::default();
+        encode_split(record, &mut parts);
+        check_parts(&parts.each_ref().map(Vec::as_slice))?;
         Ok(Self {
             key: SortKey::of(record, seq),
-            payload,
+            payload: Payload::of_parts(parts.each_ref().map(Vec::as_slice)),
         })
     }
     pub(super) fn decode(self) -> Result<Record, String> {
-        decode_payload(
-            &self.payload,
+        decode_split(
+            self.payload.parts(),
             self.key.tile_id,
             self.key.layer.into_name(),
             self.key.sort_key,
             self.key.id,
         )
     }
-    /// The frame header after the magic and length bytes.
-    fn header(&self) -> Header {
-        Header::of(&self.key, self.payload.len())
-    }
     pub(super) fn frame_bytes(&self) -> usize {
-        frame_bytes(&self.key, self.payload.len())
+        frame_bytes(&self.key, &self.payload.lens())
     }
 }
+/// Refuses a record whose layer name is too long for a frame.
+fn check_layer(record: &Record) -> Result<(), String> {
+    if layer_id(&record.layer).is_none() && record.layer.len() > MAX_LAYER_BYTES {
+        return Err("OMT sort layer exceeds frame limit".into());
+    }
+    Ok(())
+}
+/// Refuses a payload, given as its parts, over the record limit.
+fn check_parts(parts: &[&[u8]; PAYLOAD_STREAMS]) -> Result<(), String> {
+    if parts.iter().map(|part| part.len()).sum::<usize>() > MAX_RECORD_BYTES {
+        return Err("OMT record exceeds bounded record limit".into());
+    }
+    Ok(())
+}
 /// The size of a record as a frame: a magic byte, the header length, the
-/// header, then the payload.
-pub(super) fn frame_bytes(key: &SortKey, payload: usize) -> usize {
+/// header, then the payload's parts, whose lengths are `parts`.
+pub(super) fn frame_bytes(key: &SortKey, parts: &[usize; PAYLOAD_STREAMS]) -> usize {
     // The lengths of the fields `Header::of` writes, without writing them.
     let varint = |value: u64| (64 - (value | 1).leading_zeros() as usize).div_ceil(7);
     let layer = match &key.layer {
         Layer::Known(_) => 1,
         Layer::Other(name) => 1 + varint(name.len() as u64) + name.len(),
     };
-    2 + varint(payload as u64)
+    2 + parts
+        .iter()
+        .map(|&part| varint(part as u64) + part)
+        .sum::<usize>()
         + varint(key.tile_id)
         + layer
         + varint(zigzag(key.sort_key))
@@ -539,7 +517,6 @@ pub(super) fn frame_bytes(key: &SortKey, payload: usize) -> usize {
         + varint(key.seq.source)
         + varint(u64::from(key.seq.feature))
         + varint(u64::from(key.seq.record))
-        + payload
 }
 #[test]
 fn frame_bytes_is_the_header_and_payload_length() {
@@ -570,17 +547,21 @@ fn frame_bytes_is_the_header_and_payload_length() {
                 record: random() as u32,
             },
         };
-        let payload = (random() % (MAX_RECORD_BYTES as u64 + 1)) as usize;
+        let parts: [usize; PAYLOAD_STREAMS] = std::array::from_fn(|_| {
+            (random() % (MAX_RECORD_BYTES as u64 / PAYLOAD_STREAMS as u64 + 1)) as usize
+        });
         assert_eq!(
-            frame_bytes(&key, payload),
-            2 + Header::of(&key, payload).len + payload
+            frame_bytes(&key, &parts),
+            2 + Header::of(&key, &parts).len + parts.iter().sum::<usize>()
         );
     }
 }
 impl Header {
-    fn of(key: &SortKey, payload: usize) -> Self {
+    fn of(key: &SortKey, parts: &[usize; PAYLOAD_STREAMS]) -> Self {
         let mut header = Header::default();
-        header.varint(payload as u64);
+        for &part in parts {
+            header.varint(part as u64);
+        }
         header.varint(key.tile_id);
         match &key.layer {
             Layer::Known(id) => header.bytes(&[*id]),
@@ -628,10 +609,11 @@ impl Header {
 /// One worker's in-memory run buffer. Full buffers are sorted and spilled to
 /// run files by the owning thread; unfinished runs are deleted on drop.
 ///
-/// Records are kept as frames (the header length, the header `EncodedRecord`
-/// writes, then the payload), one after another in `frames`, with a 32-byte
-/// sort entry each: a record costs its frame and its entry, where an
-/// `EncodedRecord` costs 80 bytes and a heap block for its payload besides.
+/// Records are kept as frames (the header length, the header, then the
+/// payload's parts), one after another in `frames`, with a 32-byte sort entry
+/// each: a record costs its frame and its entry. Records are encoded straight
+/// into their parts (`record_codec::encode_split_head`), which a spill copies
+/// into the run's streams as they are.
 pub(super) struct Sorter {
     directory: PathBuf,
     worker: usize,
@@ -640,6 +622,13 @@ pub(super) struct Sorter {
     limits: Arc<SortBudget>,
     frames: Vec<u8>,
     entries: Vec<SortEntry>,
+    /// Whether the buffered records arrived in sequence order, as a worker's
+    /// usually do: then equal keys apart from the sequence sort by their
+    /// place in `frames`, without reading the sequences back.
+    in_order: bool,
+    last_seq: Option<Seq>,
+    /// The parts of the record being added, but for its attributes.
+    scratch: Parts,
     runs: Vec<PathBuf>,
     /// Frame bytes and records this sorter has spilled.
     spilled_frames: u64,
@@ -793,7 +782,7 @@ struct SortEntry {
 struct Frame<'a> {
     layer: Option<&'a str>,
     seq: Seq,
-    payload: &'a [u8],
+    parts: [&'a [u8]; PAYLOAD_STREAMS],
 }
 
 impl Frame<'_> {
@@ -803,7 +792,10 @@ impl Frame<'_> {
             let mut reader = Reader::new(frames);
             let header = reader.u8()?;
             let mut header = Reader::new(reader.take(usize::from(header))?);
-            let payload = usize::try_from(header.varint()?).map_err(|e| e.to_string())?;
+            let mut lens = [0usize; PAYLOAD_STREAMS];
+            for len in &mut lens {
+                *len = usize::try_from(header.varint()?).map_err(|e| e.to_string())?;
+            }
             header.varint()?;
             let layer = match header.u8()? {
                 LAYER_VERBATIM => Some(header.str()?),
@@ -816,19 +808,21 @@ impl Frame<'_> {
                 feature: u32::try_from(header.varint()?).map_err(|e| e.to_string())?,
                 record: u32::try_from(header.varint()?).map_err(|e| e.to_string())?,
             };
-            Ok(Frame {
-                layer,
-                seq,
-                payload: reader.take(payload)?,
-            })
+            let mut parts: [&[u8]; PAYLOAD_STREAMS] = [&[]; PAYLOAD_STREAMS];
+            for (part, len) in parts.iter_mut().zip(lens) {
+                *part = reader.take(len)?;
+            }
+            Ok(Frame { layer, seq, parts })
         };
         parse().expect("Sorter frames are written by Sorter::add")
     }
 }
 
 impl SortEntry {
-    /// The order of `SortKey`, on buffered frames.
-    fn cmp(&self, other: &Self, frames: &[u8]) -> Ordering {
+    /// The order of `SortKey`, on buffered frames. With `in_order`, records
+    /// were buffered in sequence order, so the sequence orders like the
+    /// frame offset.
+    fn cmp(&self, other: &Self, frames: &[u8], in_order: bool) -> Ordering {
         let frame = |entry: &Self| Frame::at(&frames[entry.offset as usize..]);
         self.tile_id
             .cmp(&other.tile_id)
@@ -845,7 +839,13 @@ impl SortEntry {
             })
             .then_with(|| self.sort_key.cmp(&other.sort_key))
             .then_with(|| self.id.cmp(&other.id))
-            .then_with(|| frame(self).seq.cmp(&frame(other).seq))
+            .then_with(|| {
+                if in_order {
+                    self.offset.cmp(&other.offset)
+                } else {
+                    frame(self).seq.cmp(&frame(other).seq)
+                }
+            })
     }
 
     /// The whole sort key, with the frame's layer name and sequence.
@@ -863,9 +863,42 @@ impl SortEntry {
 }
 
 impl Sorter {
+    /// Adds `record`, whose attributes `attrs` holds encoded
+    /// (`record_codec::encode_split_attrs`), as records that share them can.
+    pub(super) fn add_record(
+        &mut self,
+        record: &Record,
+        seq: Seq,
+        attrs: &AttrParts,
+    ) -> Result<(), String> {
+        #[cfg(debug_assertions)]
+        {
+            let mut own = AttrParts::default();
+            super::record_codec::encode_split_attrs(&record.attrs, &mut own);
+            debug_assert!(own.keys == attrs.keys && own.values == attrs.values);
+        }
+        check_layer(record)?;
+        let mut scratch = std::mem::take(&mut self.scratch);
+        for part in &mut scratch {
+            part.clear();
+        }
+        encode_split_head(record, &mut scratch);
+        // The head leaves the attribute streams to `attrs`.
+        let [meta, counts, coords, ..] = &scratch;
+        let parts = [&meta[..], counts, coords, &attrs.keys, &attrs.values];
+        let added = check_parts(&parts).and_then(|()| self.push(&SortKey::of(record, seq), parts));
+        self.scratch = scratch;
+        added
+    }
+    #[cfg(test)]
     pub(super) fn add(&mut self, record: EncodedRecord) -> Result<(), String> {
-        let header = record.header();
-        let bytes = 2 + header.len + record.payload.len();
+        self.push(&record.key, record.payload.parts())
+    }
+    /// Buffers the record of `key` whose payload `parts` hold.
+    fn push(&mut self, key: &SortKey, parts: [&[u8]; PAYLOAD_STREAMS]) -> Result<(), String> {
+        let lens = parts.map(<[u8]>::len);
+        let header = Header::of(key, &lens);
+        let bytes = 2 + header.len + lens.iter().sum::<usize>();
         if self.frames.len().saturating_add(bytes) > self.budget && !self.entries.is_empty() {
             self.spill()?;
         }
@@ -879,13 +912,17 @@ impl Sorter {
             .map_err(|_| "OMT sort buffer exceeds 4 GiB".to_string())?;
         self.frames.push(header.len as u8);
         self.frames.extend_from_slice(&header.bytes[..header.len]);
-        self.frames.extend_from_slice(&record.payload);
+        for part in parts {
+            self.frames.extend_from_slice(part);
+        }
+        self.in_order &= self.last_seq.is_none_or(|last| last < key.seq);
+        self.last_seq = Some(key.seq);
         self.entries.push(SortEntry {
-            tile_id: record.key.tile_id,
-            sort_key: record.key.sort_key,
-            id: record.key.id,
+            tile_id: key.tile_id,
+            sort_key: key.sort_key,
+            id: key.id,
             offset,
-            layer: match record.key.layer {
+            layer: match key.layer {
                 Layer::Known(id) => id,
                 Layer::Other(_) => LAYER_VERBATIM,
             },
@@ -899,8 +936,9 @@ impl Sorter {
         let _phase = crate::profiling::Phase::start("omt_spill_sort_write");
         let profiled = crate::stage_profile::enabled().then(std::time::Instant::now);
         // Keys are unique (they end in the insertion sequence).
-        let frames = &self.frames;
-        self.entries.sort_unstable_by(|a, b| a.cmp(b, frames));
+        let (frames, in_order) = (&self.frames, self.in_order);
+        self.entries
+            .sort_unstable_by(|a, b| a.cmp(b, frames, in_order));
         let path = self.directory.join(format!(
             "run-w{:03}-{:06}.bin",
             self.worker,
@@ -910,7 +948,7 @@ impl Sorter {
         self.runs.push(path);
         for entry in &self.entries {
             let frame = Frame::at(&frames[entry.offset as usize..]);
-            writer.write_parts(&entry.key(&frame), frame.payload)?;
+            writer.write_split(&entry.key(&frame), frame.parts)?;
         }
         let spilled = writer.finish()?;
         self.spilled.fetch_add(spilled, AtomicOrdering::Relaxed);
@@ -926,6 +964,8 @@ impl Sorter {
         }
         self.entries.clear();
         self.frames.clear();
+        self.in_order = true;
+        self.last_seq = None;
         let budget = self.limits.after_spill(
             self.budget,
             run_frames,
@@ -1167,6 +1207,9 @@ impl Store {
             limits: limits.clone(),
             frames: vec![],
             entries: vec![],
+            in_order: true,
+            last_seq: None,
+            scratch: Parts::default(),
             runs: vec![],
             spilled_frames: 0,
             spilled_records: 0,
@@ -2212,8 +2255,8 @@ fn encode_job(
             groups
                 .iter()
                 .map(|(layer, records)| merge_cache::layer_key(id, top, layer.name(), records))
-                .collect::<Vec<_>>()
-        })
+                .collect::<Result<Vec<_>, _>>()
+        })?
     } else {
         Vec::new()
     };
@@ -4815,9 +4858,11 @@ mod tests {
                 super::super::LAYERS.contains(&name.as_str())
             );
             // The frame, whose size the budget counts, spelled out.
+            let lens = encoded.payload.lens();
+            assert!(lens.iter().all(|&len| len < 128));
             let payload_len = encoded.payload.len();
-            assert!(payload_len < 128);
-            let mut header = vec![payload_len as u8, 42];
+            let mut header = lens.map(|len| len as u8).to_vec();
+            header.push(42);
             match known {
                 Some(id) => header.push(id as u8),
                 None => {
@@ -4961,7 +5006,7 @@ mod tests {
         .unwrap();
         assert_eq!(decoded.iter().map(|r| r.id).collect::<Vec<_>>(), vec![9, 2]);
         let mut corrupt = EncodedRecord::encode(&record(9), seq(0)).unwrap();
-        corrupt.payload.truncate(3);
+        corrupt.payload = corrupt.payload.edited(|parts| parts[0].truncate(1));
         assert!(make_job(vec![corrupt]).decode().is_err());
         let mut wrong_tile = EncodedRecord::encode(&record(9), seq(0)).unwrap();
         wrong_tile.key.tile_id = 1;
@@ -5148,22 +5193,37 @@ mod tests {
         }
         let mut writer = RunWriter::new(vec![]).unwrap();
         let mut bad = EncodedRecord::encode(&record(1), seq(0)).unwrap();
-        bad.payload[0] ^= 0xff;
-        bad.payload.truncate(3);
-        assert!(writer.write(&bad).is_err());
-        bad.payload.clear();
+        bad.payload = bad.payload.edited(|parts| parts.iter_mut().for_each(Vec::clear));
         assert!(writer.write(&bad).is_err());
         writer.write(&encoded).unwrap();
         assert_eq!(
             read_run(&writer.into_inner()).unwrap()[0].payload,
             encoded.payload
         );
-        let mut trailing = EncodedRecord::encode(&record(1), seq(0)).unwrap();
-        trailing.payload.push(0);
-        assert!(trailing.decode().is_err());
-        let mut malformed = EncodedRecord::encode(&record(1), seq(0)).unwrap();
-        malformed.payload.truncate(3);
-        assert!(malformed.decode().is_err());
+        // Parts with a byte too many or too few are refused when decoded,
+        // and when read back from a run, where they misplace the parts of
+        // the records after them.
+        for (stream, extra) in (0..PAYLOAD_STREAMS).flat_map(|s| [(s, true), (s, false)]) {
+            let mut damaged = EncodedRecord::encode(&record(1), seq(0)).unwrap();
+            let mut changed = false;
+            damaged.payload = damaged.payload.edited(|parts| {
+                changed = if extra {
+                    parts[stream].push(0);
+                    true
+                } else {
+                    parts[stream].pop().is_some()
+                };
+            });
+            if !changed {
+                continue;
+            }
+            let read = read_run(&run_bytes(&[&damaged]));
+            assert!(
+                read.is_err() || read.unwrap()[0].payload != damaged.payload,
+                "stream {stream}, extra {extra}"
+            );
+            assert!(damaged.decode().is_err(), "stream {stream}, extra {extra}");
+        }
     }
     #[test]
     fn sorter_runs_hold_the_records_in_sort_key_order() {
