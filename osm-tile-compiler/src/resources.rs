@@ -37,6 +37,14 @@ const PER_THREAD: u64 = 96 * MIB;
 const MIN_SORT_PER_THREAD: u64 = 64 * MIB;
 /// The sort's floor per worker (`pipeline::WORKER_SORT_BYTES`).
 const SORT_FLOOR_PER_THREAD: u64 = 8 * MIB;
+/// The sort spills about three bytes per input byte (`pipeline::SPILL_PER_INPUT_BYTE`)
+/// and aims for 96 runs in all (`store::TARGET_RUNS`): past the final merge's
+/// fan-in of 128 the runs take an extra merge pass, which cost 31 to 48 s on
+/// Germany. A worker's buffer holds a run's frames and their sort entries,
+/// about three quarters as much again.
+const SPILL_PER_PBF: u64 = 3;
+const SORT_RUNS: u64 = 96;
+const SORT_BUFFER_PER_FRAME: (u64, u64) = (7, 4);
 /// Memory kept back from the budget for everything the plan does not count.
 const HEADROOM_MIN: u64 = 512 * MIB;
 
@@ -183,12 +191,9 @@ impl ResourcePlan {
         };
         let thread_scratch = PER_THREAD * threads as u64;
         let left = memory.map(|memory| memory.saturating_sub(ingest + thread_scratch));
-        // The sort only grows as far as the compile needs (`SortBudget`), so
-        // this is a ceiling; half of what is left keeps the other half for
-        // the node store's pages, which a large compile reads at random.
         let sort = inputs
             .sort_memory
-            .or_else(|| left.map(|left| (left / 2).max(SORT_FLOOR_PER_THREAD * threads as u64)));
+            .or_else(|| left.map(|left| sort_ceiling(left, inputs.pbf_bytes, node_store, threads)));
         let node_store_cache = left.map(|left| left.saturating_sub(sort.unwrap_or(0)));
         let shards = memory.and_then(|memory| {
             Self::shards_for(
@@ -266,6 +271,8 @@ impl ResourcePlan {
             pass2: pbf_bytes / PASS2_PER_PBF.1 * PASS2_PER_PBF.0,
             thread_scratch: self.thread_scratch,
             threads: self.threads,
+            pbf_bytes,
+            node_store: self.node_store,
         })
     }
 
@@ -446,6 +453,10 @@ pub(crate) struct Budget {
     pass2: u64,
     thread_scratch: u64,
     threads: usize,
+    /// The whole input, which decides how much the one sort spills.
+    pbf_bytes: u64,
+    /// The node store this read stage reads at random.
+    node_store: u64,
 }
 
 impl Budget {
@@ -455,6 +466,7 @@ impl Budget {
         let share = shard_bytes as f64 / total_bytes.max(1) as f64;
         Self {
             pass2: (self.pass2 as f64 * share) as u64,
+            node_store: (self.node_store as f64 * share) as u64,
             ..*self
         }
     }
@@ -466,7 +478,7 @@ impl Budget {
         let left = self
             .memory
             .saturating_sub(held + self.pass2 + self.thread_scratch);
-        let sort = (left / 2).max(SORT_FLOOR_PER_THREAD * self.threads as u64);
+        let sort = sort_ceiling(left, self.pbf_bytes, self.node_store, self.threads);
         if std::env::var_os("OSM_TILE_COMPILER_DEBUG_MEMORY").is_some() {
             eprintln!(
                 "memory: {} held after pass 1, {} expected from pass 2, sort up to {}",
@@ -477,6 +489,25 @@ impl Budget {
         }
         Some(sort)
     }
+}
+
+/// The most the tile sort's `threads` buffers may hold together, out of the
+/// `left` bytes that neither the read stage nor the threads' scratch takes.
+/// The sort grows only as far as the compile needs (`SortBudget`), so this is
+/// a ceiling. Half of `left` keeps the other half for the node store's pages,
+/// which a large compile reads at random; a compile whose sort would spill
+/// past the final merge's fan-in at that size takes what it needs instead,
+/// as long as the node store keeps as much as it can use, up to a quarter.
+/// An extra merge pass reads and writes every run again in order, which
+/// costs less than a node store a quarter less cached.
+fn sort_ceiling(left: u64, pbf_bytes: u64, node_store: u64, threads: usize) -> u64 {
+    let threads = threads.max(1) as u64;
+    let run = pbf_bytes.saturating_mul(SPILL_PER_PBF) / SORT_RUNS;
+    let needed = run / SORT_BUFFER_PER_FRAME.1 * SORT_BUFFER_PER_FRAME.0 * threads;
+    let room = left - node_store.min(left / 4);
+    (left / 2)
+        .max(needed.min(room))
+        .max(SORT_FLOOR_PER_THREAD * threads)
 }
 
 /// Anonymous memory the process holds: its heap, not mapped files.
@@ -671,6 +702,21 @@ mod tests {
         let tight = ResourcePlan::work_out(&inputs(8, Some(2), Some(4)), 4);
         assert_eq!(tight.sort, Some(4 * SORT_FLOOR_PER_THREAD));
         assert_eq!(tight.node_store_cache, Some(0));
+    }
+
+    #[test]
+    fn a_sort_headed_past_one_merge_pass_takes_up_to_three_quarters() {
+        // Germany (4.4 GiB) on 4 GiB: half of what is left holds runs of
+        // about 70 MiB, which would spill some 190 runs.
+        let plan = ResourcePlan::work_out(&inputs_bytes(4_700_000_000, 4), 4);
+        let left = plan.memory.unwrap() - plan.ingest - plan.thread_scratch;
+        let sort = plan.sort.unwrap();
+        assert!(sort > left / 2, "{sort} of {left}");
+        assert_eq!(plan.node_store_cache, Some(left / 4));
+        // With room to spare it takes only what it needs.
+        assert_eq!(sort_ceiling(64 * GIB, 4 * GIB, 3 * GIB, 4), 32 * GIB);
+        // Runs of 512 MiB need 896 MiB a worker; the node store keeps its 1 GiB.
+        assert_eq!(sort_ceiling(8 * GIB, 16 * GIB, GIB, 8), 7 * GIB);
     }
 
     #[test]
