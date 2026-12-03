@@ -60,10 +60,17 @@ thread_local! {
         const { std::cell::Cell::new([(0, 0, 0.0); 3]) };
     /// Traced results that differed from the graph build's, in mode 2.
     pub(super) static TRACE_MISMATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Refusal reasons of the tracer by site (member buffer, unbuffer,
+    /// union).
+    pub(super) static SITE_REASONS: std::cell::Cell<[[usize; 16]; 3]> =
+        const { std::cell::Cell::new([[0; 16]; 3]) };
+    /// Buffers that fell back to reduced precision, by sign of distance
+    /// (positive, negative or zero).
+    pub(super) static REDUCED: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
 }
 
 #[cfg(test)]
-pub(super) fn trace_stats() -> ((usize, usize), [usize; 8]) {
+pub(super) fn trace_stats() -> ((usize, usize), [usize; 16]) {
     (
         trace::STATS.with(std::cell::Cell::get),
         trace::REASONS.with(std::cell::Cell::get),
@@ -89,7 +96,20 @@ fn traced(curves: &[Curve], mode: Mode, site: usize) -> Option<MultiPolygon<f64>
     }
     #[cfg(test)]
     let started = std::time::Instant::now();
+    #[cfg(test)]
+    let reasons_before = trace::REASONS.with(std::cell::Cell::get);
     let result = trace::trace(curves, mode);
+    #[cfg(test)]
+    {
+        let after = trace::REASONS.with(std::cell::Cell::get);
+        SITE_REASONS.with(|s| {
+            let mut all = s.get();
+            for r in 0..16 {
+                all[site][r] += after[r] - reasons_before[r];
+            }
+            s.set(all);
+        });
+    }
     #[cfg(test)]
     TRACE_SITES.with(|s| {
         let mut sites = s.get();
@@ -167,6 +187,18 @@ fn buffer_curves(
     if let Some(result) = build_curves(curves, distance, None) {
         return Some(result);
     }
+    #[cfg(test)]
+    REDUCED.with(|r| {
+        let mut all = r.get();
+        all[if distance > 0.0 {
+            0
+        } else if distance < 0.0 {
+            1
+        } else {
+            2
+        }] += 1;
+        r.set(all);
+    });
     // BufferOp.bufferReducedPrecision: snap-rounded noding on a grid scaled
     // to the envelope, from 12 significant digits down.
     let env_max = input
@@ -3561,6 +3593,22 @@ fn in_ring(p: Point, ring: &[Point]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore]
+    fn dbg_curves() {
+        let text = std::fs::read_to_string(std::env::var("OTC_CURVES").unwrap()).unwrap();
+        let text = text.trim().replace('(', "[").replace(')', "]");
+        let parsed: Vec<(i64, Vec<[f64; 2]>)> = serde_json::from_str(&text).unwrap();
+        let curves = parsed
+            .into_iter()
+            .map(|(delta, points)| Curve { points, delta })
+            .collect::<Vec<_>>();
+        let traced = trace::trace(&curves, Mode::Buffer);
+        println!("traced {traced:?}");
+        let built = node_float(&curves).and_then(|noded| build(noded, Mode::Buffer));
+        println!("built {built:?}");
+    }
+
     use super::*;
     use geo::Area;
 
