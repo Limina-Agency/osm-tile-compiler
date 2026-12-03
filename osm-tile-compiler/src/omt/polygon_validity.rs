@@ -234,16 +234,28 @@ fn ring_points_self_intersect(ring: &[Coord<f64>]) -> bool {
         |a: &Line<f64>, b: &Line<f64>| a.start != b.end && a.end != b.start && a.intersects(b);
     if ring.len() <= SMALL_RING_SEGMENTS + 1 {
         // The sweep below tests exactly the pairs whose closed boxes overlap.
-        let segments = ring.windows(2).map(|w| Line::new(w[0], w[1]));
-        for (i, a) in segments.clone().enumerate() {
-            let (a_min_x, a_max_x) = (a.start.x.min(a.end.x), a.start.x.max(a.end.x));
-            let (a_min_y, a_max_y) = (a.start.y.min(a.end.y), a.start.y.max(a.end.y));
-            for b in segments.clone().skip(i + 1) {
-                if b.start.x.min(b.end.x) <= a_max_x
-                    && a_min_x <= b.start.x.max(b.end.x)
-                    && b.start.y.min(b.end.y) <= a_max_y
-                    && a_min_y <= b.start.y.max(b.end.y)
-                    && (hit(&a, &b) || hit(&b, &a))
+        let mut boxes = [[0.0; 4]; SMALL_RING_SEGMENTS];
+        let mut lines = [Line::new(Coord::zero(), Coord::zero()); SMALL_RING_SEGMENTS];
+        let segments = ring.len().saturating_sub(1);
+        for (i, w) in ring.windows(2).enumerate() {
+            let line = Line::new(w[0], w[1]);
+            lines[i] = line;
+            boxes[i] = [
+                line.start.x.min(line.end.x),
+                line.start.x.max(line.end.x),
+                line.start.y.min(line.end.y),
+                line.start.y.max(line.end.y),
+            ];
+        }
+        for i in 0..segments {
+            let [a_min_x, a_max_x, a_min_y, a_max_y] = boxes[i];
+            for j in i + 1..segments {
+                let [b_min_x, b_max_x, b_min_y, b_max_y] = boxes[j];
+                if (b_min_x <= a_max_x)
+                    & (a_min_x <= b_max_x)
+                    & (b_min_y <= a_max_y)
+                    & (a_min_y <= b_max_y)
+                    && (hit(&lines[i], &lines[j]) || hit(&lines[j], &lines[i]))
                 {
                     return true;
                 }
@@ -269,7 +281,9 @@ fn ring_points_self_intersect(ring: &[Coord<f64>]) -> bool {
             max_y: line.start.y.max(line.end.y),
         })
         .collect::<Vec<_>>();
-    segments.sort_by(|a, b| a.min_x.total_cmp(&b.min_x));
+    // Which of two segments with the same minimum x comes first makes no
+    // difference: the pair is tested either way, so no stable sort is needed.
+    segments.sort_unstable_by(|a, b| a.min_x.total_cmp(&b.min_x));
     for (i, a) in segments.iter().enumerate() {
         for b in &segments[i + 1..] {
             if b.min_x > a.max_x {
@@ -339,7 +353,9 @@ fn sweep_rings(
             }
         }
     }
-    segments.sort_by(|a, b| a.min_x.total_cmp(&b.min_x));
+    // Which of two segments with the same minimum x comes first makes no
+    // difference: the pair is tested either way, so no stable sort is needed.
+    segments.sort_unstable_by(|a, b| a.min_x.total_cmp(&b.min_x));
     let hit =
         |a: &Line<f64>, b: &Line<f64>| a.start != b.end && a.end != b.start && a.intersects(b);
     let mut touch = false;
