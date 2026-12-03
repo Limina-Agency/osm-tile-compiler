@@ -23,6 +23,7 @@ mod polygon_validity;
 pub(crate) mod profile;
 mod record_codec;
 mod render;
+mod render_dump;
 mod repair;
 mod sar;
 pub(crate) mod schema;
