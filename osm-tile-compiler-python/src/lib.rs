@@ -598,7 +598,7 @@ fn extract(
         if min_zoom.is_some() || max_zoom.is_some() {
             // Without `max_zoom`, up to whatever the source holds.
             let max = max_zoom.unwrap_or(ZoomRange::LIMIT);
-            request.zoom = Some(ZoomRange::new(min_zoom.unwrap_or(0).min(max), max)?);
+            request.zoom = Some(ZoomRange::new(min_zoom.unwrap_or(0), max)?);
         }
         Ok(())
     })();

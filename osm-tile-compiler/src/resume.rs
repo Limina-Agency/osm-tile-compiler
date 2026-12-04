@@ -53,7 +53,10 @@ const SORT_DIRECTORY: &str = "omt-tile-sort";
 /// Test hook: a process with this variable set to a checkpoint's name
 /// (`merged_extract`, `rendered`, `merge_pass`, `archive`,
 /// `levels`) aborts right after
-/// committing it, as a kill would end it: no destructor runs.
+/// committing it, as a kill would end it: no destructor runs. Only debug
+/// builds (the tests') read it, so that no release build of the library,
+/// such as one linked into an app, aborts on an environment variable.
+#[cfg(debug_assertions)]
 const ABORT_AFTER: &str = "OSM_TILE_COMPILER_TEST_ABORT_AFTER";
 
 /// The resumable scratch directory of a compile writing `output`, inside
@@ -414,11 +417,14 @@ impl Checkpoints {
         drop(file);
         fs::rename(&partial, &path).map_err(failed)?;
         sync_directory(&self.inner.directory);
+        #[cfg(debug_assertions)]
         if let Some(name) = name
             && std::env::var_os(ABORT_AFTER).is_some_and(|value| value == name)
         {
             std::process::abort();
         }
+        #[cfg(not(debug_assertions))]
+        let _ = name;
         Ok(())
     }
 
