@@ -504,8 +504,9 @@ fn find_changed_tiles(
     // eligible relation membership, whose size any such relation's change
     // moves, so a changed relation can reorder the routes of ways anywhere.
     let mut options = AreaOptions::default();
-    options.indexed_relations = Some(&crate::omt::profile_relation_tags_eligible);
-    options.ordered_relations = Some(&crate::omt::profile_route_relation);
+    options.indexed_relations =
+        Some(&crate::omt::profile_relation_tags_eligible::<osm_pbf_ingest::Tags>);
+    options.ordered_relations = Some(&crate::omt::profile_route_relation::<osm_pbf_ingest::Tags>);
     let area = pool
         .install(|| changed_area_with(base, changes, options))
         .map_err(CompileError::other)?;
