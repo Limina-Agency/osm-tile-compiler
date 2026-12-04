@@ -1,5 +1,6 @@
 //! `martin-config`: a Martin tile server config for archives.
-use super::{Command, option, print_json, value};
+use super::Command;
+use super::args::{option, print_json, value};
 use osm_tile_compiler::martin::{MartinConfigRequest, write_martin_config};
 use std::ffi::OsString;
 use std::path::PathBuf;
