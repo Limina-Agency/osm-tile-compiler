@@ -41,9 +41,9 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 
-# Experiment branch: osm-pbf-ingest's matching branch (random-access hint on
-# the mapped node store, the built-in splitter for sharded compiles, and
-# batched node lookups for the read stage). Drop this once those changes are
+# osm-pbf-ingest's matching merge branch (random-access hint on the mapped
+# node store, the built-in splitter for sharded compiles, batched node lookups
+# and relation filtering for the read stage). Drop this once those changes are
 # released.
 [patch.crates-io]
-osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", branch = "experiment/continent-scale-integration" }
+osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", branch = "chore/merge-continent-scale" }
