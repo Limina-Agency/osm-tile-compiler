@@ -1,10 +1,6 @@
 //! Native Rust port of the OpenMapTiles 3.16 profile pinned by Planetiler 0.10.2.
 //! This profile is experimental: see the parity ledger before treating output
 //! as interchangeable with Planetiler. No Java or external GIS process is used.
-#[cfg(test)]
-mod f64_arrangement;
-#[cfg(test)]
-mod f64_buffer;
 mod float_repair;
 mod ingest;
 pub(crate) use ingest::{profile_relation_tags_eligible, profile_route_relation};

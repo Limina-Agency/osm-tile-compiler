@@ -5,7 +5,8 @@
 //! require supplied context; `_junction_highway` carries the latter.
 use super::java_hashmap::{grouping_by_long_order, hash_set_long_order};
 use super::types::{
-    Feature, Source, SourceKind, TOP, Tags, add_names, parse_number, parse_profile_long,
+    EARTH_CIRCUMFERENCE, Feature, Source, SourceKind, TOP, Tags, add_names, parse_number,
+    parse_profile_long, set_str, tag_bool,
 };
 use geo_types::{Coord, Geometry};
 use serde_json::json;
@@ -27,14 +28,6 @@ fn without_construction(mut class: &str) -> &str {
         class = rest;
     }
     class
-}
-fn yes(value: &str) -> bool {
-    !matches!(value, "" | "0" | "false" | "no")
-}
-fn set(f: &mut Feature, key: &str, value: &str) {
-    if !value.is_empty() {
-        f.attrs.insert(key.into(), json!(value));
-    }
 }
 /// `layer` as Planetiler reads it everywhere: generated Tables call
 /// `SourceFeature.getLong` and `Imposm3Parsers.wayzorder` calls
@@ -70,7 +63,7 @@ fn world_length(source: &Source) -> f64 {
 // Pinned Transportation.TRUNK_Z0_UPGRADE_LENGTH compares normalized-world
 // source.length() with metersToPixelAtEquator(0, 500), a zoom-zero *pixel*
 // length. Preserve that 256x-unit mismatch for OMT compatibility.
-const TRUNK_Z0_UPGRADE_LENGTH: f64 = 500.0 / ((2.0 * std::f64::consts::PI * 6_378_137.0) / 256.0);
+const TRUNK_Z0_UPGRADE_LENGTH: f64 = 500.0 / (EARTH_CIRCUMFERENCE / 256.0);
 fn size_minzoom(world_length: f64, pixels: f64, min: u8, max: u8) -> u8 {
     let length = world_length * 256.0;
     (min..max)
@@ -78,11 +71,11 @@ fn size_minzoom(world_length: f64, pixels: f64, min: u8, max: u8) -> u8 {
         .unwrap_or(max)
 }
 fn brunnel(source: &Source) -> &'static str {
-    if yes(source.tag("bridge")) {
+    if tag_bool(source.tag("bridge")) {
         "bridge"
-    } else if yes(source.tag("tunnel")) {
+    } else if tag_bool(source.tag("tunnel")) {
         "tunnel"
-    } else if yes(source.tag("ford")) {
+    } else if tag_bool(source.tag("ford")) {
         "ford"
     } else {
         ""
@@ -287,12 +280,20 @@ fn zorder(source: &Source) -> i64 {
     let z = layer(source)
         .wrapping_mul(10)
         .wrapping_add(rank)
-        .wrapping_add(if yes(source.tag("bridge")) { 10 } else { 0 })
-        .wrapping_sub(if yes(source.tag("tunnel")) { 10 } else { 0 });
+        .wrapping_add(if tag_bool(source.tag("bridge")) {
+            10
+        } else {
+            0
+        })
+        .wrapping_sub(if tag_bool(source.tag("tunnel")) {
+            10
+        } else {
+            0
+        });
     if (-9999..=9999).contains(&z) { z } else { 0 }
 }
 fn structural(source: &Source, f: &mut Feature, brunnel_zoom: u8, layer_zoom: u8) {
-    set(f, "brunnel", brunnel(source));
+    set_str(f, "brunnel", brunnel(source));
     f.attr_minzoom.insert("brunnel".into(), brunnel_zoom);
     let l = layer(source);
     if l != 0 {
@@ -306,7 +307,7 @@ fn service(source: &Source, f: &mut Feature, min: u8) {
         s,
         "spur" | "yard" | "siding" | "crossover" | "driveway" | "alley" | "parking_aisle"
     ) {
-        set(f, "service", s);
+        set_str(f, "service", s);
         f.attr_minzoom.insert("service".into(), min);
     }
 }
@@ -399,7 +400,7 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
             if source.is_point() { 14 } else { 10 },
             TOP,
         );
-        set(
+        set_str(
             &mut f,
             "class",
             if listed!(
@@ -411,7 +412,7 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
                 aa
             },
         );
-        set(&mut f, "ref", source.tag("ref"));
+        set_str(&mut f, "ref", source.tag("ref"));
         if source.is_polygon() {
             f.min_size = 2.0;
         }
@@ -428,9 +429,9 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
             );
             f.buffer_pixels = 8.0;
             add_names(source, &mut f);
-            set(&mut f, "class", &class);
-            set(&mut f, "subclass", "junction");
-            set(&mut f, "ref", source.tag("ref"));
+            set_str(&mut f, "class", &class);
+            set_str(&mut f, "subclass", "junction");
+            set_str(&mut f, "ref", source.tag("ref"));
             if source.has("ref") {
                 f.attrs.insert(
                     "ref_length".into(),
@@ -451,7 +452,7 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
         let h = source.tag("highway");
         let m = source.tag("man_made");
         if (listed!(m, "bridge" | "pier")
-            || ((yes(source.tag("area")) || matches!(source.kind, SourceKind::Relation))
+            || ((tag_bool(source.tag("area")) || matches!(source.kind, SourceKind::Relation))
                 && layer(source) >= 0))
             && (listed!(
                 h,
@@ -468,9 +469,9 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
                 TOP,
             );
             f.buffer_pixels = 4.0;
-            set(&mut f, "class", &c);
+            set_str(&mut f, "class", &c);
             if c == "path" {
-                set(
+                set_str(
                     &mut f,
                     "subclass",
                     if source.has("public_transport") {
@@ -481,7 +482,7 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
                 );
             }
             if m == "bridge" {
-                set(&mut f, "brunnel", "bridge");
+                set_str(&mut f, "brunnel", "bridge");
             }
             let l = layer(source);
             if l != 0 {
@@ -530,7 +531,7 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
     ) || source.tag("public_transport") == "platform"
         || source.tag("man_made") == "pier"
         || listed!(source.tag("service"), "driveway" | "parking_aisle");
-    if !yes(source.tag("area"))
+    if !tag_bool(source.tag("area"))
         && highway_mapping
         && let Some(c) = class(
             h,
@@ -551,9 +552,9 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
         f.buffer_pixels = 4.0;
         f.min_size = 0.0;
         f.sort_key = zorder(source);
-        set(&mut f, "class", &c);
+        set_str(&mut f, "class", &c);
         if c == "path" {
-            set(
+            set_str(
                 &mut f,
                 "subclass",
                 if source.has("public_transport") {
@@ -567,7 +568,7 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
             && let Some((network, _)) =
                 network(r.get("network").unwrap_or(""), r.get("ref").unwrap_or(""))
         {
-            set(&mut f, "network", network);
+            set_str(&mut f, "network", network);
         }
         structural(source, &mut f, 4, 9);
         let length = world_length(source);
@@ -577,14 +578,14 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
             .insert("layer".into(), size_minzoom(length, 4.0, 9, 12));
         for key in ["bicycle", "foot", "horse", "mtb:scale"] {
             let dest = if key == "mtb:scale" { "mtb_scale" } else { key };
-            set(&mut f, dest, source.tag(key));
+            set_str(&mut f, dest, source.tag(key));
             f.attr_minzoom.insert(dest.into(), 9);
         }
         if listed!(source.tag("access"), "private" | "no") {
-            set(&mut f, "access", "no");
+            set_str(&mut f, "access", "no");
             f.attr_minzoom.insert("access".into(), 9);
         }
-        if yes(source.tag("toll")) {
+        if tag_bool(source.tag("toll")) {
             f.attrs.insert("toll".into(), json!(1));
             f.attr_minzoom.insert("toll".into(), 9);
         }
@@ -602,13 +603,13 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
             }
         }
         let link = h.ends_with("_link");
-        let ramp = yes(source.tag("ramp"));
+        let ramp = tag_bool(source.tag("ramp"));
         if link || ramp {
             f.attrs.insert("ramp".into(), json!(1));
             f.attr_minzoom
                 .insert("ramp".into(), if link { 9 } else { 12 });
         }
-        if yes(source.tag("expressway")) && h != "motorway" && !link && !ramp {
+        if tag_bool(source.tag("expressway")) && h != "motorway" && !link && !ramp {
             f.attrs.insert("expressway".into(), json!(1));
             f.attr_minzoom.insert("expressway".into(), 8);
         }
@@ -618,13 +619,13 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
             f.attrs.insert("oneway".into(), json!(oneway));
             f.attr_minzoom.insert("oneway".into(), 12);
         }
-        set(&mut f, "surface", surface(source));
+        set_str(&mut f, "surface", surface(source));
         f.attr_minzoom.insert("surface".into(), 12);
         if listed!(h, "footway" | "steps") {
             if let Some(value) = level(source) {
                 f.attrs.insert("level".into(), json!(value));
             }
-            if yes(source.tag("indoor")) {
+            if tag_bool(source.tag("indoor")) {
                 f.attrs.insert("indoor".into(), json!(1));
             }
         }
@@ -634,7 +635,7 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
         {
             let mut low = f.clone();
             low.max_zoom = 5;
-            set(&mut low, "class", &c.replace("trunk", "motorway"));
+            set_str(&mut low, "class", &c.replace("trunk", "motorway"));
             out.push(low);
             f.min_zoom = 6;
         }
@@ -682,7 +683,7 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
         f.buffer_pixels = 4.0;
         f.min_size = 0.0;
         f.sort_key = zorder(source);
-        set(
+        set_str(
             &mut f,
             "class",
             if listed!(rail, "rail" | "narrow_gauge" | "preserved" | "funicular") {
@@ -691,10 +692,10 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
                 "transit"
             },
         );
-        set(&mut f, "subclass", rail);
+        set_str(&mut f, "subclass", rail);
         service(source, &mut f, 0);
         structural(source, &mut f, 10, 9);
-        if yes(source.tag("ramp")) {
+        if tag_bool(source.tag("ramp")) {
             f.attrs.insert("ramp".into(), json!(1));
         }
         out.push(f);
@@ -723,9 +724,9 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
         f.buffer_pixels = 4.0;
         f.min_size = 0.0;
         f.sort_key = zorder(source);
-        set(&mut f, "class", if ferry { "ferry" } else { "aerialway" });
+        set_str(&mut f, "class", if ferry { "ferry" } else { "aerialway" });
         if !ferry {
-            set(&mut f, "subclass", aerial);
+            set_str(&mut f, "subclass", aerial);
             let d = direction(source);
             if d != 0 {
                 f.attrs.insert("oneway".into(), json!(d));
@@ -733,7 +734,7 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
         }
         structural(source, &mut f, 0, 0);
         service(source, &mut f, 0);
-        if yes(source.tag("ramp")) {
+        if tag_bool(source.tag("ramp")) {
             f.attrs.insert("ramp".into(), json!(1));
         }
         if ferry {
@@ -757,9 +758,9 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
             f.buffer_pixels = 8.0;
             f.min_size = 0.0;
             add_names(source, &mut f);
-            set(&mut f, "class", if ferry { "ferry" } else { "aerialway" });
+            set_str(&mut f, "class", if ferry { "ferry" } else { "aerialway" });
             if !ferry {
-                set(&mut f, "subclass", aerial);
+                set_str(&mut f, "subclass", aerial);
             }
             out.push(f);
         }
@@ -801,12 +802,12 @@ fn road_name(
     f.min_size = 0.0;
     f.sort_key = zorder(source);
     add_names(source, &mut f);
-    set(&mut f, "class", class);
-    set(&mut f, "ref", reference);
+    set_str(&mut f, "class", class);
+    set_str(&mut f, "ref", reference);
     if !reference.is_empty() {
         f.attrs
             .insert("ref_length".into(), json!(reference.chars().count()));
-        set(
+        set_str(
             &mut f,
             "network",
             first
@@ -816,7 +817,7 @@ fn road_name(
         );
     }
     if class == "path" {
-        set(&mut f, "subclass", source.tag("highway"));
+        set_str(&mut f, "subclass", source.tag("highway"));
     }
     // Pinned TransportationName deduplicates route display fields even when
     // distinct relation memberships differ in other tags. The unique-route
@@ -835,7 +836,7 @@ fn road_name(
         }
         for key in ["network", "ref", "name", "colour"] {
             if let Some(v) = r.get(key).filter(|v| !v.is_empty()) {
-                set(&mut f, &format!("route_{}_{}", seen_routes.len(), key), v);
+                set_str(&mut f, &format!("route_{}_{}", seen_routes.len(), key), v);
             }
         }
     }
@@ -852,7 +853,7 @@ fn road_name(
                 f.attr_minzoom.insert(key.into(), 12);
             }
         }
-        if yes(source.tag("indoor")) {
+        if tag_bool(source.tag("indoor")) {
             f.attrs.insert("indoor".into(), json!(1));
             f.attr_minzoom.insert("indoor".into(), 12);
         }
@@ -869,7 +870,7 @@ fn road_name(
         let mut low = f.clone();
         low.min_zoom = z;
         low.max_zoom = z;
-        low.buffer_pixels = meters / 40_075_016.685_578_49 * 256.0 * 2_f64.powi(z as i32);
+        low.buffer_pixels = meters / EARTH_CIRCUMFERENCE * 256.0 * 2_f64.powi(z as i32);
         out.push(low);
     }
     f.min_zoom = f.min_zoom.max(12);
@@ -877,8 +878,8 @@ fn road_name(
 }
 
 fn disputed(tags: &Tags) -> bool {
-    tags.get("disputed").is_some_and(yes)
-        || tags.get("dispute").is_some_and(yes)
+    tags.get("disputed").is_some_and(tag_bool)
+        || tags.get("dispute").is_some_and(tag_bool)
         || tags.get("border_status").is_some_and(|v| v == "dispute")
         || tags.contains_key("disputed_by")
         || tags.contains_key("claimed_by")
@@ -936,7 +937,7 @@ fn boundary(source: &Source, out: &mut Vec<Feature>, contribution: &mut Contribu
         let mut f =
             Feature::new_original_geometry(source, "boundary", source.geometry.clone(), 4, TOP);
         f.buffer_pixels = 4.0;
-        set(&mut f, "class", "aboriginal_lands");
+        set_str(&mut f, "class", "aboriginal_lands");
         add_names(source, &mut f);
         // setMinPixelSizeBelowZoom(13, 4): from z14 the default size.
         let mut low = f.clone();
@@ -992,7 +993,7 @@ fn boundary(source: &Source, out: &mut Vec<Feature>, contribution: &mut Contribu
     }
     let deferred_country_border = !regions.is_empty();
     let d = disputed(&source.tags) || rels.iter().any(|r| disputed(r));
-    let maritime = yes(source.tag("maritime"))
+    let maritime = tag_bool(source.tag("maritime"))
         || source.tag("natural") == "coastline"
         || source.tag("boundary_type") == "maritime";
     let min = if maritime && level == 2 {
@@ -1028,10 +1029,10 @@ fn boundary(source: &Source, out: &mut Vec<Feature>, contribution: &mut Contribu
             .or_else(|| way_disputed.then(|| source.tags.get(key)).flatten())
     };
     if let Some(claimed_by) = disputed_value("claimed_by") {
-        set(&mut f, "claimed_by", claimed_by);
+        set_str(&mut f, "claimed_by", claimed_by);
     }
     if let Some(name) = disputed_value("name") {
-        set(&mut f, "disputed_name", &edit_name(name));
+        set_str(&mut f, "disputed_name", &edit_name(name));
     }
     if !deferred_country_border {
         out.push(f);
@@ -1088,7 +1089,7 @@ fn relation_level(rel: &Tags) -> i64 {
 }
 
 /// Ten meters at the equator in world units, as Boundary.COUNTRY_TEST_OFFSET.
-const COUNTRY_TEST_OFFSET: f64 = 10.0 / (2.0 * std::f64::consts::PI * 6_378_137.0);
+const COUNTRY_TEST_OFFSET: f64 = 10.0 / EARTH_CIRCUMFERENCE;
 
 /// A country border way held back until every OSM source has supplied the
 /// country outlines.
@@ -1670,7 +1671,7 @@ mod tests {
                 .into(),
             ],
         };
-        assert!(world_length(&source) > 500.0 / 40_075_016.685_578_49);
+        assert!(world_length(&source) > 500.0 / EARTH_CIRCUMFERENCE);
         assert!(world_length(&source) < TRUNK_Z0_UPGRADE_LENGTH);
         let mut output = Vec::new();
         process(&source, &mut output);
@@ -1926,8 +1927,8 @@ mod tests {
         assert_eq!(zorder(&source), 27);
         source.tags.insert("layer".into(), "-1;0".into());
         assert_eq!(zorder(&source), 7);
-        assert!(!yes("no"));
-        assert!(yes("building_passage"));
+        assert!(!tag_bool("no"));
+        assert!(tag_bool("building_passage"));
     }
     fn area(id: u64, tags: &[(&str, &str)]) -> Source {
         Source {

@@ -1,4 +1,4 @@
-//! Profile data model. OSM rules live in the profile, not Tactical role enums.
+//! Profile data model: the source features a profile reads and the features it makes.
 use geo_types::{Coord, Geometry, MultiLineString};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -402,6 +402,22 @@ impl Source {
 /// zoom 14 archive gets exactly what it got when this was 14.
 pub const TOP: u8 = crate::ZoomRange::LIMIT;
 
+/// A tag read as a boolean the way Planetiler's `getBoolean` does (Imposm3's
+/// `Parse.bool`): every nonempty value except `0`, `false` and `no` is true.
+pub fn tag_bool(value: &str) -> bool {
+    !matches!(value, "" | "0" | "false" | "no")
+}
+
+/// Sets the string attribute `key` to `value` unless `value` is empty.
+pub fn set_str(f: &mut Feature, key: &str, value: &str) {
+    if !value.is_empty() {
+        f.attrs.insert(key.into(), serde_json::json!(value));
+    }
+}
+
+/// The equator's length in Web Mercator meters, 2π × 6 378 137.
+pub const EARTH_CIRCUMFERENCE: f64 = 40_075_016.685_578_49;
+
 #[derive(Debug, Clone)]
 pub struct Feature {
     pub id: u64,
@@ -428,7 +444,6 @@ pub struct Feature {
     pub grid_limit: usize,
     pub grid_max_zoom: u8,
     pub grid_limits_by_zoom: Vec<(u8, usize)>,
-    pub grid_size_by_zoom: Vec<(u8, f64)>,
     pub rank: bool,
 }
 impl Feature {
@@ -495,7 +510,6 @@ impl Feature {
             grid_limit: 0,
             grid_max_zoom: 14,
             grid_limits_by_zoom: vec![],
-            grid_size_by_zoom: vec![],
             rank: false,
         }
     }

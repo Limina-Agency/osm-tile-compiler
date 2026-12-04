@@ -876,6 +876,13 @@ fn number<T: std::str::FromStr>(arg: &OsString, flag: &str) -> Result<T, String>
         .map_err(|_| format!("{flag} expects a number, got '{text}'"))
 }
 
+/// Prints `value` as pretty JSON on stdout, for the commands' `--json`.
+fn print_json(value: &impl serde::Serialize) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    println!("{json}");
+    Ok(())
+}
+
 /// `--bounds W S E N`.
 fn parse_bounds<'a>(
     args: &mut impl Iterator<Item = &'a OsString>,
@@ -2465,8 +2472,7 @@ fn compile(args: CompileArgs) -> Result<(), String> {
         ));
     }
     if args.json {
-        let json = serde_json::to_string_pretty(result).map_err(|e| e.to_string())?;
-        println!("{json}");
+        print_json(result)?;
     }
     Ok(())
 }
@@ -2585,8 +2591,7 @@ fn compile_request(args: RequestArgs) -> Result<(), String> {
     .map_err(|e| format!("Failed to write the manifest {}: {e}", manifest.display()))?;
     status.line(&format!("Wrote {}", manifest.display()));
     if args.json {
-        let json = serde_json::to_string_pretty(&output.result).map_err(|e| e.to_string())?;
-        println!("{json}");
+        print_json(&output.result)?;
     }
     Ok(())
 }
@@ -2606,10 +2611,7 @@ fn update(args: UpdateArgs) -> Result<(), String> {
     let mut status = Status::new();
     let report = run_update(&request, &mut status)?;
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
+        print_json(&report)?;
     }
     Ok(())
 }
@@ -2698,10 +2700,7 @@ fn run_update(request: &UpdateRequest, status: &mut Status) -> Result<UpdateRepo
 fn inspect(path: &Path, json: bool) -> Result<(), String> {
     let report = osm_tile_compiler::archive::inspect(path)?;
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
+        print_json(&report)?;
         return Ok(());
     }
     print!("{}", describe(path, &report));
@@ -2711,10 +2710,7 @@ fn inspect(path: &Path, json: bool) -> Result<(), String> {
 fn verify(path: &Path, json: bool) -> Result<(), String> {
     let report = osm_tile_compiler::archive::inspect(path)?;
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
+        print_json(&report)?;
     }
     if report.problem_count == 0 {
         if !json {
@@ -2778,10 +2774,7 @@ fn extract(args: ExtractArgs) -> Result<(), String> {
     }
     let report = archive::extract(&request, interrupt::requested)?;
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
+        print_json(&report)?;
     } else {
         let [west, south, east, north] = report.bounds;
         eprintln!(
@@ -2836,10 +2829,7 @@ fn diff(args: DeltaArgs) -> Result<(), String> {
     let _partial = interrupt::remove_on_exit(archive::partial_path(&args.output));
     let report = archive::diff_with(&args.base, &args.other, &args.output, &options)?;
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
+        print_json(&report)?;
     } else {
         eprintln!(
             "Wrote {}: {}{}",
@@ -2870,10 +2860,7 @@ fn apply(args: DeltaArgs) -> Result<(), String> {
         archive::apply_trusted(&args.base, &args.other, &args.output, &args.trusted)?
     };
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
+        print_json(&report)?;
     } else {
         eprintln!(
             "Wrote {} (SHA-256 {}): {}{}{}",
@@ -2914,10 +2901,7 @@ fn sign(file: &Path, key: &Path, json: bool) -> Result<(), String> {
         )
     };
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&checked).map_err(|e| e.to_string())?
-        );
+        print_json(&checked)?;
     } else {
         eprintln!(
             "Signed {} with {}: {} now holds {} signature{}",

@@ -3449,7 +3449,9 @@ fn overlay_buffer_union_unbuffer(
 }
 
 fn line_merge_policy(layer: &str, zoom: u8, attrs: &AttrMap) -> Option<(f64, f64)> {
-    let pixels = |meters: f64| meters / 40_075_016.685_578_49 * 256. * 2_f64.powi(i32::from(zoom));
+    let pixels = |meters: f64| {
+        meters / super::types::EARTH_CIRCUMFERENCE * 256. * 2_f64.powi(i32::from(zoom))
+    };
     match layer {
         "waterway" if (6..=11).contains(&zoom) => Some((
             if zoom <= 8 {
@@ -3708,64 +3710,6 @@ fn remove_detail_outside(points: &[TilePoint], min: f64, max: f64) -> Vec<Vec<Ti
         result.push(current);
     }
     result
-}
-
-#[allow(dead_code)]
-fn clip_path(points: &[TilePoint], min: f64, max: f64) -> Vec<Vec<TilePoint>> {
-    let mut output = vec![];
-    let mut current = vec![];
-    for pair in points.windows(2) {
-        let (x, y) = (f64::from(pair[0].x), f64::from(pair[0].y));
-        let (dx, dy) = (f64::from(pair[1].x) - x, f64::from(pair[1].y) - y);
-        let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
-        let mut keep = true;
-        for (p, q) in [(-dx, x - min), (dx, max - x), (-dy, y - min), (dy, max - y)] {
-            if p == 0. {
-                if q < 0. {
-                    keep = false;
-                    break;
-                }
-            } else {
-                let t = q / p;
-                if p < 0. {
-                    lo = lo.max(t);
-                } else {
-                    hi = hi.min(t);
-                }
-                if lo > hi {
-                    keep = false;
-                    break;
-                }
-            }
-        }
-        if !keep {
-            if current.len() > 1 {
-                output.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-            continue;
-        }
-        let a = TilePoint::new((x + lo * dx).round() as i32, (y + lo * dy).round() as i32);
-        let b = TilePoint::new((x + hi * dx).round() as i32, (y + hi * dy).round() as i32);
-        if current.last().is_some_and(|v| *v != a) {
-            if current.len() > 1 {
-                output.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-        }
-        if current.is_empty() {
-            current.push(a);
-        }
-        if current.last() != Some(&b) {
-            current.push(b);
-        }
-    }
-    if current.len() > 1 {
-        output.push(current);
-    }
-    output
 }
 
 fn to_polygons(groups: &[TileRingGroup]) -> MultiPolygon<f64> {

@@ -19,6 +19,12 @@ cargo fmt --all --check
 step "clippy"
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
+# The features the default build leaves out (benchmark-profiling, fuzzing),
+# and the library as apps link it, without default features.
+step "clippy (all features, no default features)"
+cargo clippy -p osm-tile-compiler --all-features --all-targets --locked -- -D warnings
+cargo clippy -p osm-tile-compiler --no-default-features --lib --locked -- -D warnings
+
 step "tests"
 cargo test --workspace --locked
 
