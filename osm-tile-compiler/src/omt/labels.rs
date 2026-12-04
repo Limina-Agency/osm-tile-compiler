@@ -409,7 +409,7 @@ impl State {
                     feature.sort_key = place_order(
                         Some(rank),
                         source.tag("place"),
-                        source.tag("population").parse().unwrap_or(0),
+                        parse_profile_long(source.tag("population")).unwrap_or(0),
                         source.tag("name"),
                     );
                     feature.grid_limits_by_zoom.clear();
@@ -708,7 +708,7 @@ fn place(source: &Source, out: &mut Vec<Feature>) {
                 f.sort_key = place_order(
                     None,
                     kind,
-                    source.tag("population").parse().unwrap_or(0),
+                    parse_profile_long(source.tag("population")).unwrap_or(0),
                     source.tag("name"),
                 );
                 f.grid_size = 128.0;

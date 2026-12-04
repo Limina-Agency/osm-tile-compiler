@@ -105,7 +105,7 @@ fn read_stage_relation(tags: &TagsRef<'_>) -> bool {
     ) || profile_relation_tags_eligible(tags)
 }
 
-fn java_parse_round_int(value: &str) -> Option<i32> {
+pub(super) fn java_parse_round_int(value: &str) -> Option<i32> {
     // Parse.parseRoundInt uses ^(-?[\\d.]+)(\\D|$), Float.parseFloat,
     // and Math.round. The greedy capture is parsed once; malformed decimals
     // are not rescued by trying a shorter prefix.
