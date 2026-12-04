@@ -2,13 +2,11 @@
 //! commit 91516fdf477915b1a985015811049b9b96c7f87e (BSD-3-Clause).
 //! See the upstream license and policy attribution in the OMT module.
 
-use super::types::{Feature, Source, SourceKind, TOP, add_names};
+use super::types::{EARTH_CIRCUMFERENCE, Feature, Source, SourceKind, TOP, add_names, tag_bool};
 use geo::{Area, BooleanOps, BoundingRect, Distance, Euclidean, MapCoords};
 use geo_types::{Coord, Geometry, LineString, MultiLineString, MultiPolygon, Rect};
 use serde_json::json;
 use std::collections::BTreeMap;
-
-const WORLD_METERS: f64 = 40_075_016.685_578_49;
 
 #[derive(Default)]
 pub struct State {
@@ -83,14 +81,10 @@ fn world_length(geometry: &Geometry<f64>) -> f64 {
         .sum()
 }
 
-fn truth(value: &str) -> bool {
-    !matches!(value, "" | "false" | "no" | "0")
-}
-
 fn brunnel(source: &Source, feature: &mut Feature) {
-    let value = if truth(source.tag("bridge")) {
+    let value = if tag_bool(source.tag("bridge")) {
         "bridge"
-    } else if truth(source.tag("tunnel")) {
+    } else if tag_bool(source.tag("tunnel")) {
         "tunnel"
     } else {
         return;
@@ -149,7 +143,7 @@ pub fn merge_min_length_pixels(zoom: u8) -> Option<f64> {
         11 => 1_000.,
         _ => return None,
     };
-    Some(meters / WORLD_METERS * 256. * 2_f64.powi(i32::from(zoom)))
+    Some(meters / EARTH_CIRCUMFERENCE * 256. * 2_f64.powi(i32::from(zoom)))
 }
 
 impl State {
@@ -200,33 +194,43 @@ impl State {
             } else {
                 13
             };
+            // The attributes are the same at every zoom; only the zooms and
+            // the size thresholds differ.
+            let mut template = Feature::new_original_geometry(
+                source,
+                "waterway",
+                source.geometry.clone(),
+                min,
+                min,
+            );
+            template
+                .attrs
+                .insert("class".into(), json!(source.tag("waterway")));
+            add_names(source, &mut template);
+            brunnel(source, &mut template);
+            template.attrs.insert(
+                "intermittent".into(),
+                json!(u8::from(tag_bool(source.tag("intermittent")))),
+            );
+            template.attr_minzoom.insert("intermittent".into(), 12);
             // Split zooms with overrides so the encoder applies the exact source policy.
-            for zoom in min..=14 {
-                let mut f = Feature::new_original_geometry(
-                    source,
-                    "waterway",
-                    source.geometry.clone(),
-                    zoom,
-                    // z14 has no override, so it stands for every zoom above.
-                    if zoom == 14 { TOP } else { zoom },
-                );
-                f.attrs
-                    .insert("class".into(), json!(source.tag("waterway")));
-                add_names(source, &mut f);
-                brunnel(source, &mut f);
-                f.attrs.insert(
-                    "intermittent".into(),
-                    json!(u8::from(truth(source.tag("intermittent")))),
-                );
-                f.attr_minzoom.insert("intermittent".into(), 12);
+            let zoomed = |mut f: Feature, zoom: u8| {
+                f.min_zoom = zoom;
+                // z14 has no override, so it stands for every zoom above.
+                f.max_zoom = if zoom == 14 { TOP } else { zoom };
                 if zoom <= 11 {
                     f.min_size = 0.;
                 }
                 if let Some(buffer) = merge_min_length_pixels(zoom) {
                     f.buffer_pixels = buffer;
                 }
-                output.push(f);
+                f
+            };
+            // `min` is at most 13; z14 takes the template itself.
+            for zoom in min..14 {
+                output.push(zoomed(template.clone(), zoom));
             }
+            output.push(zoomed(template, 14));
         }
         if source.is_point()
             && !source.tag("name").trim().is_empty()
@@ -244,7 +248,7 @@ impl State {
             f.attrs.insert("id".into(), json!(source.osm_id));
             f.attrs.insert(
                 "intermittent".into(),
-                json!(u8::from(truth(source.tag("intermittent")))),
+                json!(u8::from(tag_bool(source.tag("intermittent")))),
             );
             brunnel(source, &mut f);
             let mut high = f.clone();
@@ -386,7 +390,7 @@ impl State {
         // cloning/projection until one qualifies, then reuse its length.
         let mut geometry = None;
         for relation in &source.relations {
-            let tag = |key: &str| relation.get(key).map(String::as_str).unwrap_or("");
+            let tag = |key: &str| relation.get(key).unwrap_or("");
             if tag("waterway") != "river"
                 || tag("name").is_empty()
                 || !matches!(tag("_role"), "" | "main_stream")
@@ -437,7 +441,7 @@ impl State {
             });
         let rank = candidate
             .filter(|(g, _)| {
-                Euclidean.distance(g, &world(&source.geometry)) <= 50_000. / WORLD_METERS
+                Euclidean.distance(g, &world(&source.geometry)) <= 50_000. / EARTH_CIRCUMFERENCE
             })
             .map(|(_, r)| *r)
             .or_else(|| source.tag("rank").parse().ok());
@@ -464,7 +468,7 @@ impl State {
         f.attrs.insert("class".into(), json!(class));
         f.attrs.insert(
             "intermittent".into(),
-            json!(u8::from(truth(source.tag("intermittent")))),
+            json!(u8::from(tag_bool(source.tag("intermittent")))),
         );
         output.push(f);
     }
@@ -488,7 +492,7 @@ impl State {
             f.attrs.insert("class".into(), json!(class));
             f.attrs.insert(
                 "intermittent".into(),
-                json!(u8::from(truth(source.tag("intermittent")))),
+                json!(u8::from(tag_bool(source.tag("intermittent")))),
             );
             f
         };
@@ -642,9 +646,9 @@ mod tests {
     }
     #[test]
     fn water_filters_and_class_precedence() {
-        assert!(truth("building_passage"));
-        assert!(truth("viaduct"));
-        assert!(!truth("no"));
+        assert!(tag_bool("building_passage"));
+        assert!(tag_bool("viaduct"));
+        assert!(!tag_bool("no"));
         let s = source(
             &[
                 ("natural", "water"),

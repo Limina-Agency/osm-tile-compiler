@@ -80,12 +80,24 @@ fn bounds(geometry: &WorldGeometry) -> Option<(f64, f64, f64, f64)> {
     }
 }
 
+/// `v.floor() as i32`, saturating included, without calling `floor`, which
+/// the baseline x86-64 target has no instruction for.
+#[inline]
+fn floor_i32(v: f64) -> i32 {
+    let truncated = v as i32;
+    if f64::from(truncated) > v {
+        truncated.saturating_sub(1)
+    } else {
+        truncated
+    }
+}
+
 fn tile_point(p: WorldPoint, x: i32, y: i32, scale_exp: u8) -> TilePoint {
     let extent = 4096.0 * (1u32 << scale_exp) as f64;
     // Java Math.round rounds a negative tie toward positive infinity.
     TilePoint::new(
-        ((p.x - x as f64) * extent + 0.5).floor() as i32,
-        ((p.y - y as f64) * extent + 0.5).floor() as i32,
+        floor_i32((p.x - x as f64) * extent + 0.5),
+        floor_i32((p.y - y as f64) * extent + 0.5),
     )
 }
 fn ring_area(r: &[WorldPoint]) -> f64 {
@@ -140,10 +152,28 @@ fn tile_polygons(groups: Vec<WorldRingGroup>, x: i32, y: i32) -> Option<TileGeom
     (!groups.is_empty()).then_some(TileGeometry::Polygon(groups))
 }
 
+/// Whether a polygon with this exterior and no holes is valid, given at
+/// least four points.
 fn simple_ring_valid(points: &[WorldPoint]) -> bool {
-    let line = geo_types::LineString::from(points.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>());
-    points.len() >= 4
-        && super::polygon_validity::polygon_valid(&geo_types::Polygon::new(line, vec![]))
+    points.len() >= 4 && closed_shell_valid(points.iter().map(|p| (p.x, p.y)))
+}
+
+/// `simple_ring_valid` of the snapped points as floats.
+fn snapped_ring_valid(points: &[TilePoint]) -> bool {
+    points.len() >= 4 && closed_shell_valid(points.iter().map(|p| (p.x as f64, p.y as f64)))
+}
+
+/// `polygon_valid` of the polygon `Polygon::new` builds from this exterior,
+/// which it closes.
+fn closed_shell_valid(points: impl ExactSizeIterator<Item = (f64, f64)>) -> bool {
+    let mut ring = Vec::with_capacity(points.len() + 1);
+    ring.extend(points.map(|(x, y)| geo_types::Coord { x, y }));
+    if let Some(&first) = ring.first()
+        && ring.last() != Some(&first)
+    {
+        ring.push(first);
+    }
+    super::polygon_validity::shell_valid(&ring)
 }
 
 // Pinned snapAndFixPolygon retains stripe-clipped, pointwise-rounded
@@ -287,10 +317,23 @@ pub(super) fn snap_float_polygon_groups(float_groups: Vec<WorldRingGroup>) -> Op
 // to one shell whose clipped, snapped result is valid. Like upstream,
 // input crossings outside this tile do not require repairing the whole ring.
 fn clip_stripe(points: &[WorldPoint], lower: f64, upper: f64, vertical: bool) -> Vec<WorldPoint> {
+    clip_stripe_mapped(points, |p| p, lower, upper, vertical)
+}
+
+/// `clip_stripe` of the points `map` gives for `points`, without collecting
+/// them first.
+#[inline]
+fn clip_stripe_mapped(
+    points: &[WorldPoint],
+    map: impl Fn(WorldPoint) -> WorldPoint,
+    lower: f64,
+    upper: f64,
+    vertical: bool,
+) -> Vec<WorldPoint> {
     let axis = |p: WorldPoint| if vertical { p.x } else { p.y };
     let mut out = Vec::new();
     for edge in points.windows(2) {
-        let (a, b) = (edge[0], edge[1]);
+        let (a, b) = (map(edge[0]), map(edge[1]));
         let (av, bv) = (axis(a), axis(b));
         let intersection = |boundary| {
             let t = (boundary - av) / (bv - av);
@@ -318,7 +361,7 @@ fn clip_stripe(points: &[WorldPoint], lower: f64, upper: f64, vertical: bool) ->
             out.push(intersection(upper));
         }
     }
-    if let Some(last) = points.last().copied()
+    if let Some(last) = points.last().copied().map(map)
         && axis(last) >= lower
         && axis(last) <= upper
     {
@@ -348,11 +391,8 @@ struct ColumnGroup {
 }
 
 fn column_ring(ring: &[WorldPoint], min_x: f64, max_x: f64, x: i32) -> ColumnRing {
-    let local = ring
-        .iter()
-        .map(|p| WorldPoint::new(p.x - x as f64, p.y))
-        .collect::<Vec<_>>();
-    let points = clip_stripe(&local, min_x - x as f64, max_x - x as f64, true);
+    let local = |p: WorldPoint| WorldPoint::new(p.x - x as f64, p.y);
+    let points = clip_stripe_mapped(ring, local, min_x - x as f64, max_x - x as f64, true);
     let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
     for p in &points {
         if p.y.is_nan() {
@@ -573,21 +613,17 @@ fn clip_valid_shell(ring: &ColumnRing, rect: WorldRect, y: i32) -> Option<Option
         .iter()
         .map(|p| {
             TilePoint::new(
-                (p.x * 4096. + 0.5).floor() as i32,
-                ((p.y - y as f64) * 4096. + 0.5).floor() as i32,
+                floor_i32(p.x * 4096. + 0.5),
+                floor_i32((p.y - y as f64) * 4096. + 0.5),
             )
         })
         .collect::<Vec<_>>();
     snapped.dedup();
-    let check = snapped
-        .iter()
-        .map(|p| WorldPoint::new(p.x as f64, p.y as f64))
-        .collect::<Vec<_>>();
     let area = snapped
         .windows(2)
         .map(|p| p[0].x as i64 * p[1].y as i64 - p[1].x as i64 * p[0].y as i64)
         .sum::<i64>();
-    if !simple_ring_valid(&check) || area == 0 {
+    if area == 0 || !snapped_ring_valid(&snapped) {
         if clipped.is_empty() {
             return None;
         }
@@ -768,29 +804,43 @@ fn feature_unit_geometry(feature: &Feature) -> Option<WorldGeometry> {
             point.x, point.y,
         )]));
     }
-    let world = if feature.osm_outline_projection {
-        super::interior_point::projected_osm(&feature.geometry)
+    // External inputs use GeoUtils' floating projection, including its
+    // finite polar clamp. They must not pass through the OSM node store.
+    let project = if feature.osm_outline_projection {
+        super::interior_point::project_osm
     } else {
-        // External inputs use GeoUtils' floating projection, including its
-        // finite polar clamp. They must not pass through the OSM node store.
-        super::interior_point::projected(&feature.geometry)
+        super::interior_point::project
     };
-    let ring =
-        |r: &geo_types::LineString<f64>| r.0.iter().map(|p| WorldPoint::new(p.x, p.y)).collect();
+    // Projected straight into world points: the same coordinates as mapping
+    // the geometry (`projected_osm`, `projected`) and copying them out.
+    let point = |c: geo_types::Coord<f64>| {
+        let p = project(c);
+        WorldPoint::new(p.x, p.y)
+    };
+    let line = |r: &geo_types::LineString<f64>| r.0.iter().map(|&c| point(c)).collect::<Vec<_>>();
+    // Mapping a polygon rebuilds it with `Polygon::new`, which closes a ring
+    // whose projected ends differ.
+    let ring = |r: &geo_types::LineString<f64>| {
+        let mut ring = line(r);
+        if let Some(&first) = ring.first()
+            && ring.last() != Some(&first)
+        {
+            ring.push(first);
+        }
+        ring
+    };
     let polygon = |p: &geo_types::Polygon<f64>| WorldRingGroup {
         exterior: ring(p.exterior()),
         holes: p.interiors().iter().map(ring).collect(),
     };
-    match &world {
-        geo_types::Geometry::Point(p) => {
-            Some(WorldGeometry::Point(vec![WorldPoint::new(p.x(), p.y())]))
-        }
+    match &feature.geometry {
+        geo_types::Geometry::Point(p) => Some(WorldGeometry::Point(vec![point(p.0)])),
         geo_types::Geometry::MultiPoint(p) => Some(WorldGeometry::Point(
-            p.0.iter().map(|p| WorldPoint::new(p.x(), p.y())).collect(),
+            p.0.iter().map(|p| point(p.0)).collect(),
         )),
-        geo_types::Geometry::LineString(line) => Some(WorldGeometry::Line(vec![ring(line)])),
+        geo_types::Geometry::LineString(l) => Some(WorldGeometry::Line(vec![line(l)])),
         geo_types::Geometry::MultiLineString(lines) => {
-            Some(WorldGeometry::Line(lines.0.iter().map(ring).collect()))
+            Some(WorldGeometry::Line(lines.0.iter().map(line).collect()))
         }
         geo_types::Geometry::Polygon(p) => Some(WorldGeometry::Polygon(vec![polygon(p)])),
         geo_types::Geometry::MultiPolygon(p) => {
@@ -994,7 +1044,10 @@ pub(super) fn emit_records(
     let unit_geometry = std::cell::OnceCell::new();
     let unit_source = std::cell::OnceCell::new();
     let all_attrs = std::cell::OnceCell::new();
-    let university_min_size = feature.attrs.contains_key("__university_min_size");
+    // Only consulted with a min-size source geometry, so the attribute is
+    // looked up only then.
+    let university_min_size = feature.min_size_source_geometry.is_some()
+        && feature.attrs.contains_key("__university_min_size");
     for z in feature.min_zoom.max(minzoom)..=feature.max_zoom.min(maxzoom) {
         let size = if z == maxzoom {
             feature.min_size_at_max_zoom
@@ -1116,8 +1169,7 @@ pub(super) fn emit_records(
         let Some((left, right, top, bottom)) = bounds(&world) else {
             continue;
         };
-        let nw = lng_lat_to_world(region.bounds.west, region.bounds.north, z);
-        let se = lng_lat_to_world(region.bounds.east, region.bounds.south, z);
+        let (north_row, south_row) = region.tile_rows(z);
         let max = (1_i32 << z) - 1;
         let slice_buffer = if matches!(&world, WorldGeometry::Point(_)) {
             buffer + POINT_NEIGHBOR_BUFFER_EPS
@@ -1132,21 +1184,15 @@ pub(super) fn emit_records(
             .bounds
             .tile_columns(z)
             .flat_map(|(first, last)| first.max(minx)..=last.min(maxx));
-        let miny = ((top - slice_buffer).floor() as i32)
-            .max(nw.y.floor() as i32)
-            .max(0);
+        let miny = ((top - slice_buffer).floor() as i32).max(north_row).max(0);
         let maxy = ((bottom + slice_buffer).floor() as i32)
-            .min(se.y.floor() as i32)
+            .min(south_row)
             .min(max);
         let mut attributes = attrs(all_attrs.get_or_init(|| feature_attrs(&feature)), z);
         if attributes.contains_key("_numpoints") {
             attributes.insert("_numpoints".into(), AttrValue::Int(num_points as i64));
         }
-        let grid_size = feature
-            .grid_size_by_zoom
-            .iter()
-            .find(|(upper, _)| z <= *upper)
-            .map_or(feature.grid_size, |(_, v)| *v);
+        let grid_size = feature.grid_size;
         let grid_limit = feature
             .grid_limits_by_zoom
             .iter()
@@ -1296,6 +1342,44 @@ pub(super) fn emit_records(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn floor_i32_matches_floor_cast() {
+        let mut values = vec![
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            1.0,
+            -1.0,
+            2147483647.0,
+            2147483647.5,
+            2147483648.0,
+            -2147483648.0,
+            -2147483648.5,
+            -2147483649.0,
+            1e300,
+            -1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            4095.999999999999,
+            -4095.999999999999,
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for _ in 0..100_000 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = state;
+            values.push(f64::from_bits(bits));
+            values.push((bits >> 11) as f64 / (1u64 << 53) as f64 * 1e5 - 5e4);
+        }
+        for v in values {
+            assert_eq!(super::floor_i32(v), v.floor() as i32, "{v:?}");
+        }
+    }
     use std::collections::BTreeMap;
     // The tile-local column of `groups` for the column of `rect`.
     fn column_of(groups: &[WorldRingGroup], rect: WorldRect, x: i32) -> Vec<ColumnGroup> {
@@ -3786,7 +3870,7 @@ mod tests {
                 osm_id: way as i64,
                 kind: SourceKind::Way,
                 source_layer: String::new(),
-                tags: [("addr:housenumber".into(), "1".into())].into(),
+                tags: [("addr:housenumber", "1")].into(),
                 geometry: Geometry::Polygon(Polygon::new(LineString::from(ring), vec![])),
                 relations: vec![],
             };
@@ -3816,5 +3900,73 @@ mod tests {
                 assert_eq!(record.geometry, TileGeometry::Point(vec![wanted]));
             }
         }
+    }
+
+    #[test]
+    fn exact_java_contracted_float_snaps_to_same_integer_rings() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/omt-landuse-18255700-buffer-cluster.json"
+        ))
+        .unwrap();
+        let float_groups: Vec<crate::coordinate_groups::WorldRingGroup> =
+            serde_json::from_value(fixture["java_contracted_mvt"].clone()).unwrap();
+        let expected: Vec<crate::coordinate_groups::WorldRingGroup> =
+            serde_json::from_value(fixture["java_snapped_mvt"].clone()).unwrap();
+        let crate::tile_geometry::TileGeometry::Polygon(actual) =
+            super::snap_float_polygon_groups(float_groups).unwrap()
+        else {
+            panic!("snapped Java polygon must remain a polygon")
+        };
+        let canonical_ring = |mut ring: Vec<(i32, i32)>| {
+            assert_eq!(ring.first(), ring.last());
+            ring.pop();
+            let mut choices = Vec::with_capacity(ring.len() * 2);
+            for direction in [ring.clone(), ring.into_iter().rev().collect()] {
+                for start in 0..direction.len() {
+                    choices.push(
+                        direction[start..]
+                            .iter()
+                            .chain(&direction[..start])
+                            .copied()
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            choices.into_iter().min().unwrap()
+        };
+        let mut actual = actual
+            .iter()
+            .map(|group| {
+                let exterior = canonical_ring(group.exterior.iter().map(|p| (p.x, p.y)).collect());
+                let mut holes = group
+                    .holes
+                    .iter()
+                    .map(|h| canonical_ring(h.iter().map(|p| (p.x, p.y)).collect()))
+                    .collect::<Vec<_>>();
+                holes.sort();
+                (exterior, holes)
+            })
+            .collect::<Vec<_>>();
+        let mut expected = expected
+            .iter()
+            .map(|group| {
+                let convert = |p: &crate::coordinate_groups::WorldPoint| {
+                    assert_eq!(p.x.fract(), 0.0);
+                    assert_eq!(p.y.fract(), 0.0);
+                    (p.x as i32, p.y as i32)
+                };
+                let exterior = canonical_ring(group.exterior.iter().map(convert).collect());
+                let mut holes = group
+                    .holes
+                    .iter()
+                    .map(|h| canonical_ring(h.iter().map(convert).collect()))
+                    .collect::<Vec<_>>();
+                holes.sort();
+                (exterior, holes)
+            })
+            .collect::<Vec<_>>();
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected);
     }
 }

@@ -1,6 +1,9 @@
 //! `compile --data` and `--data-layers`: layers of other vector data.
 
+use super::Command;
+use super::args::{option, print_json};
 use osm_tile_compiler::{DataFormat, DataInput, DataLayer};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// The options a `--data` value takes after its file.
@@ -155,6 +158,24 @@ pub(super) fn read_file(path: &Path) -> Result<Vec<DataLayer>, String> {
     Ok(layers)
 }
 
+pub(super) fn parse_data_info(args: &[OsString]) -> Result<Command, String> {
+    let mut spec = None;
+    let mut json = false;
+    for arg in args {
+        match option(arg).as_deref() {
+            Some("--help" | "-h") => return Ok(Command::Help),
+            Some("--json") => json = true,
+            Some(flag) => return Err(format!("unknown data-info option '{flag}'")),
+            None if spec.is_some() => {
+                return Err("data-info takes one file".into());
+            }
+            None => spec = Some(arg.to_string_lossy().into_owned()),
+        }
+    }
+    let spec = spec.ok_or("data-info needs a file")?;
+    Ok(Command::DataInfo { spec, json })
+}
+
 /// `data-info <FILE>[,KEY=VALUE...]`: what a data file holds, read as
 /// `compile --data` would read it.
 pub(super) fn info(spec: &str, json: bool) -> Result<(), String> {
@@ -205,10 +226,7 @@ pub(super) fn info(spec: &str, json: bool) -> Result<(), String> {
             "bounds": bounds,
             "attributes": attributes,
         });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
-        );
+        print_json(&value)?;
         return Ok(());
     }
     println!("{} ({format}, {})", source.path.display(), report.crs);

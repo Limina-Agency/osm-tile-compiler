@@ -62,6 +62,8 @@ pub(crate) const COMMANDS: &[Command] = &[
             ("--max-zoom", Text),
             ("--threads", Text),
             ("--sort-memory", Text),
+            ("--memory", Text),
+            ("--plan", Flag),
             ("--temp-dir", Dir),
             ("--fetch", Flag),
             ("--building-levels", Flag),

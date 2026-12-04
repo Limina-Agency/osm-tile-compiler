@@ -49,6 +49,7 @@ hex = "0.4"
 fast-mvt = { workspace = true }
 regex = "1.13.2"
 rustc-hash = "2"
+smallvec = "1"
 icu_experimental = "0.7"
 unicode-script = "0.5"
 unicode-normalization = "0.1.26"
@@ -71,6 +72,9 @@ serde_json = { workspace = true }
 yaml-rust2 = { version = "0.13", default-features = false }
 
 osm-pbf-ingest = { workspace = true }
+# osm-pbf-ingest's set of multipolygon member ways is a RoaringTreemap; the
+# read stage walks it in way order (omt/ingest.rs). Keep in step with it.
+roaring = "0.11"
 ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.4"
 # Data layers (src/data_sources).

@@ -1,0 +1,452 @@
+//! The usage summary and the `--help` text.
+
+pub(crate) const USAGE: &str = "\
+Usage:
+  osm-tile-compiler compile <INPUT.pbf>... --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
+  osm-tile-compiler compile --area <NAME> --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
+  osm-tile-compiler compile --request <REQUEST.json> [--threads <N>] [--json]
+  osm-tile-compiler building-levels <INPUT.pmtiles> <OUTPUT.pmtiles> [--threads <N>]
+  osm-tile-compiler search-index <INPUT.pmtiles> [--output <FILE.idx>] [--threads <N>] [--json]
+  osm-tile-compiler search <FILE.idx|FILE.pmtiles> <QUERY>... [--near <LON LAT>] [OPTIONS]
+  osm-tile-compiler fetch-sources <DIR>
+  osm-tile-compiler schema verify <FILE.yml|shortbread> [--json]
+  osm-tile-compiler schema layers <FILE.yml|shortbread|openmaptiles>
+  osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>]
+  osm-tile-compiler inspect <FILE.pmtiles> [--json]
+  osm-tile-compiler data-info <FILE>[,<KEY>=<VALUE>...] [--json]
+  osm-tile-compiler verify <FILE.pmtiles> [--json]
+  osm-tile-compiler extract <INPUT.pmtiles|URL> --output <FILE.pmtiles> [--bounds <W S E N>] [--polygon <FILE>] [OPTIONS]
+  osm-tile-compiler diff <OLD.pmtiles> <NEW.pmtiles> --output <FILE.delta> [--sign <KEY>] [--changed-tiles <FILE>] [--json]
+  osm-tile-compiler apply <OLD.pmtiles> <FILE.delta> (--output <NEW.pmtiles> | --in-place) [--trusted-key <KEY>]... [--json]
+  osm-tile-compiler update <INPUT.pbf> [CHANGES.osc...] --output <NEW.pbf> [OPTIONS]
+  osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>]
+  osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
+  osm-tile-compiler keygen <FILE.key>
+  osm-tile-compiler sign <FILE> --key <FILE.key> [--json]
+  osm-tile-compiler verify-signature <FILE> [--trusted-key <KEY>]... [--signature <FILE.sig>] [--json]
+  osm-tile-compiler completions <bash|zsh|fish>
+  osm-tile-compiler help | --help
+  osm-tile-compiler --version";
+
+pub(crate) const HELP: &str = "\
+Compiles an OpenStreetMap PBF extract into an OpenMapTiles-schema vector
+basemap, written as one PMTiles or MBTiles archive.
+
+Usage:
+  osm-tile-compiler compile <INPUT.pbf>... --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
+  osm-tile-compiler compile --area <NAME> --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
+  osm-tile-compiler compile --request <REQUEST.json> [--threads <N>] [--json]
+  osm-tile-compiler building-levels <INPUT.pmtiles> <OUTPUT.pmtiles> [--threads <N>]
+  osm-tile-compiler search-index <INPUT.pmtiles> [--output <FILE.idx>] [--threads <N>] [--json]
+  osm-tile-compiler search <FILE.idx|FILE.pmtiles> <QUERY>... [--near <LON LAT>] [OPTIONS]
+  osm-tile-compiler fetch-sources <DIR>
+  osm-tile-compiler schema verify <FILE.yml|shortbread> [--json]
+  osm-tile-compiler schema layers <FILE.yml|shortbread|openmaptiles>
+  osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>]
+  osm-tile-compiler inspect <FILE.pmtiles> [--json]
+  osm-tile-compiler data-info <FILE>[,<KEY>=<VALUE>...] [--json]
+  osm-tile-compiler verify <FILE.pmtiles> [--json]
+  osm-tile-compiler extract <INPUT.pmtiles|URL> --output <FILE.pmtiles> [--bounds <W S E N>] [--polygon <FILE>] [OPTIONS]
+  osm-tile-compiler diff <OLD.pmtiles> <NEW.pmtiles> --output <FILE.delta> [--sign <KEY>] [--changed-tiles <FILE>] [--json]
+  osm-tile-compiler apply <OLD.pmtiles> <FILE.delta> (--output <NEW.pmtiles> | --in-place) [--trusted-key <KEY>]... [--json]
+  osm-tile-compiler update <INPUT.pbf> [CHANGES.osc...] --output <NEW.pbf> [OPTIONS]
+  osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>]
+  osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
+  osm-tile-compiler keygen <FILE.key>
+  osm-tile-compiler sign <FILE> --key <FILE.key> [--json]
+  osm-tile-compiler verify-signature <FILE> [--trusted-key <KEY>]... [--signature <FILE.sig>] [--json]
+  osm-tile-compiler completions <bash|zsh|fish>
+  osm-tile-compiler help | --help
+  osm-tile-compiler --version
+
+Commands:
+  compile          Compile INPUT.pbf (several are merged first, for an area
+                   across extracts), or the Geofabrik extract of a region,
+                   into a new PMTiles archive
+  building-levels  Write the building levels of a compiled archive to a new
+                   PMTiles archive: its buildings as boxes for far views
+  search-index     Write the search index of a compiled archive beside it, as
+                   <NAME>-search.idx: its places, POIs, streets, peaks, waters
+                   and sar features by name, for search with no network
+  search           Find names in a search index (or the one beside an
+                   archive), ignoring case and diacritics; the last word
+                   matches as a prefix
+  fetch-sources    Download, or verify, the supplemental datasets into DIR:
+                   lake_centerline.shp.zip, natural_earth_vector.sqlite.zip and
+                   water-polygons-split-3857.zip
+  schema           Check a tile schema (docs/schemas.md): 'verify' runs the
+                   examples it lists and exits with 1 if any fails; 'layers'
+                   lists its layers
+  style            Print a MapLibre style (OSM Bright) for an archive that
+                   MapLibre loads from ARCHIVE_URL through the PMTiles protocol;
+                   'pmtiles://' is prepended unless present. With --offline,
+                   write it to a directory with its fonts and icons instead
+  inspect          Describe a PMTiles archive: header, metadata, tile sizes per
+                   zoom and the largest tiles, and any problems 'verify' finds
+  data-info        Describe a vector data file as compile --data reads it:
+                   its format, coordinate system, features, bounds in WGS84
+                   and attributes; takes the same keys as --data
+  verify           Check a PMTiles archive's layout and every tile's MVT or
+                   MLT encoding; exits with 1 if anything is wrong
+  extract          Cut an area out of a PMTiles archive into a new one: the
+                   tiles within a box, a polygon and zooms, copied byte for
+                   byte. The archive may be an http:// or https:// URL; it
+                   is read by range requests, so only the parts the area
+                   needs are downloaded
+  diff             Experimental: write a delta that turns OLD.pmtiles into
+                   NEW.pmtiles, carrying only the parts OLD doesn't hold
+  apply            Experimental: rebuild NEW.pmtiles from OLD.pmtiles and a
+                   delta, byte for byte; checks both archives' SHA-256 and
+                   leaves nothing behind on failure
+  update           Experimental: apply OSM change files, or the diffs a
+                   replication server published since INPUT.pbf, and write
+                   the updated extract to NEW.pbf, without a database
+  serve            Serve archives (PMTiles or MBTiles) over HTTP for a
+                   preview: tiles, TileJSON, a MapLibre style for each, and
+                   the glyphs and sprite of an offline style pack
+  martin-config    Experimental: write a Martin tile server config that
+                   serves the archives (and any later added to a directory
+                   given), with an OSM Bright style for each
+  keygen           Write a new ed25519 signing key to FILE.key and its public
+                   key to FILE.key.pub, for sign, diff --sign and
+                   --trusted-key
+  sign             Sign FILE with a key: a delta in place, in its footer;
+                   any other file, such as an archive, in FILE.sig beside it.
+                   Signatures by other keys are kept
+  verify-signature Check FILE's signatures (a delta's own, or FILE.sig's):
+                   exits with 1 unless every signature matches and, with
+                   --trusted-key, one is by a trusted key
+  completions      Print a completion script for bash, zsh or fish:
+                   'source <(osm-tile-compiler completions bash)' in
+                   ~/.bashrc, the same with zsh in ~/.zshrc, or
+                   'osm-tile-compiler completions fish | source' in fish
+
+Compile options:
+  --request <FILE>      Compile what a worker request asks for (the JSON the
+                        worker mode below reads), printing progress as the
+                        command line does, and write its manifest where the
+                        request says. Only --threads and --json go with it
+  --area <NAME>         Instead of INPUT.pbf, compile Geofabrik's extract of a
+                        region: its identifier (malopolskie, us/georgia), its
+                        name (Małopolskie) or its ISO code (PL-12). It is
+                        downloaded into --download-dir as <ID>.osm.pbf, or
+                        the one already there is used; remove it to download
+                        a newer one. OSM_TILE_COMPILER_GEOFABRIK_INDEX names
+                        another index (a mirror) [default:
+                        https://download.geofabrik.de/index-v1-nogeom.json]
+  --download-dir <DIR>  Where --area keeps extracts [default: --sources, or
+                        the current directory with --omit-sources all]
+  --output <FILE>       Archive to write; must not exist yet
+  --format <FORMAT>     pmtiles or mbtiles [default: mbtiles for a .mbtiles
+                        --output, otherwise pmtiles]. Building levels,
+                        --delta-from and the merge cache need pmtiles
+  --sources <DIR>       Directory holding the supplemental datasets
+  --bounds <W S E N>    Area to compile, in degrees [default: the PBF header's box];
+                        W > E crosses the antimeridian
+  --polygon <FILE>      Write only the tiles that a polygon covers, read from
+                        GeoJSON or an Osmosis .poly file
+  --area-only           Read only the OSM data in and near the area: a small
+                        area compiles from a country extract in seconds. The
+                        highest zoom's tiles are as in a full read; lower
+                        zooms show only the area's surroundings
+  --center <LON LAT Z>  Where viewers start [default: the middle of the area,
+                        at the highest zoom that shows all of it]
+  --min-zoom <N>        Lowest zoom, 0-16 [default: 0]
+  --max-zoom <N>        Highest zoom, 0-16 [default: 14]. Its tiles keep
+                        every detail; viewers overzoom them. Each zoom above
+                        14 takes about four times the tiles and time
+  --threads <N>         Worker threads [default: available cores, fewer only
+                        when memory can't hold more]
+  --memory <SIZE>       Memory the whole compile may use, as 16G, 12000M or
+                        MiB [default: what is available, less a tenth or
+                        512 MiB]. It is split between what the read stage
+                        holds, the threads, the tile sort and the page cache
+                        for the node store; --plan shows how
+  --sort-memory <MIB>   Memory the tile sort may hold before it writes runs
+                        to scratch, at least 8 MiB per thread [default: half
+                        of what --memory leaves after the read stage and the
+                        threads]
+  --plan                Print the memory, thread and disk plan for this
+                        compile, and its warnings, then exit without
+                        compiling
+  --temp-dir <DIR>      Scratch space [default: <FILE>.tmp, removed afterwards]
+  --resume              Make the compile resumable: it records each stage it
+                        completes in the scratch space and keeps them when it
+                        is interrupted (killed, crashed, Ctrl-C, out of
+                        space). Run the same command again, with --resume, to
+                        continue from the last stage done; the archive is the
+                        same as an uninterrupted compile's. Not with --changes
+                        or --replication
+  --fetch               Download any supplemental dataset missing from --sources
+  --building-levels     Also write the building levels beside the archive, as
+                        <NAME>-buildings.pmtiles
+  --search-index        Also write the search index beside the archive, as
+                        <NAME>-search.idx (see search-index)
+  --sar                 Also write the search-and-rescue layer 'sar' into the
+                        archive: shelters, water, emergency points, landing
+                        sites, hazards and graded trails (docs/sar.md). The
+                        OpenMapTiles layers stay the same
+  --omit-sources <A,B,...>
+                        Compile without these supplemental datasets:
+                        water_polygons, natural_earth, lake_centerlines, or
+                        all (then --sources is not needed). The archive's
+                        metadata lists them as omitted_sources
+  --json                Print the compile result as JSON on stdout
+  --profile <FILE>      Measure each stage's wall time, CPU time and thread
+                        use; print a table and write the report as JSON
+  --name <TEXT>         Archive metadata name [default: OpenMapTiles]
+  --description <TEXT>  Archive metadata description
+  --attribution <HTML>  Attribution viewers show; must keep crediting
+                        OpenMapTiles and OpenStreetMap [default: both]
+  --gzip-level <N>      Tile compression, 0 (none) to 9 (smallest) [default: 6]
+  --tile-format <F>     mvt, or mlt for MapLibre Tiles, about 20% smaller
+                        (MapLibre GL JS 5.12+, Android 13.4+, iOS 6.28+, given
+                        encoding mlt on the source) [default: mvt]
+  --tile-compression <C>
+                        gzip, or none to store each tile as encoded, for
+                        servers that refuse compressed MLT, such as Martin
+                        2.0 (PMTiles only; not with --merge-cache or
+                        --reuse-from) [default: gzip]
+  --schema <S>          The tile schema: openmaptiles, shortbread, or a YAML
+                        file in Planetiler's custom map format
+                        (docs/schemas.md) [default: openmaptiles]. With
+                        another schema, --layers names its layers, only the
+                        supplemental datasets it reads are needed, and
+                        --sar, --languages, --building-levels,
+                        --search-index and the merge cache do not apply
+  --layers <A,B,...>    Write only these layers [default: all]; each is the
+                        same as in a full build. Naming sar writes it, as
+                        --sar does
+  --exclude-layers <A,B,...>
+                        Write every layer but these
+  --languages <A,B,...> Write name:<lang> attributes for these languages only
+                        [default: all the schema lists]; 'default' adds them
+                        all, '-xx' leaves one out (so 'default,-ru'), and an
+                        empty list writes none. name, name_en, name_de,
+                        name_int, name:latin and name:nonlatin stay
+  --data <LAYER>=<FILE>[,<KEY>=<VALUE>...]
+                        Also write the features of FILE as the layer LAYER:
+                        GeoJSON (.geojson, .json), newline-delimited GeoJSON
+                        (.geojsonl, .ndjson), CSV (.csv, .tsv), Shapefile
+                        (.shp), GeoPackage (.gpkg), FlatGeobuf (.fgb) or
+                        GeoParquet (.parquet). Repeat for more layers. Keys:
+                        format, table (GeoPackage), crs (EPSG:<code>, a PROJ
+                        string or WKT, over what the file says), zoom=<MIN>-<MAX>
+                        or min-zoom and max-zoom, attributes=<A|B> (keep
+                        only these), exclude=<A|B>, rename=<FROM:TO|...>,
+                        id (the attribute for feature ids), attribution, and
+                        for CSV lon, lat, geometry (WKT or hex WKB) and
+                        delimiter. Coordinates are reprojected to WGS84
+  --data-layers <FILE.json>
+                        Also write the data layers a JSON file lists: an
+                        array of objects with layer, source (path, format,
+                        crs, ...), min_zoom, max_zoom and attributes, as
+                        docs/data-layers.md describes
+  --changes <FILE>      Experimental: apply an OSM change file (.osc, .osc.gz)
+                        to the input before compiling; repeat for more, oldest
+                        first. The input itself is left as it is
+  --replication <SOURCE>
+                        Experimental: also apply the diffs a replication
+                        server published since the input; as for update
+  --until <SEQ>, --max-diffs <N>, --no-clip
+                        As for update
+  --delta-from <OLD.pmtiles>
+                        Experimental: also write <NAME>.delta beside the
+                        archive, the delta that turns OLD.pmtiles into it
+  --sign-delta <FILE.key>
+                        Sign the --delta-from delta with this key
+  --merge-cache         Experimental: also write <NAME>.merge-cache beside
+                        the archive, so that a later compile can reuse its
+                        tiles with --reuse-from
+  --reuse-from <OLD.pmtiles>
+                        Experimental: take each tile layer whose input is
+                        unchanged from OLD.pmtiles, compiled with
+                        --merge-cache, instead of merging and encoding it
+                        again; the archive is the same as without it. Implies
+                        --merge-cache
+
+Extract options:
+  --output <FILE>       Archive to write; must not exist yet
+  --bounds <W S E N>    Keep the tiles that meet this box, in degrees; W > E
+                        crosses the antimeridian [default: the archive's]
+  --polygon <FILE>      Keep the tiles that meet a polygon, read from GeoJSON
+                        or an Osmosis .poly file
+  --min-zoom <N>        Lowest zoom to keep [default: the archive's]
+  --max-zoom <N>        Highest zoom to keep [default: the archive's]
+  --json                Print the extract report as JSON on stdout
+  The tiles kept are those a compile limited to the same box or polygon
+  writes. Tiles are not cut: features in kept tiles keep their full
+  geometry, as in the source. A URL's server must answer range requests,
+  as any server PMTiles viewers read from does.
+
+Diff and apply options:
+  --output <FILE>       File to write; must not exist yet
+  --sign <FILE.key>     diff: sign the delta with this key (see keygen)
+  --changed-tiles <FILE>
+                        diff: also write the tiles that differ between the
+                        archives (changed, added or removed), one z/x/y per
+                        line; must not exist yet
+  --trusted-key <KEY>   apply: require a signature by this public key, given
+                        as 64 hex digits or a .pub file; repeat to trust
+                        several. The signature is checked before anything is
+                        written. Without it, an unsigned delta applies, but
+                        one whose signature does not match never does
+  --in-place            apply: replace OLD.pmtiles with the result instead of
+                        writing --output. It is written beside it and renamed
+                        over it once checked, so a server reading it, such as
+                        Martin, sees the old archive or the new one, never a
+                        mix; on failure OLD.pmtiles is left as it was
+  --json                Print the delta's manifest and size as JSON on stdout
+  The delta format is experimental and may change between releases; a delta
+  applies only with a build that reads its version.
+
+Signing options:
+  --key <FILE.key>      sign: the secret key keygen wrote
+  --trusted-key <KEY>   verify-signature: as for apply
+  --signature <FILE>    verify-signature: the signature file of a file that is
+                        not a delta [default: FILE.sig]
+  --json                Print what was checked as JSON on stdout
+
+Update options (experimental):
+  --output <FILE>       Updated PBF to write; must not exist yet
+  CHANGES.osc...        Change files to apply first, oldest first, gzipped or not
+  --replication <SOURCE>
+                        Also download and apply every diff published since
+                        INPUT.pbf: header (the server its header names, as
+                        Geofabrik extracts do), minute, hour or day (the
+                        planet's servers), or a server's URL. Where to start
+                        comes from the header's sequence number for its own
+                        server, otherwise from its timestamp
+  --until <SEQ>         Last diff to apply [default: the server's latest]
+  --max-diffs <N>       Refuse to download more diffs than this [default: 2000]
+  --bounds <W S E N>    Keep only changes that touch this box [default: the
+                        header's box]
+  --no-clip             Keep every change, for diffs already cut to the region;
+                        planet diffs need the clip
+  --threads <N>         Worker threads [default: available cores]
+  --changed-tiles <FILE>
+                        Also write the tiles the changes reach, one z/x/y per
+                        line, as osm2pgsql's expire lists are: every tile a
+                        changed object, a way whose node moved or a
+                        multipolygon whose member changed reaches, before or
+                        after, with a quarter tile around it for labels; must
+                        not exist yet
+  --min-zoom <N>, --max-zoom <N>
+                        Zooms --changed-tiles lists, 0-16 [default: 0 and 14]
+  --json                Print the update report as JSON on stdout
+  Changes to objects the input holds are always kept; new objects are kept
+  when they are inside the box or reach into the extract. Rewritten blocks
+  carry no object metadata.
+
+Serve options:
+  --style-pack <DIR>    A pack 'style --offline' wrote: its style is served for
+                        every archive, with its glyphs and sprite, so the map
+                        needs no network [default: none, glyphs and sprite
+                        from the network]
+  --host <ADDR>         Address to listen on; 0.0.0.0 for other devices on the
+                        network too [default: 127.0.0.1]
+  --port <N>            Port to listen on; 0 picks a free one [default: 8080]
+  Each archive is served under its file name without the extension:
+  /styles/<NAME>.json (its style), /tiles/<NAME>.json (TileJSON),
+  /tiles/<NAME>/<Z>/<X>/<Y>.mvt (.mlt for MapLibre Tiles) and /maps/<NAME>,
+  a page that shows the map (it loads MapLibre GL JS from unpkg.com). Runs
+  until Ctrl-C.
+
+Martin config options (experimental):
+  ARCHIVE|DIR...        PMTiles or MBTiles archives, or directories of them.
+                        Martin watches a directory: archives added, replaced
+                        (apply --in-place) or removed there are served at once
+  --output <DIR>        Directory to write martin.yaml and styles/<NAME>.json
+                        to; must not exist yet
+  --fonts <DIR>         TrueType or OpenType fonts (Noto Sans Regular, Bold and
+                        Italic) for Martin to serve the glyphs from [default:
+                        glyphs from the network]
+  --sprites <DIR>       SVG icons for Martin to build the sprite from [default:
+                        OSM Bright's sprite from the network]
+  --json                Print what was written as JSON on stdout
+  Give DIR/martin.yaml to martin as its config file. Each archive's style is
+  /style/<NAME>; its tiles are /<NAME>/<Z>/<X>/<Y>. The styles name Martin by
+  relative URLs, which Martin makes absolute for each client.
+
+Building levels options:
+  --threads <N>         Worker threads [default: available cores]; the archive
+                        is the same for any number
+  --profile <FILE>      Measure each stage, as for compile
+
+Search index options:
+  --output <FILE>       Index to write; must not exist yet [default:
+                        <NAME>-search.idx beside the archive]
+  --threads <N>         Worker threads [default: available cores]; the index
+                        is the same for any number
+  --json                Print what the index holds as JSON on stdout
+
+Search options:
+  --near <LON LAT>      Rank nearer hits first among equally good ones, and
+                        print their distance
+  --within <W S E N>    Only hits inside this box
+  --layers <A,B,...>    Only hits from these layers: place, poi, sar,
+                        mountain_peak, transportation_name, waterway,
+                        water_name, park, aerodrome_label
+  --limit <N>           Most hits to print [default: 10]
+  --json                Print the hits as JSON on stdout
+
+Style options:
+  --glyphs <URL>        Font glyphs, with {fontstack} and {range}
+                        [default: https://demotiles.maplibre.org/font/{fontstack}/{range}.pbf]
+  --sprite <URL>        Icon sprite, without its extension
+                        [default: https://openmaptiles.github.io/osm-bright-gl-style/sprite]
+  --offline <DIR>       Write an offline style pack to DIR, which must not exist:
+                        style.json, the glyph ranges of the three Noto Sans
+                        fonts under fonts/, the sprite and LICENSE.md. The
+                        glyphs and sprite are fetched once from --glyphs and
+                        --sprite (URLs, file:// URLs or local paths), and the
+                        style points at them with relative URLs
+  --archive-file <FILE> With --offline: also write every glyph range the
+                        archive's labels use, read from this local copy of it
+                        [default: ARCHIVE_URL, when it is a local file]. The
+                        Latin ranges are always written, enough for name:latin
+  --languages <A,B,...> With --offline: also write glyphs for these languages'
+                        scripts, as compile's --languages reads them ('uk' for
+                        Cyrillic, 'default' for every script)
+  --base-url <URL>      With --offline: put URL before the style's glyph and
+                        sprite paths, for hosts that need absolute URLs
+                        (MapLibre Native: file://, asset:// or https://)
+  --sar                 Also draw the 'sar' layer, above the basemap, for an
+                        archive compiled with --sar
+  --tile-format <F>     The archive's tiles: mvt, or mlt to set encoding mlt
+                        on the source [default: mvt]
+
+Layers: {LAYERS}; and sar, only when asked for
+Languages: {LANGUAGES}
+
+Progress goes to stderr. Exit status: 0 on success, 1 on failure, 2 on a usage
+error, 130 when stopped by Ctrl-C. Ctrl-C stops a compile and removes its
+scratch space and partial outputs; press it twice to quit at once.
+
+Apps can run this binary as a worker with
+`[--parent-stdin] --request <request.json>`; that mode reports JSON lines on
+stdout.";
+
+/// `names` joined by commas, in lines that fit the help's width after the
+/// label they follow.
+pub(super) fn wrapped(names: &[&str]) -> String {
+    let mut text = String::new();
+    let mut width = 11;
+    for (index, name) in names.iter().enumerate() {
+        let item = if index + 1 < names.len() {
+            format!("{name},")
+        } else {
+            name.to_string()
+        };
+        if width + 1 + item.len() > 79 {
+            text.push_str("\n  ");
+            width = 2;
+        } else if index > 0 {
+            text.push(' ');
+            width += 1;
+        }
+        text.push_str(&item);
+        width += item.len();
+    }
+    text
+}

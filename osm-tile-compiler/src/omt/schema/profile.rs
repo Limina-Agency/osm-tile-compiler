@@ -559,7 +559,7 @@ pub(crate) struct FeatureScope<'a> {
 
 impl super::expr::Scope for FeatureScope<'_> {
     fn tag(&self, key: &str) -> Option<&str> {
-        self.source.tags.get(key).map(String::as_str)
+        self.source.tags.get(key)
     }
 
     fn tags(&self) -> BTreeMap<String, Val> {
@@ -567,7 +567,7 @@ impl super::expr::Scope for FeatureScope<'_> {
             .tags
             .iter()
             .filter(|(k, _)| !k.starts_with('_'))
-            .map(|(k, v)| (k.clone(), Val::Str(v.clone())))
+            .map(|(k, v)| (k.to_owned(), Val::Str(v.to_owned())))
             .collect()
     }
 
@@ -659,7 +659,7 @@ impl super::expr::Scope for FeatureScope<'_> {
             "match_value" => Some(
                 self.match_key
                     .and_then(|key| self.source.tags.get(key))
-                    .map_or(Val::Null, |v| Val::Str(v.clone())),
+                    .map_or(Val::Null, |v| Val::Str(v.to_owned())),
             ),
             "value" => self.value.cloned(),
             "args" => Some(Val::Map(self.schema.args.clone())),

@@ -7,7 +7,7 @@
 //! matching feature is kept, since a missing shelter costs more than a
 //! crowded tile.
 use super::labels::{centroid_label_feature, elevation_meters};
-use super::types::{Feature, Source, TOP, add_names};
+use super::types::{Feature, Source, TOP, add_names, set_str};
 use serde_json::json;
 
 /// The layer's name in the archive.
@@ -80,8 +80,8 @@ fn point(source: &Source) -> Option<Feature> {
     }
     match class {
         Class::Shelter => {
-            string(&mut f, "operator", source.tag("operator"));
-            string(&mut f, "shelter_type", source.tag("shelter_type"));
+            set_str(&mut f, "operator", source.tag("operator"));
+            set_str(&mut f, "shelter_type", source.tag("shelter_type"));
             if let Some(capacity) = integer(source.tag("capacity")).filter(|c| *c >= 0) {
                 f.attrs.insert("capacity".into(), json!(capacity));
             }
@@ -100,8 +100,8 @@ fn point(source: &Source) -> Option<Feature> {
             }
         }
         Class::Emergency | Class::Landing => {
-            string(&mut f, "ref", source.tag("ref"));
-            string(&mut f, "operator", source.tag("operator"));
+            set_str(&mut f, "ref", source.tag("ref"));
+            set_str(&mut f, "operator", source.tag("operator"));
         }
         Class::Hazard | Class::Trail => {}
     }
@@ -257,12 +257,6 @@ fn boolean(value: &str) -> Option<bool> {
 fn flag(f: &mut Feature, key: &str, value: &str) {
     if let Some(value) = boolean(value) {
         f.attrs.insert(key.into(), json!(i64::from(value)));
-    }
-}
-
-fn string(f: &mut Feature, key: &str, value: &str) {
-    if !value.is_empty() {
-        f.attrs.insert(key.into(), json!(value));
     }
 }
 

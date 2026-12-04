@@ -1,10 +1,10 @@
 //! Bounded external tile-record sort and OpenMapTiles MVT archive publication.
 use super::merge_cache::{self, LayerEntry, MergeCache, OldTile, TileEntry};
 #[cfg(test)]
-use super::record_codec::encode_payload;
+use super::record_codec::encode_split;
 use super::record_codec::{
-    LAYER_NAMES, Reader, decode_payload, encode_attrs, encode_payload_head, encode_varint,
-    layer_id, zigzag,
+    AttrParts, LAYER_NAMES, PAYLOAD_STREAMS, Parts, Payload, Reader, decode_split,
+    encode_split_head, encode_varint, layer_id, zigzag,
 };
 use super::render::Record;
 use super::spill::{RunReader, RunWriter};
@@ -24,10 +24,11 @@ use geo::{Area, BoundingRect, Buffer, Intersects, Relate, unary_union};
 #[cfg(test)]
 use geo::{Distance, Euclidean};
 use geo_types::{Coord, LineString, MultiPolygon, Polygon, Rect};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
 use std::collections::binary_heap::PeekMut;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, hash_map};
 use std::fs::{self, File};
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -381,15 +382,27 @@ impl MetadataSummary {
 fn order(a: &Record, b: &Record) -> Ordering {
     a.tile_id
         .cmp(&b.tile_id)
-        .then_with(|| a.layer.cmp(&b.layer))
+        .then_with(|| layer_order(&a.layer, &b.layer))
         .then_with(|| a.sort_key.cmp(&b.sort_key))
         .then_with(|| a.id.cmp(&b.id))
 }
 
+/// Two layer names in text order. Records of one tile layer share the same
+/// static name, so that case is settled without comparing the bytes.
+#[inline]
+fn layer_order(a: &str, b: &str) -> Ordering {
+    if std::ptr::eq(a, b) {
+        Ordering::Equal
+    } else {
+        a.cmp(b)
+    }
+}
+
 // A record's size, for the sort budget and the merge's progress, is that of a
-// frame: a magic byte, the header length, the header, then the payload. The
-// header holds the payload length and the sort key as varints. Run files
-// store records differently (see `spill`).
+// frame: a magic byte, the header length, the header, then the payload's
+// parts (see `record_codec::split_payload`). The header holds the parts'
+// lengths and the sort key as varints. Run files store records differently
+// (see `spill`).
 pub(super) const LAYER_VERBATIM: u8 = 0xFF;
 pub(super) const MAX_LAYER_BYTES: usize = 128;
 const MAX_HEADER_BYTES: usize = 255;
@@ -441,6 +454,7 @@ pub(super) struct SortKey {
     pub seq: Seq,
 }
 impl SortKey {
+    #[cfg(test)]
     fn of(record: &Record, seq: Seq) -> Self {
         Self {
             tile_id: record.tile_id,
@@ -451,87 +465,65 @@ impl SortKey {
         }
     }
 }
+/// A record as the merge passes it on: its sort key, and its payload still
+/// split (`Payload`), decoded only when its tile is encoded.
 pub(super) struct EncodedRecord {
     pub key: SortKey,
-    pub payload: Vec<u8>,
-}
-thread_local! {
-    // Payloads are built here, then copied out at their exact size.
-    static PAYLOAD_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub payload: Payload,
 }
 impl EncodedRecord {
     #[cfg(test)]
     pub(super) fn encode(record: &Record, seq: Seq) -> Result<Self, String> {
-        Self::encode_with(record, seq, |scratch| encode_payload(record, scratch))
-    }
-    /// `encode`, with the record's attributes already encoded as `attrs`
-    /// (by `encode_attrs`), as records that share them can be.
-    pub(super) fn encode_with_attrs(
-        record: &Record,
-        seq: Seq,
-        attrs: &[u8],
-    ) -> Result<Self, String> {
-        debug_assert_eq!(
-            attrs,
-            &{
-                let mut own = Vec::new();
-                encode_attrs(&record.attrs, &mut own);
-                own
-            }[..]
-        );
-        Self::encode_with(record, seq, |scratch| {
-            encode_payload_head(record, scratch);
-            scratch.extend_from_slice(attrs);
-        })
-    }
-    fn encode_with(
-        record: &Record,
-        seq: Seq,
-        encode: impl FnOnce(&mut Vec<u8>),
-    ) -> Result<Self, String> {
-        if layer_id(&record.layer).is_none() && record.layer.len() > MAX_LAYER_BYTES {
-            return Err("OMT sort layer exceeds frame limit".into());
-        }
-        let payload = PAYLOAD_SCRATCH.with_borrow_mut(|scratch| {
-            scratch.clear();
-            encode(scratch);
-            scratch.clone()
-        });
-        if payload.len() > MAX_RECORD_BYTES {
-            return Err("OMT record exceeds bounded record limit".into());
-        }
+        check_layer(record)?;
+        let mut parts: Parts = Default::default();
+        encode_split(record, &mut parts);
+        check_parts(&parts.each_ref().map(Vec::as_slice))?;
         Ok(Self {
             key: SortKey::of(record, seq),
-            payload,
+            payload: Payload::of_parts(parts.each_ref().map(Vec::as_slice)),
         })
     }
     pub(super) fn decode(self) -> Result<Record, String> {
-        decode_payload(
-            &self.payload,
+        decode_split(
+            self.payload.parts(),
             self.key.tile_id,
             self.key.layer.into_name(),
             self.key.sort_key,
             self.key.id,
         )
     }
-    /// The frame header after the magic and length bytes.
-    fn header(&self) -> Header {
-        Header::of(&self.key, self.payload.len())
-    }
     pub(super) fn frame_bytes(&self) -> usize {
-        frame_bytes(&self.key, self.payload.len())
+        frame_bytes(&self.key, &self.payload.lens())
     }
 }
+/// Refuses a record whose layer name is too long for a frame.
+#[cfg(test)]
+fn check_layer(record: &Record) -> Result<(), String> {
+    if layer_id(&record.layer).is_none() && record.layer.len() > MAX_LAYER_BYTES {
+        return Err("OMT sort layer exceeds frame limit".into());
+    }
+    Ok(())
+}
+/// Refuses a payload, given as its parts, over the record limit.
+fn check_parts(parts: &[&[u8]; PAYLOAD_STREAMS]) -> Result<(), String> {
+    if parts.iter().map(|part| part.len()).sum::<usize>() > MAX_RECORD_BYTES {
+        return Err("OMT record exceeds bounded record limit".into());
+    }
+    Ok(())
+}
 /// The size of a record as a frame: a magic byte, the header length, the
-/// header, then the payload.
-pub(super) fn frame_bytes(key: &SortKey, payload: usize) -> usize {
+/// header, then the payload's parts, whose lengths are `parts`.
+pub(super) fn frame_bytes(key: &SortKey, parts: &[usize; PAYLOAD_STREAMS]) -> usize {
     // The lengths of the fields `Header::of` writes, without writing them.
     let varint = |value: u64| (64 - (value | 1).leading_zeros() as usize).div_ceil(7);
     let layer = match &key.layer {
         Layer::Known(_) => 1,
         Layer::Other(name) => 1 + varint(name.len() as u64) + name.len(),
     };
-    2 + varint(payload as u64)
+    2 + parts
+        .iter()
+        .map(|&part| varint(part as u64) + part)
+        .sum::<usize>()
         + varint(key.tile_id)
         + layer
         + varint(zigzag(key.sort_key))
@@ -539,7 +531,6 @@ pub(super) fn frame_bytes(key: &SortKey, payload: usize) -> usize {
         + varint(key.seq.source)
         + varint(u64::from(key.seq.feature))
         + varint(u64::from(key.seq.record))
-        + payload
 }
 #[test]
 fn frame_bytes_is_the_header_and_payload_length() {
@@ -570,17 +561,21 @@ fn frame_bytes_is_the_header_and_payload_length() {
                 record: random() as u32,
             },
         };
-        let payload = (random() % (MAX_RECORD_BYTES as u64 + 1)) as usize;
+        let parts: [usize; PAYLOAD_STREAMS] = std::array::from_fn(|_| {
+            (random() % (MAX_RECORD_BYTES as u64 / PAYLOAD_STREAMS as u64 + 1)) as usize
+        });
         assert_eq!(
-            frame_bytes(&key, payload),
-            2 + Header::of(&key, payload).len + payload
+            frame_bytes(&key, &parts),
+            2 + Header::of(&key, &parts).len + parts.iter().sum::<usize>()
         );
     }
 }
 impl Header {
-    fn of(key: &SortKey, payload: usize) -> Self {
+    fn of(key: &SortKey, parts: &[usize; PAYLOAD_STREAMS]) -> Self {
         let mut header = Header::default();
-        header.varint(payload as u64);
+        for &part in parts {
+            header.varint(part as u64);
+        }
         header.varint(key.tile_id);
         match &key.layer {
             Layer::Known(id) => header.bytes(&[*id]),
@@ -628,10 +623,11 @@ impl Header {
 /// One worker's in-memory run buffer. Full buffers are sorted and spilled to
 /// run files by the owning thread; unfinished runs are deleted on drop.
 ///
-/// Records are kept as frames (the header length, the header `EncodedRecord`
-/// writes, then the payload), one after another in `frames`, with a 32-byte
-/// sort entry each: a record costs its frame and its entry, where an
-/// `EncodedRecord` costs 80 bytes and a heap block for its payload besides.
+/// Records are kept as frames (the header length, the header, then the
+/// payload's parts), one after another in `frames`, with a 32-byte sort entry
+/// each: a record costs its frame and its entry. Records are encoded straight
+/// into their parts (`record_codec::encode_split_head`), which a spill copies
+/// into the run's streams as they are.
 pub(super) struct Sorter {
     directory: PathBuf,
     worker: usize,
@@ -640,6 +636,15 @@ pub(super) struct Sorter {
     limits: Arc<SortBudget>,
     frames: Vec<u8>,
     entries: Vec<SortEntry>,
+    /// Whether the buffered records arrived in sequence order, as a worker's
+    /// usually do: then equal keys apart from the sequence sort by their
+    /// place in `frames`, without reading the sequences back.
+    in_order: bool,
+    last_seq: Option<Seq>,
+    /// The parts of the record being added, but for its attributes.
+    scratch: Parts,
+    /// The layer of the record added last.
+    last_layer: Option<Layer>,
     runs: Vec<PathBuf>,
     /// Frame bytes and records this sorter has spilled.
     spilled_frames: u64,
@@ -690,8 +695,9 @@ const PLAN_AFTER_RUNS: usize = MERGE_FAN_IN / 8;
 #[derive(Debug)]
 pub(super) struct SortBudget {
     floor: usize,
-    /// Bytes each worker may hold in frames and sort entries together.
-    worker_memory: usize,
+    /// Bytes each worker may hold in frames and sort entries together. The
+    /// read stage may lower or raise it once the extract is indexed.
+    worker_memory: AtomicUsize,
     /// Frame bytes the whole compile is expected to spill.
     expected: Option<u64>,
     runs: AtomicUsize,
@@ -708,11 +714,19 @@ impl SortBudget {
         });
         Self {
             floor: floor.max(1),
-            worker_memory,
+            worker_memory: AtomicUsize::new(worker_memory),
             expected: None,
             runs: AtomicUsize::new(0),
             spilled: AtomicU64::new(0),
         }
+    }
+    /// Lets the buffers together hold `memory` bytes from the next spill on,
+    /// split among `workers`. Buffers already larger shrink at their next
+    /// spill only as far as `after_spill` brings them, never below the floor.
+    pub(super) fn resize(&self, memory: u64, workers: usize) {
+        let worker_memory = usize::try_from(memory / workers.max(1) as u64).unwrap_or(usize::MAX);
+        self.worker_memory
+            .store(worker_memory, AtomicOrdering::Relaxed);
     }
     /// Sizes the buffers for a compile expected to spill about `frames`
     /// frame bytes in all.
@@ -749,7 +763,8 @@ impl SortBudget {
         // may hold as much spare capacity again once it has doubled.
         let entry_bytes = 2 * spilled_records as u128 * size_of::<SortEntry>() as u128;
         let frames = spilled_frames as u128;
-        let ceiling = self.worker_memory as u128 * frames / (frames + entry_bytes);
+        let worker_memory = self.worker_memory.load(AtomicOrdering::Relaxed);
+        let ceiling = worker_memory as u128 * frames / (frames + entry_bytes);
         let ceiling = (ceiling.min(MAX_FRAME_BUDGET as u128) as usize).max(self.floor);
         let doubled = usize::try_from(spilled_frames).unwrap_or(usize::MAX);
         let Some(expected) = self.expected else {
@@ -783,7 +798,7 @@ struct SortEntry {
 struct Frame<'a> {
     layer: Option<&'a str>,
     seq: Seq,
-    payload: &'a [u8],
+    parts: [&'a [u8]; PAYLOAD_STREAMS],
 }
 
 impl Frame<'_> {
@@ -793,7 +808,10 @@ impl Frame<'_> {
             let mut reader = Reader::new(frames);
             let header = reader.u8()?;
             let mut header = Reader::new(reader.take(usize::from(header))?);
-            let payload = usize::try_from(header.varint()?).map_err(|e| e.to_string())?;
+            let mut lens = [0usize; PAYLOAD_STREAMS];
+            for len in &mut lens {
+                *len = usize::try_from(header.varint()?).map_err(|e| e.to_string())?;
+            }
             header.varint()?;
             let layer = match header.u8()? {
                 LAYER_VERBATIM => Some(header.str()?),
@@ -806,19 +824,21 @@ impl Frame<'_> {
                 feature: u32::try_from(header.varint()?).map_err(|e| e.to_string())?,
                 record: u32::try_from(header.varint()?).map_err(|e| e.to_string())?,
             };
-            Ok(Frame {
-                layer,
-                seq,
-                payload: reader.take(payload)?,
-            })
+            let mut parts: [&[u8]; PAYLOAD_STREAMS] = [&[]; PAYLOAD_STREAMS];
+            for (part, len) in parts.iter_mut().zip(lens) {
+                *part = reader.take(len)?;
+            }
+            Ok(Frame { layer, seq, parts })
         };
         parse().expect("Sorter frames are written by Sorter::add")
     }
 }
 
 impl SortEntry {
-    /// The order of `SortKey`, on buffered frames.
-    fn cmp(&self, other: &Self, frames: &[u8]) -> Ordering {
+    /// The order of `SortKey`, on buffered frames. With `in_order`, records
+    /// were buffered in sequence order, so the sequence orders like the
+    /// frame offset.
+    fn cmp(&self, other: &Self, frames: &[u8], in_order: bool) -> Ordering {
         let frame = |entry: &Self| Frame::at(&frames[entry.offset as usize..]);
         self.tile_id
             .cmp(&other.tile_id)
@@ -835,7 +855,13 @@ impl SortEntry {
             })
             .then_with(|| self.sort_key.cmp(&other.sort_key))
             .then_with(|| self.id.cmp(&other.id))
-            .then_with(|| frame(self).seq.cmp(&frame(other).seq))
+            .then_with(|| {
+                if in_order {
+                    self.offset.cmp(&other.offset)
+                } else {
+                    frame(self).seq.cmp(&frame(other).seq)
+                }
+            })
     }
 
     /// The whole sort key, with the frame's layer name and sequence.
@@ -853,9 +879,60 @@ impl SortEntry {
 }
 
 impl Sorter {
+    /// Adds `record`, whose attributes `attrs` holds encoded
+    /// (`record_codec::encode_split_attrs`), as records that share them can.
+    pub(super) fn add_record(
+        &mut self,
+        record: &Record,
+        seq: Seq,
+        attrs: &AttrParts,
+    ) -> Result<(), String> {
+        #[cfg(debug_assertions)]
+        {
+            let mut own = AttrParts::default();
+            super::record_codec::encode_split_attrs(&record.attrs, &mut own);
+            debug_assert!(own.keys == attrs.keys && own.values == attrs.values);
+        }
+        // A feature's records share their layer, so the last one's is
+        // usually this one's.
+        let layer = match self.last_layer.take() {
+            Some(layer) if layer.name() == &*record.layer => layer,
+            _ => Layer::new(&record.layer),
+        };
+        if let Layer::Other(name) = &layer
+            && name.len() > MAX_LAYER_BYTES
+        {
+            return Err("OMT sort layer exceeds frame limit".into());
+        }
+        let key = SortKey {
+            tile_id: record.tile_id,
+            layer,
+            sort_key: record.sort_key,
+            id: record.id,
+            seq,
+        };
+        let mut scratch = std::mem::take(&mut self.scratch);
+        for part in &mut scratch {
+            part.clear();
+        }
+        encode_split_head(record, &mut scratch);
+        // The head leaves the attribute streams to `attrs`.
+        let [meta, counts, coords, ..] = &scratch;
+        let parts = [&meta[..], counts, coords, &attrs.keys, &attrs.values];
+        let added = check_parts(&parts).and_then(|()| self.push(&key, parts));
+        self.scratch = scratch;
+        self.last_layer = Some(key.layer);
+        added
+    }
+    #[cfg(test)]
     pub(super) fn add(&mut self, record: EncodedRecord) -> Result<(), String> {
-        let header = record.header();
-        let bytes = 2 + header.len + record.payload.len();
+        self.push(&record.key, record.payload.parts())
+    }
+    /// Buffers the record of `key` whose payload `parts` hold.
+    fn push(&mut self, key: &SortKey, parts: [&[u8]; PAYLOAD_STREAMS]) -> Result<(), String> {
+        let lens = parts.map(<[u8]>::len);
+        let header = Header::of(key, &lens);
+        let bytes = 2 + header.len + lens.iter().sum::<usize>();
         if self.frames.len().saturating_add(bytes) > self.budget && !self.entries.is_empty() {
             self.spill()?;
         }
@@ -869,13 +946,17 @@ impl Sorter {
             .map_err(|_| "OMT sort buffer exceeds 4 GiB".to_string())?;
         self.frames.push(header.len as u8);
         self.frames.extend_from_slice(&header.bytes[..header.len]);
-        self.frames.extend_from_slice(&record.payload);
+        for part in parts {
+            self.frames.extend_from_slice(part);
+        }
+        self.in_order &= self.last_seq.is_none_or(|last| last < key.seq);
+        self.last_seq = Some(key.seq);
         self.entries.push(SortEntry {
-            tile_id: record.key.tile_id,
-            sort_key: record.key.sort_key,
-            id: record.key.id,
+            tile_id: key.tile_id,
+            sort_key: key.sort_key,
+            id: key.id,
             offset,
-            layer: match record.key.layer {
+            layer: match key.layer {
                 Layer::Known(id) => id,
                 Layer::Other(_) => LAYER_VERBATIM,
             },
@@ -889,8 +970,9 @@ impl Sorter {
         let _phase = crate::profiling::Phase::start("omt_spill_sort_write");
         let profiled = crate::stage_profile::enabled().then(std::time::Instant::now);
         // Keys are unique (they end in the insertion sequence).
-        let frames = &self.frames;
-        self.entries.sort_unstable_by(|a, b| a.cmp(b, frames));
+        let (frames, in_order) = (&self.frames, self.in_order);
+        self.entries
+            .sort_unstable_by(|a, b| a.cmp(b, frames, in_order));
         let path = self.directory.join(format!(
             "run-w{:03}-{:06}.bin",
             self.worker,
@@ -900,7 +982,7 @@ impl Sorter {
         self.runs.push(path);
         for entry in &self.entries {
             let frame = Frame::at(&frames[entry.offset as usize..]);
-            writer.write_parts(&entry.key(&frame), frame.payload)?;
+            writer.write_split(&entry.key(&frame), frame.parts)?;
         }
         let spilled = writer.finish()?;
         self.spilled.fetch_add(spilled, AtomicOrdering::Relaxed);
@@ -916,6 +998,8 @@ impl Sorter {
         }
         self.entries.clear();
         self.frames.clear();
+        self.in_order = true;
+        self.last_seq = None;
         let budget = self.limits.after_spill(
             self.budget,
             run_frames,
@@ -1157,6 +1241,10 @@ impl Store {
             limits: limits.clone(),
             frames: vec![],
             entries: vec![],
+            in_order: true,
+            last_seq: None,
+            scratch: Parts::default(),
+            last_layer: None,
             runs: vec![],
             spilled_frames: 0,
             spilled_records: 0,
@@ -2202,8 +2290,8 @@ fn encode_job(
             groups
                 .iter()
                 .map(|(layer, records)| merge_cache::layer_key(id, top, layer.name(), records))
-                .collect::<Vec<_>>()
-        })
+                .collect::<Result<Vec<_>, _>>()
+        })?
     } else {
         Vec::new()
     };
@@ -2347,50 +2435,72 @@ fn gzip(bytes: &[u8], level: u32) -> std::io::Result<Vec<u8>> {
 }
 
 fn point_density(records: Vec<Record>) -> Vec<Record> {
+    // Without points or housenumbers nothing is counted, ranked or dropped,
+    // and records sorted by `order` stay as they are.
+    if !records
+        .iter()
+        .any(|r| matches!(r.geometry, TileGeometry::Point(_)) || r.layer == "housenumber")
+        && records.is_sorted_by(|a, b| order(a, b).is_le())
+    {
+        return records;
+    }
     let mut grids: BTreeMap<(i64, i64), usize> = BTreeMap::new();
-    let mut house_best: BTreeMap<String, Record> = BTreeMap::new();
     // Every partition in encounter order: groupingBy's computeIfAbsent can
-    // resize the map even on a call that finds an existing key.
+    // resize the map even on a call that finds an existing key. `houses`
+    // holds the housenumber of each, until one per partition is kept.
     let mut house_partitions = vec![];
-    let mut ordinary = vec![];
+    let mut houses = vec![];
+    let mut ordinary = Vec::with_capacity(records.len());
     for record in records {
         if record.layer == "housenumber"
             && let Some(AttrValue::String(partition)) = record.attrs.get("__housenumber_partition")
         {
-            let has_name = matches!(
-                record.attrs.get("__housenumber_has_name"),
-                Some(AttrValue::Bool(true))
-            );
             house_partitions.push(partition.clone());
-            let replace = house_best.get(partition).is_none_or(|old| {
-                !has_name
-                    && matches!(
-                        old.attrs.get("__housenumber_has_name"),
-                        Some(AttrValue::Bool(true))
-                    )
-            });
-            if replace {
-                house_best.insert(partition.clone(), record);
-            }
+            houses.push(Some(record));
             continue;
         }
         ordinary.push(record);
     }
     ordinary.sort_by(order);
-    for index in super::java_hashmap::grouping_by_partition_order(&house_partitions) {
-        ordinary.push(
-            house_best
-                .remove(&house_partitions[index])
-                .expect("one selected housenumber per partition"),
-        );
+    if !houses.is_empty() {
+        let has_name = |record: &Option<Record>| {
+            matches!(
+                record
+                    .as_ref()
+                    .and_then(|r| r.attrs.get("__housenumber_has_name")),
+                Some(AttrValue::Bool(true))
+            )
+        };
+        // Each partition keeps its first housenumber, unless that has a name
+        // and a later one has none.
+        let mut best: HashMap<&str, usize> = HashMap::with_capacity(houses.len());
+        for (index, partition) in house_partitions.iter().enumerate() {
+            match best.entry(partition.as_str()) {
+                hash_map::Entry::Vacant(entry) => {
+                    entry.insert(index);
+                }
+                hash_map::Entry::Occupied(mut entry) => {
+                    if !has_name(&houses[index]) && has_name(&houses[*entry.get()]) {
+                        entry.insert(index);
+                    }
+                }
+            }
+        }
+        for index in super::java_hashmap::grouping_by_partition_order(&house_partitions) {
+            let kept = best[house_partitions[index].as_str()];
+            ordinary.push(
+                houses[kept]
+                    .take()
+                    .expect("one selected housenumber per partition"),
+            );
+        }
     }
-    let mut output = vec![];
-    for mut record in ordinary {
+    // Kept in place, in order: the counts depend on it.
+    ordinary.retain_mut(|record| {
         // Park.postProcess counts and ranks only the points in a label grid
         // group, which ends at z14; above it a park point has no rank.
         if record.layer == "park" && record.grid_cell.is_none() {
-            output.push(record);
-            continue;
+            return true;
         }
         if let TileGeometry::Point(points) = &record.geometry
             && let Some(point) = points.first()
@@ -2408,7 +2518,7 @@ fn point_density(records: Vec<Record>) -> Vec<Record> {
                 *count
             };
             if record.grid_limit > 0 && record.grid_cell.is_some() && count > record.grid_limit {
-                continue;
+                return false;
             }
             if (record.rank || matches!(&*record.layer, "place" | "mountain_peak"))
                 && !record.attrs.contains_key("rank")
@@ -2419,15 +2529,15 @@ fn point_density(records: Vec<Record>) -> Vec<Record> {
                 );
             }
             if record.layer == "mountain_peak" && !(-1024..=5120).contains(&point.x) {
-                continue;
+                return false;
             }
             if record.layer == "mountain_peak" && !(-1024..=5120).contains(&point.y) {
-                continue;
+                return false;
             }
         }
-        output.push(record);
-    }
-    output
+        true
+    });
+    ordinary
 }
 
 #[cfg(test)]
@@ -2448,9 +2558,12 @@ fn merge_geometries_controlled(
     if records.len() == 1 && records[0].layer == "water" {
         return Ok(records);
     }
-    let mut grouped: BTreeMap<Vec<u8>, Vec<Record>> = BTreeMap::new();
+    // Groups by key in first-seen order; they are merged in key order, as a
+    // map by key would hold them, and each keeps its records' order.
+    let mut group_index: FxHashMap<Vec<u8>, usize> = FxHashMap::default();
+    let mut grouped: Vec<(Vec<u8>, Vec<Record>)> = Vec::new();
     let mut key_scratch = Vec::new();
-    let mut output = vec![];
+    let mut output = Vec::with_capacity(records.len());
     for mut record in records {
         if record.layer == "housenumber" {
             record.attrs.retain(|k, _| !k.starts_with('_'));
@@ -2506,15 +2619,19 @@ fn merge_geometries_controlled(
                 None
             };
             write_group_key(&mut key_scratch, &record, unique);
-            if let Some(group) = grouped.get_mut(key_scratch.as_slice()) {
-                group.push(record);
+            if let Some(&index) = group_index.get(key_scratch.as_slice()) {
+                grouped[index].1.push(record);
             } else {
-                grouped.insert(std::mem::take(&mut key_scratch), vec![record]);
+                group_index.insert(key_scratch.clone(), grouped.len());
+                grouped.push((std::mem::take(&mut key_scratch), vec![record]));
             }
         } else {
             output.push(record);
         }
     }
+    drop(group_index);
+    // Keys are distinct, so an unstable sort orders them the same way.
+    grouped.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     for (_, group) in grouped {
         control.check()?;
         let merged_count = group.len();
@@ -2626,41 +2743,9 @@ fn merge_geometries_controlled(
                         paths.extend(other);
                     }
                 }
-                // The unpruned line graph must snap and node before degree-two
-                // merging, matching the pinned LoopLineMerger stage order.
-                // Transportation, its name layer, and waterway use the same graph with their
-                // zoom-dependent loop, stub, and final length thresholds.
-                let full_graph = matches!(
-                    &*first.layer,
-                    "boundary" | "transportation" | "transportation_name" | "waterway"
-                );
-                if !full_graph {
-                    *paths = join_paths(std::mem::take(paths));
-                }
-                snap_line_paths(paths, *scale_exp);
+                let plan = LinePlan::new(&first.layer, first.zoom, top, &first.attrs);
+                merge_line_paths(paths, *scale_exp, &plan);
                 *scale_exp = 0;
-                let tolerance = if first.zoom >= top { 1. } else { 1.6 };
-                if let Some((minimum, buffer)) =
-                    line_merge_policy(&first.layer, first.zoom, &first.attrs)
-                {
-                    if full_graph {
-                        if first.layer == "boundary" || minimum <= 0. {
-                            super::line_merge::merge_graph_without_pruning(paths, tolerance);
-                        } else {
-                            super::line_merge::merge_graph_with_pruning(
-                                paths,
-                                tolerance,
-                                (minimum * 16.).min(f64::MAX),
-                            );
-                        }
-                    } else {
-                        simplify_and_filter_lines(paths, tolerance, minimum * 16.);
-                    }
-                    *paths = paths
-                        .iter()
-                        .flat_map(|p| remove_detail_outside(p, -buffer * 16., 4096. + buffer * 16.))
-                        .collect();
-                }
             }
             TileGeometry::Point(points) => {
                 for other in group {
@@ -2676,6 +2761,78 @@ fn merge_geometries_controlled(
     }
     output.sort_by(order);
     Ok(output)
+}
+
+/// How one group of lines is merged, from its layer, zoom and attributes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LinePlan {
+    /// Transportation, its name layer, boundary and waterway node the whole
+    /// graph; other layers join paths end to end.
+    full_graph: bool,
+    boundary: bool,
+    tolerance: f64,
+    /// The minimum length and buffer, in pixels, when the layer has them.
+    policy: Option<(f64, f64)>,
+}
+
+impl LinePlan {
+    fn new(layer: &str, zoom: u8, top: u8, attrs: &AttrMap) -> Self {
+        // Transportation, its name layer, and waterway use the same graph with their
+        // zoom-dependent loop, stub, and final length thresholds.
+        Self {
+            full_graph: matches!(
+                layer,
+                "boundary" | "transportation" | "transportation_name" | "waterway"
+            ),
+            boundary: layer == "boundary",
+            tolerance: if zoom >= top { 1. } else { 1.6 },
+            policy: line_merge_policy(layer, zoom, attrs),
+        }
+    }
+}
+
+/// Merges one group's lines, given at `scale_exp` extra bits of precision,
+/// into lines on the tile grid.
+fn merge_line_paths(paths: &mut Vec<Vec<TilePoint>>, scale_exp: u8, plan: &LinePlan) {
+    // The unpruned line graph must snap and node before degree-two
+    // merging, matching the pinned LoopLineMerger stage order.
+    if !plan.full_graph {
+        *paths = join_paths(std::mem::take(paths));
+    }
+    snap_line_paths(paths, scale_exp);
+    let tolerance = plan.tolerance;
+    if let Some((minimum, buffer)) = plan.policy {
+        if plan.full_graph {
+            if plan.boundary || minimum <= 0. {
+                super::line_merge::merge_graph_without_pruning(paths, tolerance);
+            } else {
+                super::line_merge::merge_graph_with_pruning(
+                    paths,
+                    tolerance,
+                    (minimum * 16.).min(f64::MAX),
+                );
+            }
+        } else {
+            simplify_and_filter_lines(paths, tolerance, minimum * 16.);
+        }
+        let (min, max) = (-buffer * 16., 4096. + buffer * 16.);
+        let mut kept = Vec::with_capacity(paths.len());
+        for path in paths.drain(..) {
+            // A line wholly inside the buffer comes out of
+            // remove_detail_outside as itself.
+            if path.len() >= 2
+                && path.iter().all(|p| {
+                    let (x, y) = (f64::from(p.x), f64::from(p.y));
+                    x >= min && x <= max && y >= min && y <= max
+                })
+            {
+                kept.push(path);
+            } else {
+                kept.extend(remove_detail_outside(&path, min, max));
+            }
+        }
+        *paths = kept;
+    }
 }
 
 /// Writes the bytes that group records with the same geometry type, attributes
@@ -3279,11 +3436,14 @@ fn overlay_buffer_union_unbuffer(
         .iter()
         .map(Area::unsigned_area)
         .fold(0_f64, f64::max);
+    // FeatureMerge.bufferUnionUnbuffer: when the result lost area, unbuffer
+    // the buffered members before their union instead, and failing that
+    // union the members as they are, as jts_buffer::buffer_union_unbuffer.
     if largest > 100. * 256. && merged.unsigned_area() < largest * 0.95 {
-        let original = unary_union(cluster);
-        let alternate = buffer(&buffer(&original, distance), -distance);
+        let collection = MultiPolygon(expanded.into_iter().flat_map(|g| g.0).collect());
+        let alternate = buffer(&collection, -distance);
         if alternate.unsigned_area() < largest * 0.95 {
-            merged = original;
+            merged = unary_union(cluster);
         } else if alternate.unsigned_area() > merged.unsigned_area() {
             merged = alternate;
         }
@@ -3292,7 +3452,9 @@ fn overlay_buffer_union_unbuffer(
 }
 
 fn line_merge_policy(layer: &str, zoom: u8, attrs: &AttrMap) -> Option<(f64, f64)> {
-    let pixels = |meters: f64| meters / 40_075_016.685_578_49 * 256. * 2_f64.powi(i32::from(zoom));
+    let pixels = |meters: f64| {
+        meters / super::types::EARTH_CIRCUMFERENCE * 256. * 2_f64.powi(i32::from(zoom))
+    };
     match layer {
         "waterway" if (6..=11).contains(&zoom) => Some((
             if zoom <= 8 {
@@ -3342,25 +3504,17 @@ fn line_merge_policy(layer: &str, zoom: u8, attrs: &AttrMap) -> Option<(f64, f64
     }
 }
 
-fn path_length(points: &[TilePoint]) -> f64 {
-    points
-        .windows(2)
-        .map(|w| {
-            ((f64::from(w[1].x) - f64::from(w[0].x)).powi(2)
-                + (f64::from(w[1].y) - f64::from(w[0].y)).powi(2))
-            .sqrt()
-        })
-        .sum()
-}
-
 fn snap_line_paths(paths: &mut Vec<Vec<TilePoint>>, scale_exp: u8) {
-    let scale = 2_f64.powi(i32::from(scale_exp));
     for path in paths.iter_mut() {
         if scale_exp != 0 {
+            // JTS PrecisionModel rounds half ties toward positive infinity:
+            // floor(v / 2^e + 0.5), which is exact in integers as
+            // (v + 2^(e-1)) >> e.
+            let half = 1_i64 << (scale_exp - 1);
+            let snap = |v: i32| ((i64::from(v) + half) >> scale_exp) as i32;
             for p in path.iter_mut() {
-                // JTS PrecisionModel rounds half ties toward positive infinity.
-                p.x = (f64::from(p.x) / scale + 0.5).floor() as i32;
-                p.y = (f64::from(p.y) / scale + 0.5).floor() as i32;
+                p.x = snap(p.x);
+                p.y = snap(p.y);
             }
         }
         path.dedup();
@@ -3372,7 +3526,10 @@ fn simplify_and_filter_lines(paths: &mut Vec<Vec<TilePoint>>, tolerance: f64, mi
     // LoopLineMerger keeps Edge.length from the snapped, unsimplified graph.
     // Recomputing it after DP incorrectly drops names near the length cutoff.
     let retain: Vec<_> = if minimum > 0. {
-        paths.iter().map(|p| path_length(p) >= minimum).collect()
+        paths
+            .iter()
+            .map(|p| super::line_merge::path_length(p) >= minimum)
+            .collect()
     } else {
         vec![]
     };
@@ -3548,64 +3705,6 @@ fn remove_detail_outside(points: &[TilePoint], min: f64, max: f64) -> Vec<Vec<Ti
         result.push(current);
     }
     result
-}
-
-#[allow(dead_code)]
-fn clip_path(points: &[TilePoint], min: f64, max: f64) -> Vec<Vec<TilePoint>> {
-    let mut output = vec![];
-    let mut current = vec![];
-    for pair in points.windows(2) {
-        let (x, y) = (f64::from(pair[0].x), f64::from(pair[0].y));
-        let (dx, dy) = (f64::from(pair[1].x) - x, f64::from(pair[1].y) - y);
-        let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
-        let mut keep = true;
-        for (p, q) in [(-dx, x - min), (dx, max - x), (-dy, y - min), (dy, max - y)] {
-            if p == 0. {
-                if q < 0. {
-                    keep = false;
-                    break;
-                }
-            } else {
-                let t = q / p;
-                if p < 0. {
-                    lo = lo.max(t);
-                } else {
-                    hi = hi.min(t);
-                }
-                if lo > hi {
-                    keep = false;
-                    break;
-                }
-            }
-        }
-        if !keep {
-            if current.len() > 1 {
-                output.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-            continue;
-        }
-        let a = TilePoint::new((x + lo * dx).round() as i32, (y + lo * dy).round() as i32);
-        let b = TilePoint::new((x + hi * dx).round() as i32, (y + hi * dy).round() as i32);
-        if current.last().is_some_and(|v| *v != a) {
-            if current.len() > 1 {
-                output.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-        }
-        if current.is_empty() {
-            current.push(a);
-        }
-        if current.last() != Some(&b) {
-            current.push(b);
-        }
-    }
-    if current.len() > 1 {
-        output.push(current);
-    }
-    output
 }
 
 fn to_polygons(groups: &[TileRingGroup]) -> MultiPolygon<f64> {
@@ -4805,9 +4904,11 @@ mod tests {
                 super::super::LAYERS.contains(&name.as_str())
             );
             // The frame, whose size the budget counts, spelled out.
+            let lens = encoded.payload.lens();
+            assert!(lens.iter().all(|&len| len < 128));
             let payload_len = encoded.payload.len();
-            assert!(payload_len < 128);
-            let mut header = vec![payload_len as u8, 42];
+            let mut header = lens.map(|len| len as u8).to_vec();
+            header.push(42);
             match known {
                 Some(id) => header.push(id as u8),
                 None => {
@@ -4917,7 +5018,7 @@ mod tests {
         ];
         for threshold in [0., 0.1, 5., 5.1] {
             let mut expected = paths.clone();
-            expected.retain(|p| path_length(p) >= threshold);
+            expected.retain(|p| super::super::line_merge::path_length(p) >= threshold);
             let mut actual = paths.clone();
             simplify_and_filter_lines(&mut actual, 0., threshold);
             assert_eq!(actual, expected);
@@ -4951,7 +5052,7 @@ mod tests {
         .unwrap();
         assert_eq!(decoded.iter().map(|r| r.id).collect::<Vec<_>>(), vec![9, 2]);
         let mut corrupt = EncodedRecord::encode(&record(9), seq(0)).unwrap();
-        corrupt.payload.truncate(3);
+        corrupt.payload = corrupt.payload.edited(|parts| parts[0].truncate(1));
         assert!(make_job(vec![corrupt]).decode().is_err());
         let mut wrong_tile = EncodedRecord::encode(&record(9), seq(0)).unwrap();
         wrong_tile.key.tile_id = 1;
@@ -5138,22 +5239,39 @@ mod tests {
         }
         let mut writer = RunWriter::new(vec![]).unwrap();
         let mut bad = EncodedRecord::encode(&record(1), seq(0)).unwrap();
-        bad.payload[0] ^= 0xff;
-        bad.payload.truncate(3);
-        assert!(writer.write(&bad).is_err());
-        bad.payload.clear();
+        bad.payload = bad
+            .payload
+            .edited(|parts| parts.iter_mut().for_each(Vec::clear));
         assert!(writer.write(&bad).is_err());
         writer.write(&encoded).unwrap();
         assert_eq!(
             read_run(&writer.into_inner()).unwrap()[0].payload,
             encoded.payload
         );
-        let mut trailing = EncodedRecord::encode(&record(1), seq(0)).unwrap();
-        trailing.payload.push(0);
-        assert!(trailing.decode().is_err());
-        let mut malformed = EncodedRecord::encode(&record(1), seq(0)).unwrap();
-        malformed.payload.truncate(3);
-        assert!(malformed.decode().is_err());
+        // Parts with a byte too many or too few are refused when decoded,
+        // and when read back from a run, where they misplace the parts of
+        // the records after them.
+        for (stream, extra) in (0..PAYLOAD_STREAMS).flat_map(|s| [(s, true), (s, false)]) {
+            let mut damaged = EncodedRecord::encode(&record(1), seq(0)).unwrap();
+            let mut changed = false;
+            damaged.payload = damaged.payload.edited(|parts| {
+                changed = if extra {
+                    parts[stream].push(0);
+                    true
+                } else {
+                    parts[stream].pop().is_some()
+                };
+            });
+            if !changed {
+                continue;
+            }
+            let read = read_run(&run_bytes(&[&damaged]));
+            assert!(
+                read.is_err() || read.unwrap()[0].payload != damaged.payload,
+                "stream {stream}, extra {extra}"
+            );
+            assert!(damaged.decode().is_err(), "stream {stream}, extra {extra}");
+        }
     }
     #[test]
     fn sorter_runs_hold_the_records_in_sort_key_order() {
