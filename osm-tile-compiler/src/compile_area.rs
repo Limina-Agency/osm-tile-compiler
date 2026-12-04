@@ -283,18 +283,44 @@ fn encloses_no_area(ring: &LineString<f64>) -> bool {
 pub(crate) struct Region {
     pub(crate) bounds: CompileBounds,
     pub(crate) coverage: Option<Arc<TileCoverage>>,
+    /// `tile_rows` of every zoom, worked out on first use.
+    rows: std::sync::OnceLock<Box<[(i32, i32)]>>,
 }
 
 impl From<CompileBounds> for Region {
     fn from(bounds: CompileBounds) -> Self {
-        Self {
-            bounds,
-            coverage: None,
-        }
+        Self::new(bounds, None)
     }
 }
 
 impl Region {
+    pub(crate) fn new(bounds: CompileBounds, coverage: Option<Arc<TileCoverage>>) -> Self {
+        Self {
+            bounds,
+            coverage,
+            rows: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The rows of the tiles holding the bounds' north and south edges at
+    /// zoom `z`, unclamped. Every feature asks for them at every zoom it is
+    /// rendered at, so they are projected once per compile.
+    pub(crate) fn tile_rows(&self, z: u8) -> (i32, i32) {
+        let rows_at = |z: u8| {
+            let nw = lng_lat_to_world(self.bounds.west, self.bounds.north, z);
+            let se = lng_lat_to_world(self.bounds.east, self.bounds.south, z);
+            (nw.y.floor() as i32, se.y.floor() as i32)
+        };
+        let rows = self.rows.get_or_init(|| {
+            (0..=crate::ZoomRange::LIMIT)
+                .map(rows_at)
+                .collect::<Box<[_]>>()
+        });
+        rows.get(usize::from(z))
+            .copied()
+            .unwrap_or_else(|| rows_at(z))
+    }
+
     /// Whether tile `z/x/y` is in the area; tiles outside the bounds are
     /// excluded separately.
     pub(crate) fn covers(&self, z: u8, x: u32, y: u32) -> bool {

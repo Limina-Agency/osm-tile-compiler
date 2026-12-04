@@ -1,10 +1,6 @@
 //! Native Rust port of the OpenMapTiles 3.16 profile pinned by Planetiler 0.10.2.
 //! This profile is experimental: see the parity ledger before treating output
 //! as interchangeable with Planetiler. No Java or external GIS process is used.
-#[cfg(test)]
-mod f64_arrangement;
-#[cfg(test)]
-mod f64_buffer;
 mod float_repair;
 mod ingest;
 pub(crate) use ingest::{profile_relation_tags_eligible, profile_route_relation};
@@ -17,12 +13,14 @@ mod jts_intersection;
 mod labels;
 mod land;
 mod line_merge;
+mod member_ways;
 mod merge_cache;
 mod pipeline;
 mod polygon_validity;
 pub(crate) mod profile;
 mod record_codec;
 mod render;
+mod render_dump;
 mod repair;
 mod sar;
 pub(crate) mod schema;
@@ -122,6 +120,9 @@ pub(crate) struct OpenMapTilesRequest {
     /// The memory the tile sort may hold [default: half of what is available
     /// when rendering starts]; see [`crate::BasemapRequest::sort_memory`].
     pub sort_memory: Option<u64>,
+    /// The memory plan's budget, to resize the sort's share once the extract
+    /// is indexed; `None` keeps `sort_memory` throughout.
+    pub memory_budget: Option<crate::resources::Budget>,
     /// The archive format to write.
     pub format: crate::OutputFormat,
     /// The merge cache to write and reuse.
@@ -589,13 +590,13 @@ pub(crate) fn compile(
             request.max_zoom,
         ),
     };
-    let region = Region {
+    let region = Region::new(
         bounds,
-        coverage: request
+        request
             .area
             .as_ref()
             .map(|area| Arc::new(TileCoverage::new(area, request.min_zoom, request.max_zoom))),
-    };
+    );
     if request.output.exists() {
         return Err(format!(
             "refusing to replace existing archive {}",
@@ -960,19 +961,133 @@ fn render<P: profile::Profile>(
     // Workers assemble and evaluate OSM sources against the now read-only
     // profile, then everything they accumulated is replayed in source order.
     let profile = Arc::new(profile);
-    let osm_header = ingest::read_osm(
-        &request.input_pbf,
-        &request.temp_dir,
-        request.threads,
-        &mut pipeline,
-        &profile,
-        control,
-        request
-            .area_only
-            .then(|| input_area::InputArea::new(bounds, request.max_zoom)),
-        &mut progress,
-        warnings,
-    )?;
+    // Experiment (spatial sharding): OTC_SHARDS="path|west,south,east,north;…"
+    // reads each shard extract in turn into the same sort; each renders only
+    // the objects anchored in its box. The contributions of every shard are
+    // replayed together below, so the profile finishes once, globally.
+    // A shard is `path|w,s,e,n`, or `path|poly:file.poly` for an extract
+    // that owns its polygon less the polygons of the shards before it.
+    let shards = std::env::var("OTC_SHARDS")
+        .ok()
+        .map(
+            |spec| -> Result<Vec<(PathBuf, ingest::Ownership)>, String> {
+                let mut earlier: Vec<Arc<ingest::AreaPoly>> = Vec::new();
+                let rendered = Arc::default();
+                let deferred = Arc::default();
+                spec.split(';')
+                    .filter(|s| !s.is_empty())
+                    .map(|shard| {
+                        let (path, area) = shard.split_once('|').ok_or("path|w,s,e,n")?;
+                        let own = if let Some(poly) = area.strip_prefix("poly:") {
+                            let polygon = Arc::new(ingest::AreaPoly::read_poly(poly.as_ref())?);
+                            let own = ingest::Ownership {
+                                west: 0.0,
+                                south: 0.0,
+                                east: 0.0,
+                                north: 0.0,
+                                polygon: Some(polygon.clone()),
+                                earlier: earlier.clone(),
+                                rendered: Arc::clone(&rendered),
+                                deferred: Arc::clone(&deferred),
+                            };
+                            earlier.push(polygon);
+                            own
+                        } else {
+                            let v = area
+                                .split(',')
+                                .map(|x| x.parse::<f64>().map_err(|e| e.to_string()))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            ingest::Ownership {
+                                west: v[0],
+                                south: v[1],
+                                east: v[2],
+                                north: v[3],
+                                polygon: None,
+                                earlier: Vec::new(),
+                                rendered: Arc::default(),
+                                deferred: Arc::default(),
+                            }
+                        };
+                        Ok((PathBuf::from(path), own))
+                    })
+                    .collect()
+            },
+        )
+        .transpose()?;
+    let osm_header = match shards {
+        None => ingest::read_osm(
+            &request.input_pbf,
+            &request.temp_dir,
+            request.threads,
+            &mut pipeline,
+            &profile,
+            control,
+            request
+                .area_only
+                .then(|| input_area::InputArea::new(bounds, request.max_zoom)),
+            request.memory_budget.as_ref(),
+            None,
+            None,
+            &mut progress,
+            warnings,
+        )?,
+        Some(shards) => {
+            // OTC_GLOBAL_RELATIONS: the input's relations alone, such as
+            // `osmium cat -t relation`, for the membership order.
+            let global = std::env::var("OTC_GLOBAL_RELATIONS")
+                .ok()
+                .map(|path| ingest::global_membership_keys(path.as_ref(), &request.temp_dir))
+                .transpose()?
+                .map(Arc::new);
+            let size = |path: &PathBuf| std::fs::metadata(path).map_or(0, |m| m.len());
+            let total: u64 = shards.iter().map(|(path, _)| size(path)).sum();
+            for (number, (path, own)) in shards.iter().enumerate() {
+                let shard_start = Instant::now();
+                // Each shard's pass 2 adds only its share of the input's.
+                let budget = request
+                    .memory_budget
+                    .map(|budget| budget.for_shard(size(path), total));
+                // Resets the peak resident size, so each shard reports its own.
+                let _ = std::fs::write("/proc/self/clear_refs", "5");
+                ingest::read_osm(
+                    path,
+                    &request.temp_dir,
+                    request.threads,
+                    &mut pipeline,
+                    &profile,
+                    control,
+                    None,
+                    budget.as_ref(),
+                    Some(own.clone()),
+                    global.clone(),
+                    &mut progress,
+                    warnings,
+                )?;
+                pipeline.sync()?;
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"shard": number, "path": path,
+                        "seconds": shard_start.elapsed().as_secs_f64(),
+                        "rss_hwm_kib": shard_hwm_kib()})
+                );
+            }
+            if let Some((_, own)) = shards.first()
+                && own.polygon.is_some()
+            {
+                let rendered = own.rendered.lock().expect("rendered");
+                let deferred = own.deferred.lock().expect("deferred");
+                let nowhere = deferred.iter().filter(|id| !rendered.contains(id)).count();
+                eprintln!(
+                    "{}",
+                    serde_json::json!({"area_relations_rendered": rendered.len(),
+                        "held_incomplete": deferred.len(), "complete_nowhere": nowhere})
+                );
+            }
+            osm_pbf_ingest::blob_index::PbfBlobIndex::scan(&request.input_pbf)
+                .ok()
+                .map(|index| index.header().clone())
+        }
+    };
     let mut profile = Arc::into_inner(profile).ok_or("Render workers still hold the profile")?;
     for (_, contribution) in pipeline.take_contributions() {
         profile.apply(contribution);
@@ -1003,6 +1118,15 @@ fn render<P: profile::Profile>(
             .unwrap_or_default(),
         data_layers,
     })
+}
+
+/// Experiment: the peak resident set size since the last reset, in KiB.
+fn shard_hwm_kib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
 }
 
 /// How many features of a data layer travel to the renderers together.

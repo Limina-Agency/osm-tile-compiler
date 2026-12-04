@@ -21,6 +21,8 @@
 //! crossing that falls on a vertex, a star that does not alternate) returns
 //! `None`, and the caller runs `node_float` and `build`.
 
+use super::graph::{edge_end_order, place_free_holes};
+use super::noding::{along, intersections, key};
 use super::*;
 
 struct Segment {

@@ -162,15 +162,14 @@ fn generalize_world_line(
     tolerance: f64,
     min_length: f64,
 ) -> Option<Vec<WorldPoint>> {
-    let line = dedupe_adjacent_world(line);
+    let mut line = dedupe_adjacent_world(line);
     if line.len() < 2 {
         return None;
     }
-    let simplified = if tolerance > 0.0 {
-        simplify_world_polyline(&line, tolerance)
-    } else {
-        line
-    };
+    if tolerance > 0.0 {
+        simplify_world_polyline_in_place(&mut line, tolerance);
+    }
+    let simplified = line;
     if simplified.len() < 2 || world_polyline_length(&simplified) < min_length {
         None
     } else {
@@ -179,8 +178,15 @@ fn generalize_world_line(
 }
 
 fn simplify_world_polyline(points: &[WorldPoint], tolerance: f64) -> Vec<WorldPoint> {
+    let mut points = points.to_vec();
+    simplify_world_polyline_in_place(&mut points, tolerance);
+    points
+}
+
+/// `simplify_world_polyline`, keeping the points in place.
+fn simplify_world_polyline_in_place(points: &mut Vec<WorldPoint>, tolerance: f64) {
     if points.len() <= 2 {
-        return points.to_vec();
+        return;
     }
     let mut keep = vec![false; points.len()];
     keep[0] = true;
@@ -192,11 +198,11 @@ fn simplify_world_polyline(points: &[WorldPoint], tolerance: f64) -> Vec<WorldPo
         tolerance * tolerance,
         &mut keep,
     );
-    points
-        .iter()
-        .zip(keep)
-        .filter_map(|(point, keep)| keep.then_some(*point))
-        .collect()
+    let mut index = 0;
+    points.retain(|_| {
+        index += 1;
+        keep[index - 1]
+    });
 }
 
 fn simplify_world_range(
@@ -250,20 +256,11 @@ fn perpendicular_distance_sq(px: f64, py: f64, sx: f64, sy: f64, ex: f64, ey: f6
     ddx * ddx + ddy * ddy
 }
 
-fn dedupe_adjacent_world(points: Vec<WorldPoint>) -> Vec<WorldPoint> {
-    let mut deduped = Vec::with_capacity(points.len());
-    for point in points {
-        if deduped
-            .last()
-            .copied()
-            .map(|last: WorldPoint| approx_world_point(last, point))
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        deduped.push(point);
-    }
-    deduped
+/// Drops each point within `approx_world_point` of the last point kept.
+fn dedupe_adjacent_world(mut points: Vec<WorldPoint>) -> Vec<WorldPoint> {
+    // `dedup_by` hands over the point and the last one kept, in that order.
+    points.dedup_by(|point, last| approx_world_point(*last, *point));
+    points
 }
 
 fn approx_world_point(left: WorldPoint, right: WorldPoint) -> bool {

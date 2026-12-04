@@ -191,10 +191,9 @@ runs. The compile expects to spill three times its input PBF's size (2.5 to
 between them, each worker's next buffer holds the bytes still expected,
 spread over the runs left to 96. Near and past the estimate, a quarter of
 what was spilled is taken to be still to come. A buffer at most doubles at
-once and never exceeds its share of the sort memory: half of what is
-available when rendering starts (Linux: `MemAvailable` and cgroup limits;
-Windows: available physical memory; macOS: half the installed memory;
-elsewhere the buffers stay at 8 MiB). `--sort-memory <MIB>` or
+once and never exceeds its share of the sort memory: the sort's account in
+the compile's memory budget (see "Memory budget" below; elsewhere than Linux,
+macOS and Windows the buffers stay at 8 MiB). `--sort-memory <MIB>` or
 `BasemapRequest::sort_memory` sets it instead. When memory caps the
 buffers, as on a planet, an intermediate pass merges only the smallest runs
 needed to leave 128, which are the small early ones. Extracts that spill
@@ -227,6 +226,69 @@ machine with four times the memory per worker.
 | main | 30,032 | 7.4 s | 40.1 s | 452 MiB |
 | memory-sized, `--sort-memory 16` | 314 | 3.4 s | 34.5 s | 461 MiB |
 | memory-sized, `--sort-memory 64` | 148 | 0.0 s | 29.3 s | 502 MiB |
+
+### Memory budget
+
+Since 2026-12-03 (experiment branch) a compile works from one memory budget:
+`--memory` or `BasemapRequest::memory`, by default what the machine has
+available less a tenth or 512 MiB. On Linux the reading leaves the page
+cache no process maps out of a cgroup's usage, active pages too (counting
+only inactive ones made Germany's sort spill anywhere from 200 to 1,700 runs,
+depending on what had been read last); on macOS it is free, inactive,
+purgeable and speculative pages. `ResourcePlan` splits the budget into what
+the read stage holds (estimated at 0.30 bytes per input byte), 96 MiB per
+thread, the tile sort (half of the rest) and page cache for the node store
+(the other half). When half would hold runs too small for the final merge to
+take in one pass (about 3 bytes spilled per input byte, aimed at 96 runs),
+the sort takes what it needs, up to three quarters of the rest. Once pass 1 is done, the sort's share is worked out again from the
+memory the process holds then. Threads are cut below the core count only when
+each could not have 160 MiB. `--plan` prints the split, the disk space the
+compile needs and the warnings, and exits; a compile prints the same lines
+first, and refuses to start when the scratch disk can't hold the node store.
+
+osm-pbf-ingest maps the node store with `MADV_RANDOM`. Lookups jump around
+the whole file, and once it no longer fit in page cache the default readahead
+read 128 KiB per lookup and evicted the pages other lookups needed.
+
+Measured on 2026-12-02 and 03 in a cloud container (4 vCPU, 15 GiB, about
+500 MB/s disk), openstreetmap.fr Poland (2.44 GB), `--omit-sources all`,
+4 threads, page cache dropped before each run, the compile in a cgroup v1
+memory limit, which charges page cache too. One run each.
+
+| Build | Memory limit | Read stage | Disk read | Peak anonymous | Compile |
+|---|---|---|---|---|---|
+| main | none | 137 to 142 s | 2.3 GB | 1,666 MiB | 246 to 257 s |
+| branch | none | 138 s | 2.3 GB | 1,670 MiB | 255 s |
+| main | 2.6 GB | 292 s | 141 GB | 1,653 MiB | 404 s |
+| main + `MADV_RANDOM` | 2.6 GB | 211 s | 16 GB | 1,671 MiB | 323 s |
+| branch | 2.6 GB | 198 s | 10.5 GB | 1,325 MiB | 312 s |
+| main + `MADV_RANDOM` | 2.1 GB | 270 s | 29 GB | 1,671 MiB | 379 s |
+| branch | 2.1 GB | 238 s | 15 GB | 1,130 MiB | 377 s |
+
+Every archive is byte-identical. Under a limit the budget gives the sort less
+(318 MiB at 2.6 GB, 32 MiB at 2.1 GB, against up to 5.3 GiB without one), so
+the compile holds 20 to 32% less anonymous memory and leaves it to the node
+store's pages; at 2.1 GB that bought an intermediate merge of the runs and
+came out even. The speed under pressure is mostly the readahead hint's.
+
+Since 2026-12-03 (integration branch) pass 1 keeps only the relations the
+read stage uses: areas (`multipolygon`, `boundary`, `land_area`) and those
+whose memberships the profile reads. In Poland that is 175,000 of 292,000
+relations and 1.8 of 5.7 million members; bus and bicycle routes,
+restrictions and public transport go. A member's role is an interned handle,
+16 bytes a member rather than 40, and the ways relations join keep their node
+IDs as varint deltas. Same container, no limit, back to back:
+
+| Build | Held after pass 1 | Peak anonymous | Compile |
+|---|---|---|---|
+| integration, before | (0.47 GiB on 12-02) | 1,687 MiB | 191 s |
+| relations kept by the profile, roles interned | 353 MiB | 1,356 MiB | 200 s |
+| and packed member ways | 317 MiB | 1,177 MiB | 190 s |
+
+Berlin, Pomorskie, Malopolskie and Poland come out byte-identical. Under the
+2.6 GB limit the same Poland compile took 204 s (312 s on the experiment
+branch before today's perf branches joined it), with 1,028 MiB peak
+anonymous: the smaller read stage leaves the sort 509 MiB rather than 318.
 
 ### Sizing sort runs from the input
 

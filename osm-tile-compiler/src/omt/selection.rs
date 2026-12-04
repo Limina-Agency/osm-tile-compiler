@@ -22,6 +22,9 @@ fn known(index: usize) -> &'static str {
 pub(super) struct Selection {
     /// The selected layers, `LAYERS` then `sar`.
     layers: [bool; KNOWN],
+    /// Whether `layers` is every OpenMapTiles layer without `sar`, the
+    /// default, which `has_layer` answers without looking the name up.
+    default_layers: bool,
     /// `name:<lang>` attributes left out; empty when every language is kept.
     dropped_names: BTreeSet<String>,
     /// The data layers' names besides the profile's layers; they are
@@ -40,6 +43,7 @@ impl Default for Selection {
     fn default() -> Self {
         Self {
             layers: default_layers(),
+            default_layers: true,
             dropped_names: BTreeSet::new(),
             data_layers: BTreeSet::new(),
         }
@@ -76,6 +80,7 @@ impl Selection {
         };
         Ok(Self {
             layers,
+            default_layers: layers == default_layers(),
             dropped_names,
             data_layers: BTreeSet::new(),
         })
@@ -102,6 +107,12 @@ impl Selection {
     }
 
     pub fn has_layer(&self, layer: &str) -> bool {
+        // With the default layers every name but `sar` passes: a profile
+        // layer is selected and any other name passes on (data layers are
+        // never named like a profile layer). This is asked of every feature.
+        if self.default_layers {
+            return layer != sar::LAYER;
+        }
         if self.data_layers.contains(layer) {
             return true;
         }
@@ -262,6 +273,37 @@ mod tests {
             assert!(resolve(&[bad]).is_err(), "{bad}");
         }
         assert!(resolve(&["xx"]).unwrap_err().contains("zh-Hant"));
+    }
+
+    #[test]
+    fn default_layers_answer_like_the_lookup() {
+        let names: Vec<String> = LAYERS
+            .iter()
+            .chain([&sar::LAYER, &"", &"roads", &"my_data", &"water_name2"])
+            .map(|name| name.to_string())
+            .collect();
+        let full = Selection::new(None, None)
+            .unwrap()
+            .with_data_layers(["my_data"]);
+        let all = strings(&LAYERS);
+        let listed = Selection::new(Some(&all), None)
+            .unwrap()
+            .with_data_layers(["my_data"]);
+        assert!(full.default_layers && listed.default_layers);
+        let looked_up = Selection {
+            default_layers: false,
+            ..listed.clone()
+        };
+        for name in &names {
+            assert_eq!(full.has_layer(name), looked_up.has_layer(name), "{name}");
+            assert_eq!(listed.has_layer(name), looked_up.has_layer(name), "{name}");
+        }
+        assert!(!full.has_layer(sar::LAYER));
+        assert!(
+            !Selection::new(Some(&strings(&["poi"])), None)
+                .unwrap()
+                .default_layers
+        );
     }
 
     #[test]
