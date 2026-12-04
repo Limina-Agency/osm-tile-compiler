@@ -3436,11 +3436,14 @@ fn overlay_buffer_union_unbuffer(
         .iter()
         .map(Area::unsigned_area)
         .fold(0_f64, f64::max);
+    // FeatureMerge.bufferUnionUnbuffer: when the result lost area, unbuffer
+    // the buffered members before their union instead, and failing that
+    // union the members as they are, as jts_buffer::buffer_union_unbuffer.
     if largest > 100. * 256. && merged.unsigned_area() < largest * 0.95 {
-        let original = unary_union(cluster);
-        let alternate = buffer(&buffer(&original, distance), -distance);
+        let collection = MultiPolygon(expanded.into_iter().flat_map(|g| g.0).collect());
+        let alternate = buffer(&collection, -distance);
         if alternate.unsigned_area() < largest * 0.95 {
-            merged = original;
+            merged = unary_union(cluster);
         } else if alternate.unsigned_area() > merged.unsigned_area() {
             merged = alternate;
         }
@@ -3501,17 +3504,6 @@ fn line_merge_policy(layer: &str, zoom: u8, attrs: &AttrMap) -> Option<(f64, f64
     }
 }
 
-fn path_length(points: &[TilePoint]) -> f64 {
-    points
-        .windows(2)
-        .map(|w| {
-            ((f64::from(w[1].x) - f64::from(w[0].x)).powi(2)
-                + (f64::from(w[1].y) - f64::from(w[0].y)).powi(2))
-            .sqrt()
-        })
-        .sum()
-}
-
 fn snap_line_paths(paths: &mut Vec<Vec<TilePoint>>, scale_exp: u8) {
     for path in paths.iter_mut() {
         if scale_exp != 0 {
@@ -3534,7 +3526,10 @@ fn simplify_and_filter_lines(paths: &mut Vec<Vec<TilePoint>>, tolerance: f64, mi
     // LoopLineMerger keeps Edge.length from the snapped, unsimplified graph.
     // Recomputing it after DP incorrectly drops names near the length cutoff.
     let retain: Vec<_> = if minimum > 0. {
-        paths.iter().map(|p| path_length(p) >= minimum).collect()
+        paths
+            .iter()
+            .map(|p| super::line_merge::path_length(p) >= minimum)
+            .collect()
     } else {
         vec![]
     };
@@ -5023,7 +5018,7 @@ mod tests {
         ];
         for threshold in [0., 0.1, 5., 5.1] {
             let mut expected = paths.clone();
-            expected.retain(|p| path_length(p) >= threshold);
+            expected.retain(|p| super::super::line_merge::path_length(p) >= threshold);
             let mut actual = paths.clone();
             simplify_and_filter_lines(&mut actual, 0., threshold);
             assert_eq!(actual, expected);

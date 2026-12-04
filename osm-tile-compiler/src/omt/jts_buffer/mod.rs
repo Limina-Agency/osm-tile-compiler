@@ -56,7 +56,8 @@ use super::jts_intersection;
 
 use bound::eroded_hull_area;
 use graph::{Mode, build};
-use java_math::{java_hypot, java_round};
+pub(super) use java_math::java_hypot;
+use java_math::java_round;
 use noding::{Curve, Noded, node_float, node_snap_round, noding_valid};
 use offset::add_polygon;
 use overlay::{area_curve, envelope_of, str_tree, union_tree};
