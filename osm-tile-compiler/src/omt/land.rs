@@ -4,8 +4,13 @@
 use super::types::{Feature, Source, TOP, java_meters, parse_number, parse_profile_double};
 use serde_json::json;
 
-fn listed(value: &str, values: &str) -> bool {
-    !value.is_empty() && values.split_whitespace().any(|v| v == value)
+/// Whether `value` is one of the listed words. Upstream lists them in one
+/// space-separated string; a `match` on the words answers the same (an empty
+/// value is never a word) without splitting the list on every call.
+macro_rules! listed {
+    ($value:expr, $($word:literal)|+) => {
+        matches!($value, $($word)|+)
+    };
 }
 fn first<'a>(source: &'a Source, keys: &[&str]) -> &'a str {
     keys.iter()
@@ -30,25 +35,51 @@ fn material_color(value: &str) -> Option<&'static str> {
 }
 fn cover_class(value: &str) -> Option<&'static str> {
     Some(
-        if listed(value, "farmland farm orchard vineyard plant_nursery") {
-            "farmland"
-        } else if listed(value, "glacier ice_shelf") {
-            "ice"
-        } else if listed(value, "wood forest") {
-            "wood"
-        } else if listed(value, "bare_rock scree") {
-            "rock"
-        } else if listed(
+        if listed!(
             value,
-            "fell flowerbed grassland heath scrub shrubbery tundra grass meadow allotments park village_green recreation_ground garden golf_course",
+            "farmland" | "farm" | "orchard" | "vineyard" | "plant_nursery"
+        ) {
+            "farmland"
+        } else if listed!(value, "glacier" | "ice_shelf") {
+            "ice"
+        } else if listed!(value, "wood" | "forest") {
+            "wood"
+        } else if listed!(value, "bare_rock" | "scree") {
+            "rock"
+        } else if listed!(
+            value,
+            "fell"
+                | "flowerbed"
+                | "grassland"
+                | "heath"
+                | "scrub"
+                | "shrubbery"
+                | "tundra"
+                | "grass"
+                | "meadow"
+                | "allotments"
+                | "park"
+                | "village_green"
+                | "recreation_ground"
+                | "garden"
+                | "golf_course"
         ) {
             "grass"
-        } else if listed(
+        } else if listed!(
             value,
-            "wetland bog swamp wet_meadow marsh reedbed saltern tidalflat saltmarsh mangrove",
+            "wetland"
+                | "bog"
+                | "swamp"
+                | "wet_meadow"
+                | "marsh"
+                | "reedbed"
+                | "saltern"
+                | "tidalflat"
+                | "saltmarsh"
+                | "mangrove"
         ) {
             "wetland"
-        } else if listed(value, "beach sand dune") {
+        } else if listed!(value, "beach" | "sand" | "dune") {
             "sand"
         } else {
             return None;
@@ -106,9 +137,9 @@ pub fn process(source: &Source, out: &mut Vec<Feature>) {
     }
     if (source.has("building")
         || source.has("building:part")
-        || listed(source.tag("aeroway"), "terminal hangar"))
-        && !listed(source.tag("building"), "no none No")
-        && !listed(source.tag("building:part"), "no none No")
+        || listed!(source.tag("aeroway"), "terminal" | "hangar"))
+        && !listed!(source.tag("building"), "no" | "none" | "No")
+        && !listed!(source.tag("building:part"), "no" | "none" | "No")
         && source.tag("man_made") != "bridge"
         && source.tag("location") != "underground"
     {
@@ -165,24 +196,63 @@ pub fn process(source: &Source, out: &mut Vec<Feature>) {
             out.push(f);
         }
     }
-    let cover_keys = [
-        (
-            "landuse",
-            "allotments farm farmland orchard flowerbed plant_nursery vineyard grass grassland meadow forest village_green recreation_ground",
-        ),
-        (
-            "natural",
-            "wood wetland fell grassland heath scrub shrubbery tundra glacier bare_rock scree beach sand dune",
-        ),
-        ("leisure", "park garden golf_course"),
-        (
-            "wetland",
-            "bog swamp wet_meadow marsh reedbed saltern tidalflat saltmarsh mangrove",
-        ),
-    ];
-    if let Some(subclass) = cover_keys
-        .iter()
-        .find_map(|(key, values)| listed(source.tag(key), values).then_some(source.tag(key)))
+    // The first of these keys whose value is listed for it; the lists are
+    // the upstream `landcover` mapping's.
+    let cover = |key| {
+        let value = source.tag(key);
+        match key {
+            "landuse" => listed!(
+                value,
+                "allotments"
+                    | "farm"
+                    | "farmland"
+                    | "orchard"
+                    | "flowerbed"
+                    | "plant_nursery"
+                    | "vineyard"
+                    | "grass"
+                    | "grassland"
+                    | "meadow"
+                    | "forest"
+                    | "village_green"
+                    | "recreation_ground"
+            ),
+            "natural" => listed!(
+                value,
+                "wood"
+                    | "wetland"
+                    | "fell"
+                    | "grassland"
+                    | "heath"
+                    | "scrub"
+                    | "shrubbery"
+                    | "tundra"
+                    | "glacier"
+                    | "bare_rock"
+                    | "scree"
+                    | "beach"
+                    | "sand"
+                    | "dune"
+            ),
+            "leisure" => listed!(value, "park" | "garden" | "golf_course"),
+            _ => listed!(
+                value,
+                "bog"
+                    | "swamp"
+                    | "wet_meadow"
+                    | "marsh"
+                    | "reedbed"
+                    | "saltern"
+                    | "tidalflat"
+                    | "saltmarsh"
+                    | "mangrove"
+            ),
+        }
+        .then_some(value)
+    };
+    if let Some(subclass) = ["landuse", "natural", "leisure", "wetland"]
+        .into_iter()
+        .find_map(cover)
         && let Some(class) = cover_class(subclass)
     {
         // Above z13 the thresholds end and Planetiler's defaults apply: 1 pixel
@@ -214,23 +284,33 @@ pub fn process(source: &Source, out: &mut Vec<Feature>) {
             out.push(f);
         }
     }
-    let use_keys = [
-        (
-            "landuse",
-            "railway cemetery military quarry residential commercial industrial garages retail",
-        ),
-        (
-            "amenity",
-            "bus_station school university kindergarten college library hospital grave_yard",
-        ),
-        ("leisure", "stadium pitch playground track"),
-        ("tourism", "theme_park zoo"),
-        ("place", "suburb quarter neighbourhood"),
-        ("waterway", "dam"),
-    ];
-    if use_keys
-        .iter()
-        .any(|(key, values)| listed(source.tag(key), values))
+    if listed!(
+        source.tag("landuse"),
+        "railway"
+            | "cemetery"
+            | "military"
+            | "quarry"
+            | "residential"
+            | "commercial"
+            | "industrial"
+            | "garages"
+            | "retail"
+    ) || listed!(
+        source.tag("amenity"),
+        "bus_station"
+            | "school"
+            | "university"
+            | "kindergarten"
+            | "college"
+            | "library"
+            | "hospital"
+            | "grave_yard"
+    ) || listed!(
+        source.tag("leisure"),
+        "stadium" | "pitch" | "playground" | "track"
+    ) || listed!(source.tag("tourism"), "theme_park" | "zoo")
+        || listed!(source.tag("place"), "suburb" | "quarter" | "neighbourhood")
+        || listed!(source.tag("waterway"), "dam")
     {
         let class = first(
             source,
@@ -243,7 +323,10 @@ pub fn process(source: &Source, out: &mut Vec<Feature>) {
         } else {
             class
         };
-        let min = if listed(class, "residential suburb quarter neighbourhood") {
+        let min = if listed!(
+            class,
+            "residential" | "suburb" | "quarter" | "neighbourhood"
+        ) {
             6
         } else {
             9

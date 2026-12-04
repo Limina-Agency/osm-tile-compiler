@@ -116,6 +116,15 @@ pub struct BasemapRequest {
     /// whose available memory isn't read, the default keeps 8 MiB per
     /// thread; an app that compiles large extracts there can set this.
     pub sort_memory: Option<u64>,
+    /// The memory, in bytes, the whole compile may use [default: what the
+    /// machine has available when it starts, less a tenth or 512 MiB]. It is
+    /// split as [`ResourcePlan`](crate::ResourcePlan) shows: what the read
+    /// stage holds, the threads' scratch, the tile sort's buffers (unless
+    /// `sort_memory` sets them) and the page cache left for the node store.
+    /// The sort's share is worked out again once the extract is indexed, from
+    /// the memory the compile then holds. Where the system doesn't say how
+    /// much is available and this is unset, the sort keeps its fixed buffers.
+    pub memory: Option<u64>,
     /// Whether to write a merge cache index beside the archive, and an
     /// earlier archive to reuse unchanged tile layers from [default:
     /// neither]. Experimental. Reuse makes a compile after an OSM update
@@ -191,6 +200,7 @@ impl BasemapRequest {
             building_levels: false,
             search_index: false,
             sort_memory: None,
+            memory: None,
             merge_cache: crate::MergeCacheOptions::default(),
             resume: false,
             schema: crate::TileSchema::OpenMapTiles,
@@ -572,6 +582,7 @@ fn compile(
         omit_sources: request.omit_sources.clone(),
         area_only: request.area.read == ReadScope::NearArea,
         sort_memory: request.sort_memory,
+        memory_budget: None,
         format: request.output_format(),
         merge_cache: request.merge_cache.clone(),
         schema: request.schema.configured(),
@@ -637,6 +648,21 @@ fn compile(
         }
     }
     compile_request.temp_dir = scratch.path.clone();
+    if matches!(resumed, None | Some(ResumePoint::ReadSources)) {
+        let plan = crate::ResourcePlan::for_request(request, Some(request.threads));
+        if let Some(error) = plan.disk_error() {
+            return Err(error);
+        }
+        if compile_request.sort_memory.is_none() {
+            compile_request.sort_memory = plan.sort;
+        }
+        let pbf_bytes = std::iter::once(&request.input_pbf)
+            .chain(&request.extra_inputs)
+            .filter_map(|path| std::fs::metadata(path).ok())
+            .map(|metadata| metadata.len())
+            .sum();
+        compile_request.memory_budget = plan.budget(pbf_bytes);
+    }
     if !request.extra_inputs.is_empty() && matches!(resumed, None | Some(ResumePoint::ReadSources))
     {
         compile_request.input_pbf = match checkpoints.as_ref().and_then(Checkpoints::merged_extract)

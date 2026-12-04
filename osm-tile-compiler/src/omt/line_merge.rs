@@ -7,11 +7,12 @@
 //! See `LICENSE.planetiler` and `LICENSE.jts-edl-1.0.txt` in this directory.
 
 use crate::tile_geometry::TilePoint;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
 #[cfg(test)]
-use std::collections::BTreeMap;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy)]
 struct QueueItem {
@@ -78,11 +79,13 @@ fn node_and_deduplicate(paths: &mut Vec<Vec<TilePoint>>) {
     }
     paths.retain(|path| path.len() >= 2);
     // Only looked up, never iterated, so the map's order cannot matter.
-    let mut counts = FxHashMap::<TilePoint, usize>::default();
+    let total = paths.iter().map(Vec::len).sum();
+    let mut counts =
+        FxHashMap::<TilePoint, u32>::with_capacity_and_hasher(total, Default::default());
     for point in paths.iter().flatten() {
         *counts.entry(*point).or_default() += 1;
     }
-    let mut segments = Vec::new();
+    let mut segments = Vec::with_capacity(paths.len());
     for path in paths.drain(..) {
         let mut start = 0;
         for i in 1..path.len() - 1 {
@@ -91,26 +94,80 @@ fn node_and_deduplicate(paths: &mut Vec<Vec<TilePoint>>) {
                 start = i;
             }
         }
-        segments.push(path[start..].to_vec());
+        if start == 0 {
+            segments.push(path);
+        } else {
+            segments.push(path[start..].to_vec());
+        }
     }
-    // Membership only: segments keep their input order.
-    let mut unique = FxHashSet::default();
+    // Membership only: segments keep their input order. A segment is the same
+    // edge as an earlier one when their keys match: the segment itself for a
+    // closed loop or when it reads no later forwards than backwards
+    // (lexicographically), else the segment reversed. Java Node.addEdge
+    // compares directed coordinates at the start node; for a closed loop both
+    // orientations start at that same node, so a reversed loop remains a
+    // distinct input edge until graph merging.
+    fn forwards(segment: &[TilePoint]) -> bool {
+        segment.first() == segment.last() || segment.iter().le(segment.iter().rev())
+    }
+    fn key_hash(segment: &[TilePoint], forward: bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = rustc_hash::FxHasher::default();
+        segment.len().hash(&mut hasher);
+        if forward {
+            segment.iter().for_each(|p| p.hash(&mut hasher));
+        } else {
+            segment.iter().rev().for_each(|p| p.hash(&mut hasher));
+        }
+        hasher.finish()
+    }
+    fn same_key(a: &[TilePoint], a_forward: bool, b: &[TilePoint], b_forward: bool) -> bool {
+        a.len() == b.len()
+            && match (a_forward, b_forward) {
+                (true, true) => a == b,
+                (false, false) => a.iter().rev().eq(b.iter().rev()),
+                _ => a.iter().eq(b.iter().rev()),
+            }
+    }
+    // Hash of a key to the first kept segment with it; `next` chains kept
+    // segments whose keys share a hash.
+    let mut first =
+        FxHashMap::<u64, u32>::with_capacity_and_hasher(segments.len(), Default::default());
+    let mut next: Vec<u32> = Vec::with_capacity(segments.len());
+    let mut kept_forward: Vec<bool> = Vec::with_capacity(segments.len());
     for segment in segments {
         if segment.len() < 2 {
             continue;
         }
-        // Java Node.addEdge compares directed coordinates at the start node.
-        // For a closed loop both orientations start at that same node, so a
-        // reversed loop remains a distinct input edge until graph merging.
-        // Vec ordering is the iterators' lexicographic ordering.
-        let key = if segment.first() == segment.last() || segment.iter().le(segment.iter().rev()) {
-            segment.clone()
-        } else {
-            segment.iter().rev().copied().collect()
-        };
-        if unique.insert(key) {
-            paths.push(segment);
+        let forward = forwards(&segment);
+        let hash = key_hash(&segment, forward);
+        let index = paths.len() as u32;
+        match first.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(index);
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let mut at = *slot.get();
+                loop {
+                    let k = at as usize;
+                    if same_key(&paths[k], kept_forward[k], &segment, forward) {
+                        break;
+                    }
+                    if next[k] == u32::MAX {
+                        next[k] = index;
+                        at = index;
+                        break;
+                    }
+                    at = next[k];
+                }
+                if at != index {
+                    continue;
+                }
+            }
         }
+        next.push(u32::MAX);
+        kept_forward.push(forward);
+        paths.push(segment);
     }
 }
 
@@ -233,7 +290,7 @@ struct DirectedEdge {
 
 struct GraphNode {
     point: TilePoint,
-    incident: Vec<DirectedEdge>,
+    incident: SmallVec<[DirectedEdge; 4]>,
 }
 
 struct GraphEdge {
@@ -245,6 +302,16 @@ struct GraphEdge {
 }
 
 #[derive(Default)]
+struct Scratch {
+    incident: Vec<DirectedEdge>,
+    angles: Vec<f64>,
+    pairs: Vec<(f64, usize, usize)>,
+    used: Vec<usize>,
+    keep: Vec<bool>,
+    ranges: Vec<(usize, usize)>,
+}
+
+#[derive(Default)]
 struct LineGraph {
     nodes: Vec<GraphNode>,
     node_index: FxHashMap<TilePoint, usize>,
@@ -252,6 +319,14 @@ struct LineGraph {
 }
 
 impl LineGraph {
+    fn with_capacity(edges: usize) -> Self {
+        Self {
+            nodes: Vec::with_capacity(edges * 2),
+            node_index: FxHashMap::with_capacity_and_hasher(edges * 2, Default::default()),
+            edges: Vec::with_capacity(edges * 2),
+        }
+    }
+
     fn node(&mut self, point: TilePoint) -> usize {
         if let Some(&index) = self.node_index.get(&point) {
             return index;
@@ -259,7 +334,7 @@ impl LineGraph {
         let index = self.nodes.len();
         self.nodes.push(GraphNode {
             point,
-            incident: Vec::new(),
+            incident: SmallVec::new(),
         });
         self.node_index.insert(point, index);
         index
@@ -293,7 +368,7 @@ impl LineGraph {
         if directed.forward { edge.to } else { edge.from }
     }
 
-    /// `angle(&self.oriented(directed), true)`, without the copy.
+    /// The angle at which the directed edge leaves its start node.
     fn start_angle(&self, directed: DirectedEdge) -> f64 {
         angle(&self.edges[directed.edge].points, directed.forward)
     }
@@ -309,15 +384,6 @@ impl LineGraph {
             (false, false) => pa.iter().rev().eq(pb.iter().rev()),
             (true, false) => pa.iter().eq(pb.iter().rev()),
             (false, true) => pa.iter().rev().eq(pb.iter()),
-        }
-    }
-
-    fn oriented(&self, directed: DirectedEdge) -> Vec<TilePoint> {
-        let edge = &self.edges[directed.edge];
-        if directed.forward {
-            edge.points.clone()
-        } else {
-            edge.points.iter().rev().copied().collect()
         }
     }
 
@@ -346,9 +412,21 @@ impl LineGraph {
         let from = self.other(a);
         let to = self.other(b);
         let length = self.edges[a.edge].length + self.edges[b.edge].length;
-        let mut points = self.oriented(a);
-        points.reverse();
-        points.extend(self.oriented(b).into_iter().skip(1));
+        // Both edges are removed below and a removed edge's points are never
+        // read again, so they are moved rather than copied.
+        debug_assert_ne!(a.edge, b.edge);
+        let mut points = std::mem::take(&mut self.edges[a.edge].points);
+        let second = std::mem::take(&mut self.edges[b.edge].points);
+        // `a` oriented, then reversed: `a` as stored when it runs backwards.
+        if a.forward {
+            points.reverse();
+        }
+        points.reserve(second.len().saturating_sub(1));
+        if b.forward {
+            points.extend_from_slice(&second[1..]);
+        } else {
+            points.extend(second.iter().rev().skip(1));
+        }
         self.remove(a.edge);
         self.remove(b.edge);
         debug_assert_eq!(points[0], self.nodes[from].point);
@@ -559,10 +637,10 @@ impl LineGraph {
         }
     }
 
-    fn simplify(&mut self, tolerance: f64) {
+    fn simplify(&mut self, tolerance: f64, scratch: &mut Scratch) {
         for edge in &mut self.edges {
             if edge.alive {
-                simplify_path(&mut edge.points, tolerance);
+                simplify_path(&mut edge.points, tolerance, scratch);
             }
         }
         for index in 0..self.edges.len() {
@@ -576,9 +654,11 @@ impl LineGraph {
         }
     }
 
-    fn remove_duplicates(&mut self) {
+    fn remove_duplicates(&mut self, scratch: &mut Scratch) {
+        let incident = &mut scratch.incident;
         for node in 0..self.nodes.len() {
-            let incident = self.nodes[node].incident.clone();
+            incident.clear();
+            incident.extend_from_slice(&self.nodes[node].incident);
             for i in 0..incident.len() {
                 let a = incident[i];
                 if !self.edges[a.edge].alive {
@@ -596,43 +676,55 @@ impl LineGraph {
         }
     }
 
-    fn stroke_merge(&mut self) {
+    fn stroke_merge(&mut self, scratch: &mut Scratch) {
+        let Scratch {
+            incident,
+            angles,
+            pairs,
+            used,
+            ..
+        } = scratch;
         for node in 0..self.nodes.len() {
-            let incident = self.nodes[node].incident.clone();
-            if incident.len() < 2 {
+            if self.nodes[node].incident.len() < 2 {
                 continue;
             }
-            let mut pairs = Vec::new();
+            incident.clear();
+            incident.extend_from_slice(&self.nodes[node].incident);
+            // Every angle before any merge, as the pairs below are listed.
+            angles.clear();
+            angles.extend(incident.iter().map(|d| self.start_angle(*d)));
+            pairs.clear();
             for i in 0..incident.len() {
                 for j in i + 1..incident.len() {
-                    let a = incident[i];
-                    let b = incident[j];
-                    if a.edge == b.edge {
+                    if incident[i].edge == incident[j].edge {
                         continue;
                     }
-                    pairs.push((separation(self.start_angle(a), self.start_angle(b)), i, j));
+                    pairs.push((separation(angles[i], angles[j]), i, j));
                 }
             }
+            // Stable, so tied angles keep their enumeration order.
             pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut used = BTreeSet::new();
-            for (_, i, j) in pairs.into_iter().rev() {
+            used.clear();
+            for &(_, i, j) in pairs.iter().rev() {
                 let a = incident[i];
                 let b = incident[j];
                 if !used.contains(&a.edge) && !used.contains(&b.edge) {
                     self.merge_two(a, b);
-                    used.insert(a.edge);
-                    used.insert(b.edge);
+                    used.push(a.edge);
+                    used.push(b.edge);
                 }
             }
         }
     }
 
-    fn output(&self) -> Vec<Vec<TilePoint>> {
+    /// The live edges, each as stored, in node order; consumes their points.
+    fn output(&mut self) -> Vec<Vec<TilePoint>> {
         let mut result = Vec::new();
         for node in &self.nodes {
             for directed in &node.incident {
-                if directed.forward && self.edges[directed.edge].alive {
-                    result.push(self.edges[directed.edge].points.clone());
+                let edge = &mut self.edges[directed.edge];
+                if directed.forward && edge.alive {
+                    result.push(std::mem::take(&mut edge.points));
                 }
             }
         }
@@ -651,14 +743,18 @@ fn path_length(points: &[TilePoint]) -> f64 {
         .sum()
 }
 
-fn simplify_path(points: &mut Vec<TilePoint>, tolerance: f64) {
+fn simplify_path(points: &mut Vec<TilePoint>, tolerance: f64, scratch: &mut Scratch) {
     if points.len() <= 2 {
         return;
     }
-    let mut keep = vec![false; points.len()];
+    let keep = &mut scratch.keep;
+    keep.clear();
+    keep.resize(points.len(), false);
     keep[0] = true;
     keep[points.len() - 1] = true;
-    let mut pending = vec![(0, points.len() - 1)];
+    let pending = &mut scratch.ranges;
+    pending.clear();
+    pending.push((0, points.len() - 1));
     while let Some((first, last)) = pending.pop() {
         let a = points[first];
         let b = points[last];
@@ -720,7 +816,8 @@ pub(super) fn merge_graph_with_pruning(
     minimum: f64,
 ) {
     node_and_deduplicate(paths);
-    let mut graph = LineGraph::default();
+    let mut graph = LineGraph::with_capacity(paths.len());
+    let mut scratch = Scratch::default();
     for path in paths.drain(..) {
         let length = path_length(&path);
         if length > 0. {
@@ -733,10 +830,10 @@ pub(super) fn merge_graph_with_pruning(
         graph.degree_two_merge();
         graph.remove_short_stubs(minimum.min(8.));
     }
-    graph.simplify(tolerance);
-    graph.remove_duplicates();
+    graph.simplify(tolerance, &mut scratch);
+    graph.remove_duplicates(&mut scratch);
     graph.degree_two_merge();
-    graph.stroke_merge();
+    graph.stroke_merge(&mut scratch);
     graph.degree_two_merge();
     if minimum > 0. {
         graph.remove_short_edges(minimum);
@@ -990,10 +1087,11 @@ mod tests {
         graph.degree_two_merge();
         graph.break_short_loops(32.);
         graph.degree_two_merge();
-        graph.simplify(1.6);
-        graph.remove_duplicates();
+        let mut scratch = Scratch::default();
+        graph.simplify(1.6, &mut scratch);
+        graph.remove_duplicates(&mut scratch);
         graph.degree_two_merge();
-        graph.stroke_merge();
+        graph.stroke_merge(&mut scratch);
         graph.degree_two_merge();
         let paths = graph.output();
         assert_eq!(

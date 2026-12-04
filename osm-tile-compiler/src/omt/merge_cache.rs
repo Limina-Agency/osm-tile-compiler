@@ -73,13 +73,19 @@ pub(super) struct TileEntry {
 }
 
 thread_local! {
-    static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
 /// The hash of a layer's records, in the order the encoder receives them.
 /// `top` is the zoom the post-processing treats as the archive's top, which
-/// changes how a layer merges.
-pub(super) fn layer_key(tile_id: u64, top: u8, name: &str, records: &[EncodedRecord]) -> Key {
+/// changes how a layer merges. Fails on a record whose payload is corrupt.
+pub(super) fn layer_key(
+    tile_id: u64,
+    top: u8,
+    name: &str,
+    records: &[EncodedRecord],
+) -> Result<Key, String> {
     let mut hash = Sha256::new();
     hash.update((FINGERPRINT.len() as u64).to_le_bytes());
     hash.update(FINGERPRINT.as_bytes());
@@ -90,23 +96,27 @@ pub(super) fn layer_key(tile_id: u64, top: u8, name: &str, records: &[EncodedRec
     hash.update((records.len() as u64).to_le_bytes());
     // Records are small: hashing them as one buffer is faster than four
     // updates each.
-    SCRATCH.with_borrow_mut(|bytes| {
+    // The payloads as frames hold them, which the keys were first made of.
+    SCRATCH.with_borrow_mut(|(bytes, payload)| {
         bytes.clear();
         for record in records {
+            payload.clear();
+            record.payload.join(payload)?;
             bytes.extend_from_slice(&record.key.sort_key.to_le_bytes());
             bytes.extend_from_slice(&record.key.id.to_le_bytes());
-            bytes.extend_from_slice(&(record.payload.len() as u64).to_le_bytes());
-            bytes.extend_from_slice(&record.payload);
+            bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(payload);
         }
         hash.update(&bytes[..]);
         if bytes.capacity() > 64 << 20 {
             *bytes = Vec::new();
         }
-    });
+        Ok::<_, String>(())
+    })?;
     let digest = hash.finalize();
     let mut key = [0; 16];
     key.copy_from_slice(&digest[..16]);
-    key
+    Ok(key)
 }
 
 /// What a compile did with the cache.

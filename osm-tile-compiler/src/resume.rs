@@ -470,6 +470,7 @@ pub(crate) fn fingerprint(
     let mut options = compile.clone();
     options.threads = 0;
     options.sort_memory = None;
+    options.memory_budget = None;
     options.temp_dir = PathBuf::new();
     let mut hasher = Sha256::new();
     let mut add = |part: &str| {
