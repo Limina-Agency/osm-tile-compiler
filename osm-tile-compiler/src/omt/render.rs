@@ -1192,11 +1192,7 @@ pub(super) fn emit_records(
         if attributes.contains_key("_numpoints") {
             attributes.insert("_numpoints".into(), AttrValue::Int(num_points as i64));
         }
-        let grid_size = feature
-            .grid_size_by_zoom
-            .iter()
-            .find(|(upper, _)| z <= *upper)
-            .map_or(feature.grid_size, |(_, v)| *v);
+        let grid_size = feature.grid_size;
         let grid_limit = feature
             .grid_limits_by_zoom
             .iter()
@@ -3904,5 +3900,73 @@ mod tests {
                 assert_eq!(record.geometry, TileGeometry::Point(vec![wanted]));
             }
         }
+    }
+
+    #[test]
+    fn exact_java_contracted_float_snaps_to_same_integer_rings() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/omt-landuse-18255700-buffer-cluster.json"
+        ))
+        .unwrap();
+        let float_groups: Vec<crate::coordinate_groups::WorldRingGroup> =
+            serde_json::from_value(fixture["java_contracted_mvt"].clone()).unwrap();
+        let expected: Vec<crate::coordinate_groups::WorldRingGroup> =
+            serde_json::from_value(fixture["java_snapped_mvt"].clone()).unwrap();
+        let crate::tile_geometry::TileGeometry::Polygon(actual) =
+            super::snap_float_polygon_groups(float_groups).unwrap()
+        else {
+            panic!("snapped Java polygon must remain a polygon")
+        };
+        let canonical_ring = |mut ring: Vec<(i32, i32)>| {
+            assert_eq!(ring.first(), ring.last());
+            ring.pop();
+            let mut choices = Vec::with_capacity(ring.len() * 2);
+            for direction in [ring.clone(), ring.into_iter().rev().collect()] {
+                for start in 0..direction.len() {
+                    choices.push(
+                        direction[start..]
+                            .iter()
+                            .chain(&direction[..start])
+                            .copied()
+                            .collect::<Vec<_>>(),
+                    );
+                }
+            }
+            choices.into_iter().min().unwrap()
+        };
+        let mut actual = actual
+            .iter()
+            .map(|group| {
+                let exterior = canonical_ring(group.exterior.iter().map(|p| (p.x, p.y)).collect());
+                let mut holes = group
+                    .holes
+                    .iter()
+                    .map(|h| canonical_ring(h.iter().map(|p| (p.x, p.y)).collect()))
+                    .collect::<Vec<_>>();
+                holes.sort();
+                (exterior, holes)
+            })
+            .collect::<Vec<_>>();
+        let mut expected = expected
+            .iter()
+            .map(|group| {
+                let convert = |p: &crate::coordinate_groups::WorldPoint| {
+                    assert_eq!(p.x.fract(), 0.0);
+                    assert_eq!(p.y.fract(), 0.0);
+                    (p.x as i32, p.y as i32)
+                };
+                let exterior = canonical_ring(group.exterior.iter().map(convert).collect());
+                let mut holes = group
+                    .holes
+                    .iter()
+                    .map(|h| canonical_ring(h.iter().map(convert).collect()))
+                    .collect::<Vec<_>>();
+                holes.sort();
+                (exterior, holes)
+            })
+            .collect::<Vec<_>>();
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected);
     }
 }

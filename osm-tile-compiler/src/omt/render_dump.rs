@@ -195,11 +195,6 @@ pub(super) mod dump {
             out.push(*z);
             put_u64(out, *limit as u64);
         }
-        put_u64(out, f.grid_size_by_zoom.len() as u64);
-        for (z, size) in &f.grid_size_by_zoom {
-            out.push(*z);
-            put_f64(out, *size);
-        }
         out.push(u8::from(f.rank));
     }
 }
@@ -313,7 +308,6 @@ impl Reader<'_> {
             grid_limits_by_zoom: (0..self.u64())
                 .map(|_| (self.u8(), self.u64() as usize))
                 .collect(),
-            grid_size_by_zoom: (0..self.u64()).map(|_| (self.u8(), self.f64())).collect(),
             rank: self.u8() != 0,
         }
     }
