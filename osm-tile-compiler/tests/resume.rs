@@ -172,6 +172,10 @@ fn compile_args(inputs: &[PathBuf], output: &Path, sources: &Path, resume: bool)
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "only debug builds read the abort hook"
+)]
 fn a_killed_cli_compile_resumes_with_the_same_command() {
     let temp = tempfile::tempdir().unwrap();
     let sources = temp.path().join("sources");
