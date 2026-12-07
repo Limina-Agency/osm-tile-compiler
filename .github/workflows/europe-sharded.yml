@@ -1,0 +1,212 @@
+name: Europe sharded compile
+
+# Experiment: Geofabrik's Europe extract through the sharded read stage on a
+# GitHub-hosted runner (4 vCPU, 16 GB). The splitter from osm-pbf-ingest cuts
+# the extract into node-balanced shards; the compile reads them in turn into
+# one sort (OTC_SHARDS, OTC_GLOBAL_RELATIONS) and finishes once, globally.
+#
+# Disk is the tight part: the extract (~31 GB), its shards (~27 GB), the
+# compile's scratch and the archive do not fit the runner's free space, so
+# the job pools the root disk's and /mnt's free space into one volume and
+# drops the extract once it is split. The archive's header still comes from
+# a shard, which carries the extract's replication timestamp.
+#
+# Runs on a push to this branch, or by hand. Only the reports are kept unless
+# upload_archive is set.
+
+on:
+  push:
+    branches: [ci/europe-sharded-run]
+  workflow_dispatch:
+    inputs:
+      area:
+        description: Geofabrik extract path, such as europe or europe/germany
+        default: europe
+      shards:
+        description: Node-balanced shards (at most 64)
+        default: "64"
+      omit_sources:
+        description: Supplemental datasets to leave out (none, all, or a list)
+        default: none
+      upload_archive:
+        description: Keep the archive as a workflow artifact
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: europe-sharded
+  cancel-in-progress: false
+
+env:
+  AREA: ${{ inputs.area || 'europe' }}
+  SHARDS: ${{ inputs.shards || '64' }}
+  OMIT_SOURCES: ${{ inputs.omit_sources || 'none' }}
+  DATA: /data
+  LOGS: ${{ github.workspace }}/logs
+  CARGO_TERM_COLOR: never
+
+# Actions are pinned by commit; the comment names the tag.
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/powershell \
+            /usr/local/share/chromium /usr/local/lib/node_modules /opt/microsoft /opt/google \
+            /usr/lib/jvm /opt/az /usr/share/miniconda || true
+          sudo docker image prune --all --force > /dev/null || true
+          df -h
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: compiler
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Limina-Agency/osm-pbf-ingest
+          ref: main
+          path: ingest
+
+      - name: Build the compiler and the splitter
+        run: |
+          mkdir -p "$LOGS"
+          [ -x /usr/bin/time ] || sudo apt-get install -y -q time
+          (cd compiler && rustup toolchain install && cargo build --release --locked -p osm-tile-compiler)
+          (cd ingest && rustup toolchain install && cargo build --release --locked --example split_shards)
+          (cd compiler && git rev-parse HEAD; cd ../ingest && git rev-parse HEAD) | tee "$LOGS/revisions.txt"
+          rm -rf ~/.cargo/registry/src
+          df -h
+
+      - name: Pool the free disk space into one volume
+        run: |
+          set -x
+          gib=$((1024 * 1024 * 1024))
+          # Leaves room on / for the logs and the system.
+          root_free=$(df --output=avail -B1 / | tail -1)
+          root_size=$((root_free - 6 * gib))
+          images=()
+          sudo fallocate -l "$root_size" /pool-root.img
+          images+=(/pool-root.img)
+          if [ "$(findmnt -n -o SOURCE /mnt)" != "$(findmnt -n -o SOURCE /)" ] && [ -n "$(findmnt -n -o SOURCE /mnt)" ]; then
+            mnt_free=$(df --output=avail -B1 /mnt | tail -1)
+            sudo fallocate -l $((mnt_free - 1 * gib)) /mnt/pool-mnt.img
+            images+=(/mnt/pool-mnt.img)
+          fi
+          devices=()
+          for image in "${images[@]}"; do
+            devices+=("$(sudo losetup --find --show "$image")")
+          done
+          sudo pvcreate -f "${devices[@]}"
+          sudo vgcreate pool "${devices[@]}"
+          sudo lvcreate -l 100%FREE -n data pool
+          sudo mkfs.ext4 -q -m 0 -E lazy_itable_init=1,lazy_journal_init=1 /dev/pool/data
+          sudo mkdir -p "$DATA"
+          sudo mount -o noatime /dev/pool/data "$DATA"
+          sudo chown "$(id -u):$(id -g)" "$DATA"
+          df -h
+
+      - name: Watch memory and disk
+        run: |
+          nohup bash -c 'while true; do
+            echo "$(date -u +%FT%TZ) $(free -m | awk "/Mem:/ {print \"used_mib=\"\$3, \"avail_mib=\"\$7} /Swap:/ {print \"swap_mib=\"\$3}" | tr "\n" " ") data_used_gib=$(df --output=used -BG "$DATA" | tail -1 | tr -d " G") root_avail_gib=$(df --output=avail -BG / | tail -1 | tr -d " G")"
+            sleep 30
+          done' > "$LOGS/monitor.log" 2>&1 &
+
+      - name: Download the extract
+        run: |
+          name="$(basename "$AREA")"
+          base="https://download.geofabrik.de/$AREA"
+          start=$(date +%s)
+          curl -fsSL --retry 5 --retry-delay 30 -o "$DATA/$name.osm.pbf" "$base-latest.osm.pbf"
+          curl -fsSL --retry 5 -o "$DATA/$name.osm.pbf.md5" "$base-latest.osm.pbf.md5"
+          curl -fsSL --retry 5 -o "$DATA/$name.poly" "$base.poly"
+          echo "download_seconds=$(( $(date +%s) - start ))" | tee -a "$LOGS/timings.txt"
+          (cd "$DATA" && echo "$(cut -d' ' -f1 "$name.osm.pbf.md5")  $name.osm.pbf" | md5sum -c -)
+          ls -l "$DATA" | tee "$LOGS/extract.txt"
+          # The compile's bounds: the extract polygon's box.
+          python3 - "$DATA/$name.poly" > "$LOGS/bounds.txt" <<'EOF'
+          import sys
+          xs, ys = [], []
+          for line in open(sys.argv[1]):
+              parts = line.split()
+              if len(parts) == 2:
+                  try:
+                      x, y = float(parts[0]), float(parts[1])
+                  except ValueError:
+                      continue
+                  xs.append(x)
+                  ys.append(y)
+          print(f"{min(xs):.5f} {min(ys):.5f} {max(xs):.5f} {max(ys):.5f}")
+          EOF
+          cat "$LOGS/bounds.txt"
+          echo "NAME=$name" >> "$GITHUB_ENV"
+
+      - name: Resource plan for the whole extract
+        continue-on-error: true
+        run: |
+          compiler/target/release/osm-tile-compiler compile "$DATA/$NAME.osm.pbf" \
+            --output "$DATA/plan.pmtiles" --plan --threads 4 --bounds $(cat "$LOGS/bounds.txt") \
+            2>&1 | tee "$LOGS/plan.txt"
+
+      - name: Split into shards
+        run: |
+          mkdir -p "$DATA/shards"
+          /usr/bin/time -v -o "$LOGS/split.time" \
+            ingest/target/release/examples/split_shards "$DATA/$NAME.osm.pbf" "$DATA/shards" \
+            --balanced "$SHARDS" --zlib 1 > "$LOGS/split.json" 2> "$LOGS/split.err"
+          python3 -c "
+          import json; d = json.load(open('$LOGS/split.json'))
+          print('split', round(d['seconds'], 1), 's, peak', d['peak_rss_mib'], 'MiB')
+          for name, seconds in d['report']['passes']: print(f'  {name}: {seconds:.1f} s')
+          print('input', d['report']['input_bytes'], 'output', d['report']['output_bytes'])"
+          grep -E "Maximum resident|Elapsed" "$LOGS/split.time"
+          ls -l "$DATA/shards" | tee "$LOGS/shards.txt"
+          rm "$DATA/$NAME.osm.pbf"
+          df -h "$DATA"
+
+      - name: Compile the shards
+        run: |
+          mkdir -p "$DATA/tmp" "$DATA/sources"
+          export OTC_SHARDS="$(cat "$DATA/shards/shards.spec")"
+          export OTC_GLOBAL_RELATIONS="$DATA/shards/relations.osm.pbf"
+          omit=()
+          [ "$OMIT_SOURCES" != none ] && omit=(--omit-sources "$OMIT_SOURCES")
+          set +e
+          /usr/bin/time -v -o "$LOGS/compile.time" \
+            compiler/target/release/osm-tile-compiler compile "$DATA/shards/shard-00.osm.pbf" \
+            --output "$DATA/$NAME.pmtiles" --temp-dir "$DATA/tmp" --sources "$DATA/sources" --fetch \
+            "${omit[@]}" --threads 4 --bounds $(cat "$LOGS/bounds.txt") --json \
+            --profile "$LOGS/compile-profile.json" > "$LOGS/compile.json" 2> "$LOGS/compile.err"
+          status=$?
+          set -e
+          grep -v '^warning' "$LOGS/compile.err" | tail -40
+          grep -E "Maximum resident|Elapsed|Exit status" "$LOGS/compile.time"
+          exit $status
+
+      - name: Archive summary
+        run: |
+          ls -l "$DATA/$NAME.pmtiles" | tee "$LOGS/archive.txt"
+          sha256sum "$DATA/$NAME.pmtiles" | tee -a "$LOGS/archive.txt"
+          compiler/target/release/osm-tile-compiler inspect "$DATA/$NAME.pmtiles" > "$LOGS/inspect.txt" 2>&1 || true
+          head -60 "$LOGS/inspect.txt"
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reports
+          path: logs
+
+      - name: Keep the archive
+        if: inputs.upload_archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive
+          path: ${{ env.DATA }}/${{ env.NAME }}.pmtiles
+          compression-level: 0
