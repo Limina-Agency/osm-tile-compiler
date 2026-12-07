@@ -13,6 +13,9 @@
 pub mod crs;
 
 #[cfg(feature = "raster")]
+pub mod cog;
+
+#[cfg(feature = "raster")]
 pub mod archive;
 #[cfg(feature = "raster")]
 pub mod dem;
@@ -22,6 +25,8 @@ pub mod encode;
 mod http;
 #[cfg(feature = "raster")]
 pub mod mercator;
+#[cfg(feature = "raster")]
+pub mod reproject;
 #[cfg(feature = "raster")]
 pub mod source;
 #[cfg(feature = "raster")]

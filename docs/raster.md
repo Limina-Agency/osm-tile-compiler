@@ -6,8 +6,8 @@ them to Web Mercator, and writes the results as tiles. Nothing links GDAL or
 PROJ; coordinate systems come from proj4rs and the EPSG definitions the
 vector data layers already use.
 
-The command line's raster commands are behind the `raster` feature, which is
-on by default.
+The command line's raster commands, `dem` and `reproject`, are behind the
+`raster` feature, which is on by default.
 
 ## Elevation tiles: `dem`
 
@@ -82,6 +82,57 @@ Four GLO-30 tiles over Małopolska (2° × 2°, 30 m), z0–z12, 512 px tiles, o
 The warp is 2.5 to 3 times as fast as gdalwarp on the same grid and matches
 it to 0.0007 m with exact transforms; `benchmarks/raster/README.md` has the
 comparison.
+
+## Reprojection: `reproject`
+
+```sh
+# Coordinates: X Y pairs, or the first two fields of each CSV line or stdin line
+osm-tile-compiler reproject 426857.988 5427937.523 --from EPSG:32634 --to EPSG:4326
+osm-tile-compiler reproject points.csv --from EPSG:2180 --to EPSG:3857 -o points-3857.csv
+cut -f1,2 gps.tsv | osm-tile-compiler reproject - --from EPSG:4326 --to tile:14
+
+# A vector file, written as GeoJSON
+osm-tile-compiler reproject parcels.gpkg --to EPSG:3857 -o parcels-3857.geojson
+
+# A UTM DEM to a Web Mercator COG whose blocks are the XYZ tiles of zoom 12
+osm-tile-compiler reproject utm34.tif -o dem-3857.tif --align web-mercator
+```
+
+- **Coordinates:** each line's first two fields (split by commas, tabs or
+  spaces) are replaced by the transformed ones, or by the `Z/X/Y` of the
+  tile holding the point with `--to tile:Z`; headers and the other fields
+  pass through. Degrees are written with 8 decimals and metres with 3, about
+  a millimetre.
+- **Vector files:** GeoJSON, Shapefile, GeoPackage, FlatGeobuf and
+  GeoParquet, read as `compile --data` reads them (their declared system,
+  or `--from`), written as a GeoJSON FeatureCollection with a `crs` member,
+  or one feature a line for `.geojsonl`.
+- **Rasters:** one band (`--band`) of GeoTIFFs, COGs, directories or URLs,
+  mosaicked first wins, becomes a float32 COG: NaN where no source has data,
+  DEFLATE with the floating-point predictor, average overviews until one
+  block holds the image. The target needs an EPSG code (the GeoTIFF names its
+  system by one). `--align pixels` (default) puts pixel edges on multiples
+  of the resolution, as `gdalwarp -tap`; `--align web-mercator` uses the
+  pixels and blocks of the XYZ tile grid at `--zoom` (GDAL's
+  GoogleMapsCompatible tiling scheme), so each block is a tile and each
+  overview the zoom below.
+
+The COG is written by the crate's own writer: blocks are compressed in
+parallel as they are warped and each overview is made from the level below
+as its rows complete. GDAL's validator accepts the result. For the UTM 34N
+COG above (4876 × 7475 pixels of 30 m) to zoom 12's grid (6144 × 9472
+pixels, 6 overviews, 173 MB):
+
+| | Time |
+| --- | ---: |
+| `reproject --align web-mercator` | 2.5 s |
+| `gdalwarp -of COG -co TILING_SCHEME=GoogleMapsCompatible -r bilinear -multi` | 10.4 s |
+
+The full-resolution values agree with gdalwarp's to 0.13 m on average. The
+difference is a design choice, not a bug: when it shrinks a raster (here
+30 m pixels to 38 m), gdalwarp widens its bilinear kernel to smooth, and
+`reproject` does not. The overviews differ more, because GDAL's COG
+driver makes them with another resampling.
 
 ### Default data: Copernicus GLO-30
 

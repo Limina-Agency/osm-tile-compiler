@@ -22,6 +22,10 @@ Usage:
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler dem <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
+  osm-tile-compiler reproject <X Y>... --from <CRS> --to <CRS|tile:Z>
+  osm-tile-compiler reproject <FILE.csv|-> --from <CRS> --to <CRS|tile:Z> [--output <FILE>]
+  osm-tile-compiler reproject <VECTOR> --to <CRS> --output <FILE.geojson> [--from <CRS>]
+  osm-tile-compiler reproject <RASTER.tif|DIR|URL>... --output <FILE.tif> [--to <CRS>] [OPTIONS]
   osm-tile-compiler keygen <FILE.key>
   osm-tile-compiler sign <FILE> --key <FILE.key> [--json]
   osm-tile-compiler verify-signature <FILE> [--trusted-key <KEY>]... [--signature <FILE.sig>] [--json]
@@ -54,6 +58,10 @@ Usage:
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler dem <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
+  osm-tile-compiler reproject <X Y>... --from <CRS> --to <CRS|tile:Z>
+  osm-tile-compiler reproject <FILE.csv|-> --from <CRS> --to <CRS|tile:Z> [--output <FILE>]
+  osm-tile-compiler reproject <VECTOR> --to <CRS> --output <FILE.geojson> [--from <CRS>]
+  osm-tile-compiler reproject <RASTER.tif|DIR|URL>... --output <FILE.tif> [--to <CRS>] [OPTIONS]
   osm-tile-compiler keygen <FILE.key>
   osm-tile-compiler sign <FILE> --key <FILE.key> [--json]
   osm-tile-compiler verify-signature <FILE> [--trusted-key <KEY>]... [--signature <FILE.sig>] [--json]
@@ -113,6 +121,10 @@ Commands:
                    Terrain-RGB) for MapLibre hillshade and 3D terrain from
                    GeoTIFF or Cloud Optimized GeoTIFF elevation rasters in
                    any coordinate system, local or over HTTP
+  reproject        Transform coordinates between coordinate systems: X Y
+                   pairs, CSV lines or stdin (or the XYZ tile of each
+                   point); vector files, to GeoJSON; or rasters, to a Cloud
+                   Optimized GeoTIFF, on the Web Mercator tile grid if asked
   keygen           Write a new ed25519 signing key to FILE.key and its public
                    key to FILE.key.pub, for sign, diff --sign and
                    --trusted-key
@@ -415,6 +427,40 @@ DEM options:
   Only the highest zoom is warped from the sources (with their overviews,
   as gdalwarp picks them); lower zooms average the zoom above. Style the
   archive with a raster-dem source of the same encoding and tileSize.
+
+Reproject options:
+  --from <CRS>          The input's coordinate system: EPSG:<code>, a PROJ
+                        string or WKT. Needed for coordinates; for files, it
+                        overrides what they declare
+  --to <CRS|tile:Z>     The output's system; tile:Z writes the Z/X/Y of the
+                        XYZ tile holding each point instead [default for
+                        rasters: EPSG:3857]
+  --output <FILE>       Where to write: needed for vector files (.geojson, or
+                        .geojsonl for one feature a line) and rasters (.tif);
+                        coordinates go to stdout without it
+  --align <A>           Rasters: pixels (pixel edges on multiples of the
+                        resolution, as gdalwarp -tap) or web-mercator (pixels
+                        and blocks of the XYZ tile grid at --zoom, so each
+                        block is a tile and each overview a lower zoom; needs
+                        --to EPSG:3857) [default: pixels]
+  --zoom <N|auto>       With --align web-mercator: the zoom whose tiles' pixels
+                        are used; auto takes the first as fine as the finest
+                        source [default: auto]
+  --resolution <R>      Rasters: pixel size in the target's units [default:
+                        the finest source's, measured at its centre]
+  --bounds <W S E N>    Rasters: only this box, in degrees
+  --resampling <R>      nearest, bilinear or cubic [default: bilinear]
+  --block-size <N>      Rasters: 256 or 512 pixel blocks [default: 256]
+  --no-overviews        Rasters: write no overviews [default: halve until one
+                        block holds the image]
+  --band <N>, --source-nodata <V>, --cache <SIZE>, --threads <N>
+                        Rasters: as for dem
+  --json                Print the report as JSON on stdout (files only)
+  Coordinates are the first two fields of each line, split by commas, tabs
+  or spaces; other lines (headers) and fields pass through unchanged. Vector
+  files are read as compile --data reads them (GeoJSON, Shapefile,
+  GeoPackage, FlatGeobuf, GeoParquet). Rasters become one float32 band,
+  NaN where no source has data, DEFLATE-compressed, with average overviews.
 
 Building levels options:
   --threads <N>         Worker threads [default: available cores]; the archive

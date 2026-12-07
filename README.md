@@ -424,7 +424,7 @@ osm-tile-compiler search tatras.pmtiles murowaniec --near 20.00 49.24
 From Rust, `SearchIndex::open` and `SearchIndex::search`. How it matches
 and its file format are in [docs/search.md](docs/search.md).
 
-## Elevation tiles
+## Elevation tiles and reprojection
 
 `dem` turns elevation rasters (GeoTIFF or Cloud Optimized GeoTIFF, in any
 coordinate system, local or over HTTP) into raster-dem tiles for MapLibre
@@ -434,6 +434,14 @@ hillshade and 3D terrain, in PMTiles or MBTiles:
 osm-tile-compiler dem glo30/ -o terrain.pmtiles          # Terrarium PNG, zooms up to the data's
 osm-tile-compiler dem utm.tif -o terrain.mbtiles --encoding mapbox --max-zoom 13
 osm-tile-compiler serve terrain.pmtiles                  # hillshade over 3D terrain
+```
+
+`reproject` moves coordinates, vector files and rasters between coordinate
+systems, for example a UTM DEM onto the Web Mercator tile grid as a COG:
+
+```sh
+osm-tile-compiler reproject 426857.988 5427937.523 --from EPSG:32634 --to EPSG:4326
+osm-tile-compiler reproject utm34.tif -o dem-3857.tif --align web-mercator
 ```
 
 No GDAL or PROJ is needed. Options, sizes and the GDAL comparison are in

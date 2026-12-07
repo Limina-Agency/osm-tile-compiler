@@ -2,53 +2,15 @@
 //! surface becomes raster-dem tiles whose decoded heights match it.
 #![cfg(feature = "raster")]
 
-use geotiff_writer::{CogBuilder, Compression, GeoTiffBuilder, Resampling as Overviews};
-use ndarray::Array2;
+mod common;
+
+use common::{EPSG, HOLE, NORTH, PIXEL, SIZE, WEST, height, write_fixture};
 use osm_raster::archive::ArchiveFormat;
 use osm_raster::crs::{Crs, mercator_to_lonlat};
 use osm_raster::dem::{DemOptions, run};
 use osm_raster::encode::{DemEncoding, ImageFormat, Precision};
 use osm_raster::mercator::Tile;
 use std::path::Path;
-
-/// The raster: 600 × 600 pixels of 20 m in UTM zone 34N, south of Zakopane.
-const EPSG: u16 = 32634;
-const WEST: f64 = 420_000.0;
-const NORTH: f64 = 5_460_000.0;
-const PIXEL: f64 = 20.0;
-const SIZE: usize = 600;
-/// A corner of nodata, 60 pixels square.
-const HOLE: usize = 60;
-const NODATA: f32 = -9999.0;
-
-/// The surface: a tilted plane, which bilinear resampling keeps exactly.
-fn height(east: f64, north: f64) -> f64 {
-    800.0 + 0.05 * (east - WEST) + 0.03 * (NORTH - north)
-}
-
-fn write_fixture(path: &Path) {
-    let data = Array2::from_shape_fn((SIZE, SIZE), |(row, col)| {
-        if row < HOLE && col < HOLE {
-            return NODATA;
-        }
-        let east = WEST + (col as f64 + 0.5) * PIXEL;
-        let north = NORTH - (row as f64 + 0.5) * PIXEL;
-        height(east, north) as f32
-    });
-    CogBuilder::new(
-        GeoTiffBuilder::new(SIZE as u32, SIZE as u32)
-            .tile_size(256, 256)
-            .compression(Compression::Deflate)
-            .epsg(EPSG)
-            .pixel_scale(PIXEL, PIXEL)
-            .origin(WEST, NORTH)
-            .nodata(&NODATA.to_string()),
-    )
-    .overview_levels(vec![2, 4])
-    .resampling(Overviews::Average)
-    .write_2d(path, data.view())
-    .unwrap();
-}
 
 fn options(dir: &Path, output: &str) -> DemOptions {
     DemOptions {

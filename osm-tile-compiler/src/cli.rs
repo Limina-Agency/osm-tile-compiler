@@ -1,7 +1,7 @@
 //! The human command line: `compile`, `building-levels`, `search-index`,
 //! `search`, `fetch-sources`, `style`, `inspect`, `verify`, `extract`, `diff`,
-//! `apply`, `update`, `serve`, `martin-config`, `keygen`, `sign`, `verify-signature`,
-//! `completions`, `help`, `--version`.
+//! `apply`, `update`, `serve`, `martin-config`, `dem`, `reproject`, `keygen`, `sign`,
+//! `verify-signature`, `completions`, `help`, `--version`.
 //! Progress goes to stderr; stdout carries only what was asked for (help,
 //! the version, `--json`). Usage errors exit with 2, failures with 1, and
 //! a command stopped by Ctrl-C with 130 (see `interrupt`).
@@ -14,6 +14,8 @@ mod help;
 mod martin;
 #[cfg(feature = "raster")]
 mod raster;
+#[cfg(feature = "raster")]
+mod reproject;
 mod schema;
 mod search;
 mod serve;
@@ -81,6 +83,8 @@ enum Command {
     MartinConfig(martin::MartinArgs),
     #[cfg(feature = "raster")]
     Dem(Box<raster::DemArgs>),
+    #[cfg(feature = "raster")]
+    Reproject(Box<reproject::ReprojectArgs>),
     Completions(String),
     Keygen(PathBuf),
     Sign {
@@ -145,6 +149,8 @@ pub fn main(args: Vec<OsString>) -> i32 {
         Command::MartinConfig(args) => martin::run(args),
         #[cfg(feature = "raster")]
         Command::Dem(args) => raster::dem(*args),
+        #[cfg(feature = "raster")]
+        Command::Reproject(args) => reproject::run(*args),
         Command::Keygen(path) => keygen(&path),
         Command::Sign { file, key, json } => sign(&file, &key, json),
         Command::VerifySignature {
@@ -203,6 +209,8 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         Some("martin-config") => martin::parse(rest),
         #[cfg(feature = "raster")]
         Some("dem") => raster::parse_dem(rest),
+        #[cfg(feature = "raster")]
+        Some("reproject") => reproject::parse(rest),
         #[cfg(not(feature = "raster"))]
         Some("dem" | "reproject") => {
             Err("this build leaves out raster support (the `raster` feature)".into())

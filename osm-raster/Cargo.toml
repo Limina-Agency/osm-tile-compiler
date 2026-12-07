@@ -24,7 +24,6 @@ raster = [
     "proj",
     "dep:tiff-reader",
     "dep:geotiff-core",
-    "dep:geotiff-writer",
     "dep:rayon",
     "dep:ureq",
     "dep:png",
@@ -35,7 +34,6 @@ raster = [
     "dep:geo-types",
     "dep:fast-mvt",
     "dep:flate2",
-    "dep:ndarray",
 ]
 
 [dependencies]
@@ -48,7 +46,6 @@ proj4wkt = { version = "0.2", optional = true }
 
 tiff-reader = { version = "0.11.1", default-features = false, features = ["zstd", "jpeg", "webp"], optional = true }
 geotiff-core = { version = "0.11.1", optional = true }
-geotiff-writer = { version = "0.11.1", default-features = false, optional = true }
 rayon = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
 png = { version = "0.18", optional = true }
@@ -59,8 +56,21 @@ contour = { version = "0.13.1", default-features = false, optional = true }
 geo-types = { workspace = true, optional = true }
 fast-mvt = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
-ndarray = { version = "0.17", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
+geotiff-writer = { version = "0.11.1", default-features = false }
+ndarray = { version = "0.17", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 pmtiles = { workspace = true, features = ["write"] }
+
+[[example]]
+name = "encode_sizes"
+required-features = ["raster"]
+
+[[example]]
+name = "info"
+required-features = ["raster"]
+
+[[example]]
+name = "warp_bench"
+required-features = ["raster"]
