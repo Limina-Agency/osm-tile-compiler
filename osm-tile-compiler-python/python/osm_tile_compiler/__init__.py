@@ -11,7 +11,8 @@ too. A stopped call raises :class:`Cancelled` (or the KeyboardInterrupt) and
 leaves nothing at its output.
 
 ``dem`` makes raster-dem elevation tiles (Terrarium or Terrain-RGB, in
-PMTiles or MBTiles) from GeoTIFF or COG rasters, ``warp_raster`` warps
+PMTiles or MBTiles) from GeoTIFF or COG rasters, ``contours`` contour
+lines from them as vector tiles, ``warp_raster`` warps
 rasters to a Cloud Optimized GeoTIFF in another system (on the Web Mercator
 tile grid with ``align="web-mercator"``), and ``reproject_points`` and
 ``point_to_tile`` transform coordinates; both take progress and cancel.
@@ -39,6 +40,7 @@ from ._native import (
     _reproject_xy,
     apply,
     compile,
+    contours,
     dem,
     diff,
     extract,
@@ -114,6 +116,7 @@ __all__ = [
     "__version__",
     "apply",
     "compile",
+    "contours",
     "dem",
     "diff",
     "extract",

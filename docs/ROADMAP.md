@@ -86,9 +86,12 @@ New commands beside the basemap; the basemap's tiles are unchanged.
    `benchmarks/raster/README.md`.
 2. ~~`dem`: raster-dem tiles (Terrarium, Terrain-RGB) in PMTiles and MBTiles,
    with inspect, verify and serve support~~: `docs/raster.md`.
-3. `reproject`: points, vector files and rasters (to a Web Mercator COG);
-   Python functions.
-4. Contour lines as a vector layer; hillshade and terrain in the style pack.
+3. ~~`reproject`: points, vector files and rasters (to a Web Mercator COG);
+   Python functions~~: `docs/raster.md`.
+4. ~~Contour lines as a vector layer; hillshade and terrain in the style
+   pack~~: `docs/raster.md`. Precomputed hillshade tiles were left out:
+   MapLibre shades raster-dem tiles itself, so they would only duplicate
+   the elevation archive.
 
 ## Sequencing
 

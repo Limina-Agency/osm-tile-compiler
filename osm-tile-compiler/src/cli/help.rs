@@ -11,7 +11,7 @@ Usage:
   osm-tile-compiler fetch-sources <DIR>
   osm-tile-compiler schema verify <FILE.yml|shortbread> [--json]
   osm-tile-compiler schema layers <FILE.yml|shortbread|openmaptiles>
-  osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>]
+  osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>] [--terrain <URL>] [--contours <URL>]
   osm-tile-compiler inspect <FILE.pmtiles> [--json]
   osm-tile-compiler data-info <FILE>[,<KEY>=<VALUE>...] [--json]
   osm-tile-compiler verify <FILE.pmtiles> [--json]
@@ -22,6 +22,7 @@ Usage:
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler dem <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
+  osm-tile-compiler contours <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler reproject <X Y>... --from <CRS> --to <CRS|tile:Z>
   osm-tile-compiler reproject <FILE.csv|-> --from <CRS> --to <CRS|tile:Z> [--output <FILE>]
   osm-tile-compiler reproject <VECTOR> --to <CRS> --output <FILE.geojson> [--from <CRS>]
@@ -47,7 +48,7 @@ Usage:
   osm-tile-compiler fetch-sources <DIR>
   osm-tile-compiler schema verify <FILE.yml|shortbread> [--json]
   osm-tile-compiler schema layers <FILE.yml|shortbread|openmaptiles>
-  osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>]
+  osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>] [--terrain <URL>] [--contours <URL>]
   osm-tile-compiler inspect <FILE.pmtiles> [--json]
   osm-tile-compiler data-info <FILE>[,<KEY>=<VALUE>...] [--json]
   osm-tile-compiler verify <FILE.pmtiles> [--json]
@@ -58,6 +59,7 @@ Usage:
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler dem <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
+  osm-tile-compiler contours <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler reproject <X Y>... --from <CRS> --to <CRS|tile:Z>
   osm-tile-compiler reproject <FILE.csv|-> --from <CRS> --to <CRS|tile:Z> [--output <FILE>]
   osm-tile-compiler reproject <VECTOR> --to <CRS> --output <FILE.geojson> [--from <CRS>]
@@ -121,6 +123,8 @@ Commands:
                    Terrain-RGB) for MapLibre hillshade and 3D terrain from
                    GeoTIFF or Cloud Optimized GeoTIFF elevation rasters in
                    any coordinate system, local or over HTTP
+  contours         Make contour lines from the same rasters as a vector
+                   tile layer, with heights and major lines marked
   reproject        Transform coordinates between coordinate systems: X Y
                    pairs, CSV lines or stdin (or the XYZ tile of each
                    point); vector files, to GeoJSON; or rasters, to a Cloud
@@ -428,6 +432,25 @@ DEM options:
   as gdalwarp picks them); lower zooms average the zoom above. Style the
   archive with a raster-dem source of the same encoding and tileSize.
 
+Contours options:
+  --output <FILE>       Archive to write; replaced if it exists
+  --interval <I>        auto, a minor interval in metres (majors every fifth),
+                        or MINOR:MAJOR such as 10:50. auto goes from 200:1000
+                        at z8 to 10:50 at z13 and above [default: auto]
+  --min-zoom <N>        Lowest zoom [default: 9]
+  --max-zoom <N>        Highest zoom [default: 14]
+  --layer <NAME>        The vector layer's name [default: contour]
+  --simplify <PX>       Douglas-Peucker tolerance in 256 px tile pixels; 0
+                        keeps every vertex [default: 0.5]
+  --bounds <W S E N>, --resampling <R>, --band <N>, --source-crs <CRS>,
+  --source-nodata <V>, --cache <SIZE>, --threads <N>, --scratch <DIR>,
+  --archive <FORMAT>, --name <TEXT>, --attribution <HTML>, --json
+                        As for dem
+  Each tile's grid is warped from the sources (no archive of heights is
+  needed) and traced with marching squares. Lines carry ele (metres, an
+  integer) and level (1 on major lines, 0 on minor ones); they stop where
+  no source has data.
+
 Reproject options:
   --from <CRS>          The input's coordinate system: EPSG:<code>, a PROJ
                         string or WKT. Needed for coordinates; for files, it
@@ -509,6 +532,18 @@ Style options:
                         archive compiled with --sar
   --tile-format <F>     The archive's tiles: mvt, or mlt to set encoding mlt
                         on the source [default: mvt]
+  --hillshade <URL>     Shade the relief from a raster-dem archive (as dem
+                        writes), above the land cover and below the water:
+                        a PMTiles path or URL, a TileJSON URL (.json) or a
+                        {z}/{x}/{y} tile URL
+  --terrain <URL>       As --hillshade, and raise the map in 3D from it
+  --dem-encoding <E>    The archive's encoding: terrarium or mapbox
+                        [default: terrarium]
+  --dem-tile-size <N>   The archive's tile size: 256 or 512 [default: 512]
+  --contours <URL>      Draw contour lines from an archive contours wrote,
+                        with heights along the major lines
+  --contour-layer <NAME>
+                        Its layer [default: contour]
 
 Layers: {LAYERS}; and sar, only when asked for
 Languages: {LANGUAGES}

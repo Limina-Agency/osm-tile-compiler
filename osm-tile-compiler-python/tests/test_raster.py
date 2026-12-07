@@ -1,4 +1,4 @@
-"""dem, warp_raster, reproject_points and point_to_tile."""
+"""dem, contours, warp_raster, reproject_points and point_to_tile."""
 
 import math
 from pathlib import Path
@@ -35,6 +35,19 @@ def test_dem_rejects_bad_options(tmp_path):
         otc.dem(tmp_path / "missing.tif", tmp_path / "x.pmtiles")
 
 
+def test_contours_write_vector_tiles(tmp_path):
+    report = otc.contours(DEM, tmp_path / "contours.pmtiles", interval=(10, 50), min_zoom=10, max_zoom=12)
+    assert report["lines"] > 0
+    assert report["archive"] == "pmtiles"
+    inspected = otc.inspect(tmp_path / "contours.pmtiles")
+    assert inspected["tile_type"] == "mvt"
+    assert inspected["metadata"]["vector_layers"][0]["id"] == "contour"
+    otc.verify(tmp_path / "contours.pmtiles")
+    assert otc.contours([DEM], tmp_path / "c.mbtiles", interval="auto", max_zoom=11)["archive"] == "mbtiles"
+    with pytest.raises(otc.InvalidRequest, match="interval"):
+        otc.contours(DEM, tmp_path / "x.pmtiles", interval=(50, 10))
+
+
 def test_cancel_stops_and_leaves_nothing(tmp_path):
     token = otc.CancelToken()
     token.cancel()
@@ -42,6 +55,8 @@ def test_cancel_stops_and_leaves_nothing(tmp_path):
         otc.dem(DEM, tmp_path / "x.pmtiles", cancel=token)
     with pytest.raises(otc.Cancelled):
         otc.warp_raster(DEM, tmp_path / "x.tif", cancel=lambda: True)
+    with pytest.raises(otc.Cancelled):
+        otc.contours(DEM, tmp_path / "x.pmtiles", cancel=lambda: True)
     assert sorted(p.name for p in tmp_path.iterdir()) == []
 
 

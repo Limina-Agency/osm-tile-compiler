@@ -135,6 +135,28 @@ def dem(
     progress: Callable[[Progress], None] | None = None,
     cancel: _Cancel = None,
 ) -> _Report: ...
+def contours(
+    sources: _Path | Sequence[_Path],
+    output: _Path,
+    *,
+    interval: Literal["auto"] | float | tuple[float, float] | str | None = None,
+    min_zoom: int = 9,
+    max_zoom: int = 14,
+    layer: str = "contour",
+    simplify: float = 0.5,
+    archive: Literal["pmtiles", "mbtiles"] | None = None,
+    bounds: _Bounds | None = None,
+    resampling: Literal["nearest", "bilinear", "cubic"] = "bilinear",
+    band: int = 1,
+    source_crs: str | None = None,
+    source_nodata: float | None = None,
+    cache_mib: int = 1024,
+    threads: int | None = None,
+    name: str | None = None,
+    attribution: str | None = None,
+    progress: Callable[[Progress], None] | None = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
 def warp_raster(
     sources: _Path | Sequence[_Path],
     output: _Path,

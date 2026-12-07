@@ -655,7 +655,7 @@ fn run_inner(
         metadata["attribution"] = attribution.clone().into();
     }
     let info = ArchiveInfo {
-        format: options.format,
+        format: options.format.into(),
         min_zoom,
         max_zoom,
         bounds: lonlat,

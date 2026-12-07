@@ -420,8 +420,13 @@ fn describe(path: &Path, report: &ArchiveReport) -> String {
     if let Some(generator) = metadata["generator"].as_str() {
         let _ = writeln!(text, "Generator: {generator}");
     }
+    // Raster archives, and contour lines made from rasters, hold no OSM data.
+    let from_rasters = raster
+        || metadata["generator"]
+            .as_str()
+            .is_some_and(|g| g.starts_with("osm-raster"));
     match metadata["osm_data_timestamp"].as_str() {
-        _ if raster => {}
+        _ if from_rasters => {}
         Some(time) => {
             let mut line = format!("OSM data as of {time}");
             if let Some(sequence) = metadata["osm_replication_sequence"].as_i64() {

@@ -47,10 +47,41 @@ impl ArchiveFormat {
     }
 }
 
+/// What the tiles are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileFormat {
+    Image(ImageFormat),
+    /// Mapbox Vector Tiles, gzip-compressed as stored.
+    Mvt,
+}
+
+impl From<ImageFormat> for TileFormat {
+    fn from(format: ImageFormat) -> Self {
+        Self::Image(format)
+    }
+}
+
+impl TileFormat {
+    fn pmtiles(self) -> (pmtiles::TileType, pmtiles::Compression) {
+        match self {
+            Self::Image(format) => (format.pmtiles(), pmtiles::Compression::None),
+            Self::Mvt => (pmtiles::TileType::Mvt, pmtiles::Compression::Gzip),
+        }
+    }
+
+    /// MBTiles' `format`.
+    fn id(self) -> &'static str {
+        match self {
+            Self::Image(format) => format.id(),
+            Self::Mvt => "pbf",
+        }
+    }
+}
+
 /// What the archive header and metadata say.
 #[derive(Debug, Clone)]
 pub struct ArchiveInfo {
-    pub format: ImageFormat,
+    pub format: TileFormat,
     pub min_zoom: u8,
     pub max_zoom: u8,
     /// WGS84 `[west, south, east, north]`.
@@ -178,8 +209,9 @@ fn write_pmtiles(
 ) -> Result<()> {
     let file = File::create(path).map_err(io("output archive"))?;
     let [west, south, east, north] = info.bounds;
-    let mut writer = pmtiles::PmTilesWriter::new(info.format.pmtiles())
-        .precompressed(pmtiles::Compression::None)
+    let (tile_type, compression) = info.format.pmtiles();
+    let mut writer = pmtiles::PmTilesWriter::new(tile_type)
+        .precompressed(compression)
         .min_zoom(info.min_zoom)
         .max_zoom(info.max_zoom)
         .bounds(west, south, east, north)
@@ -235,11 +267,24 @@ fn write_mbtiles(
                 "center".into(),
                 format!("{},{},{}", info.center.0, info.center.1, info.center.2),
             ),
-            ("type".into(), "baselayer".into()),
+            (
+                "type".into(),
+                info.metadata["type"]
+                    .as_str()
+                    .unwrap_or("baselayer")
+                    .to_string(),
+            ),
         ];
         if let Some(object) = info.metadata.as_object() {
+            // MBTiles 1.3 keeps vector_layers in the `json` row.
+            if let Some(layers) = object.get("vector_layers") {
+                rows.push((
+                    "json".into(),
+                    serde_json::json!({ "vector_layers": layers }).to_string(),
+                ));
+            }
             for (key, value) in object {
-                if rows.iter().any(|(k, _)| k == key) {
+                if key == "vector_layers" || rows.iter().any(|(k, _)| k == key) {
                     continue;
                 }
                 let text = match value {

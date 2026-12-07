@@ -1,8 +1,9 @@
-//! The raster functions: `dem`, `warp_raster`, and the point transforms
+//! The raster functions: `dem`, `contours`, `warp_raster`, and the point transforms
 //! behind `reproject_points` and `point_to_tile`.
 
 use super::{Hooks, Progress, invalid, to_py_err, to_python};
 use osm_raster::archive::ArchiveFormat;
+use osm_raster::contour::{ContourOptions, Intervals};
 use osm_raster::crs::Crs;
 use osm_raster::dem::{DemOptions, DemProgress};
 use osm_raster::encode::{DemEncoding, ImageFormat, Precision};
@@ -171,6 +172,135 @@ pub(super) fn dem(
                     } => report(
                         "tiles",
                         format!("{done} of about {estimated} tiles, {bytes} bytes"),
+                        Some((done as f64 / estimated.max(1) as f64).min(1.0)),
+                    ),
+                    DemProgress::Writing { tiles } => {
+                        report("write", format!("Writing {tiles} tiles"), None)
+                    }
+                })
+            },
+            &|| hooks.should_cancel(),
+        )
+        .map_err(|error| raster_error(&hooks, error))
+    });
+    let report = hooks.finish(py, result)?;
+    to_python(py, &report)
+}
+
+/// Makes contour lines as vector tiles (one MVT layer) from GeoTIFF or COG
+/// rasters.
+#[pyfunction]
+#[pyo3(signature = (
+    sources, output, *, interval = None, min_zoom = 9, max_zoom = 14,
+    layer = "contour", simplify = 0.5, archive = None, bounds = None,
+    resampling = "bilinear", band = 1, source_crs = None, source_nodata = None,
+    cache_mib = 1024, threads = None, name = None, attribution = None,
+    progress = None, cancel = None,
+))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn contours(
+    py: Python<'_>,
+    sources: Bound<'_, PyAny>,
+    output: PathBuf,
+    interval: Option<Bound<'_, PyAny>>,
+    min_zoom: u8,
+    max_zoom: u8,
+    layer: &str,
+    simplify: f64,
+    archive: Option<&str>,
+    bounds: Option<(f64, f64, f64, f64)>,
+    resampling: &str,
+    band: usize,
+    source_crs: Option<String>,
+    source_nodata: Option<f64>,
+    cache_mib: usize,
+    threads: Option<usize>,
+    name: Option<String>,
+    attribution: Option<String>,
+    progress: Option<Bound<'_, PyAny>>,
+    cancel: Option<Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let sources = self::sources(&sources)?;
+    let options = (|| {
+        let intervals = match &interval {
+            None => Intervals::Auto,
+            Some(value) => {
+                let text = match value.extract::<f64>() {
+                    Ok(metres) => metres.to_string(),
+                    Err(_) => match value.extract::<(f64, f64)>() {
+                        Ok((minor, major)) => format!("{minor}:{major}"),
+                        Err(_) => value.extract::<String>().map_err(|_| {
+                            invalid("interval takes \"auto\", metres or (minor, major)")
+                        })?,
+                    },
+                };
+                parse(
+                    &text,
+                    "interval",
+                    Intervals::parse,
+                    "\"auto\", metres or (minor, major) with major >= minor > 0",
+                )?
+            }
+        };
+        if band == 0 {
+            return Err(invalid("band counts from 1"));
+        }
+        if simplify.is_nan() || simplify < 0.0 {
+            return Err(invalid("simplify cannot be negative"));
+        }
+        if min_zoom > max_zoom || max_zoom > osm_raster::mercator::MAX_ZOOM {
+            return Err(invalid("the zooms must satisfy min_zoom <= max_zoom <= 24"));
+        }
+        Ok(ContourOptions {
+            sources,
+            output,
+            archive: archive
+                .map(|a| parse(a, "archive", ArchiveFormat::from_id, "pmtiles or mbtiles"))
+                .transpose()?,
+            min_zoom,
+            max_zoom,
+            bounds: bounds.map(|(w, s, e, n)| [w, s, e, n]),
+            intervals,
+            simplify,
+            layer: layer.to_string(),
+            resampling: parse(
+                resampling,
+                "resampling",
+                Resampling::from_id,
+                "nearest, bilinear or cubic",
+            )?,
+            source: osm_raster::source::SourceOptions {
+                band,
+                crs: source_crs,
+                nodata: source_nodata,
+                ..Default::default()
+            },
+            cache_mib,
+            threads,
+            scratch: None,
+            name,
+            attribution,
+        })
+    })()
+    .map_err(|error| to_py_err(py, &error))?;
+    let hooks = Hooks::new(progress, cancel)?;
+    let result = py.detach(|| {
+        osm_raster::contour::run(
+            &options,
+            &|event| {
+                hooks.report(match event {
+                    DemProgress::Opening { opened, total } => report(
+                        "open",
+                        format!("Opened {opened} of {total} sources"),
+                        Some(opened as f64 / total.max(1) as f64),
+                    ),
+                    DemProgress::Tiles {
+                        done,
+                        estimated,
+                        bytes,
+                    } => report(
+                        "tiles",
+                        format!("{done} of {estimated} tiles, {bytes} bytes"),
                         Some((done as f64 / estimated.max(1) as f64).min(1.0)),
                     ),
                     DemProgress::Writing { tiles } => {

@@ -13,6 +13,9 @@
 pub mod crs;
 
 #[cfg(feature = "raster")]
+pub mod contour;
+
+#[cfg(feature = "raster")]
 pub mod cog;
 
 #[cfg(feature = "raster")]

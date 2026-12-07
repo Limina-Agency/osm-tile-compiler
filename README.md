@@ -436,6 +436,14 @@ osm-tile-compiler dem utm.tif -o terrain.mbtiles --encoding mapbox --max-zoom 13
 osm-tile-compiler serve terrain.pmtiles                  # hillshade over 3D terrain
 ```
 
+`contours` traces contour lines from the same rasters into a vector layer,
+and `style` adds hillshade, 3D terrain and contours to the basemap's style:
+
+```sh
+osm-tile-compiler contours glo30/ -o contours.pmtiles     # z9–z14, intervals by zoom
+osm-tile-compiler style basemap.pmtiles --terrain terrain.pmtiles --contours contours.pmtiles > style.json
+```
+
 `reproject` moves coordinates, vector files and rasters between coordinate
 systems, for example a UTM DEM onto the Web Mercator tile grid as a COG:
 

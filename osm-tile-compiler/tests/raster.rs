@@ -1,7 +1,7 @@
 //! The raster commands: `dem` on a small Cloud Optimized GeoTIFF in the
 //! Polish national grid (EPSG:2180, made with GDAL), `inspect` and `verify`
-//! on the archive it writes, and `reproject` on coordinates, a vector file
-//! and that raster.
+//! on the archive it writes, `contours` on it, `style` with relief, and
+//! `reproject` on coordinates, a vector file and that raster.
 #![cfg(feature = "raster")]
 
 use std::io::Write;
@@ -133,6 +133,124 @@ fn dem_usage_errors() {
     let output = run(&["dem", "missing.tif", "-o", "never.pmtiles"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(!Path::new("never.pmtiles").exists());
+}
+
+#[test]
+fn contours_write_a_vector_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("contours.pmtiles");
+    let output = output.to_str().unwrap();
+    let result = run(&[
+        "contours",
+        &fixture(),
+        "-o",
+        output,
+        "--interval",
+        "10:50",
+        "--min-zoom",
+        "10",
+        "--max-zoom",
+        "12",
+        "--json",
+    ]);
+    assert!(result.status.success(), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        (report["min_zoom"].as_u64(), report["max_zoom"].as_u64()),
+        (Some(10), Some(12))
+    );
+    assert!(report["lines"].as_u64().unwrap() > 0, "{report}");
+
+    let inspect = run(&["inspect", output]);
+    let text = stdout(&inspect);
+    assert!(text.contains("mvt tiles (gzip)"), "{text}");
+    assert!(text.contains("layers: contour"), "{text}");
+    assert!(text.contains("No problems found."), "{text}");
+    assert!(!text.contains("OSM data"), "{text}");
+    assert!(run(&["verify", output]).status.success());
+
+    for (args, message) in [
+        (&["contours", "-o", "x.pmtiles"][..], "at least one source"),
+        (&["contours", "a.tif"], "needs an output archive"),
+        (
+            &[
+                "contours",
+                "a.tif",
+                "-o",
+                "x.pmtiles",
+                "--interval",
+                "50:10",
+            ],
+            "MINOR:MAJOR",
+        ),
+        (
+            &["contours", "a.tif", "-o", "x.pmtiles", "--min-zoom", "15"],
+            "above --max-zoom",
+        ),
+        (
+            &["contours", "a.tif", "-o", "x.pmtiles", "--wat"],
+            "unknown contours option",
+        ),
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn style_adds_relief() {
+    let style = stdout(&run(&[
+        "style",
+        "basemap.pmtiles",
+        "--terrain",
+        "terrain.pmtiles",
+        "--dem-encoding",
+        "mapbox",
+        "--contours",
+        "contours.pmtiles",
+    ]));
+    let style: serde_json::Value = serde_json::from_str(&style).unwrap();
+    assert_eq!(style["sources"]["relief-dem"]["encoding"], "mapbox");
+    assert_eq!(
+        style["sources"]["relief-contours"]["url"],
+        "pmtiles://contours.pmtiles"
+    );
+    assert_eq!(style["terrain"]["source"], "relief-terrain");
+    let ids: Vec<&str> = style["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["id"].as_str().unwrap())
+        .collect();
+    for id in [
+        "hillshade",
+        "contour-minor",
+        "contour-major",
+        "contour-label",
+    ] {
+        assert!(ids.contains(&id), "{id}");
+    }
+    for (args, message) in [
+        (
+            &["style", "b.pmtiles", "--hillshade", "a", "--terrain", "b"][..],
+            "one of --hillshade and --terrain",
+        ),
+        (
+            &["style", "b.pmtiles", "--dem-encoding", "mapbox"],
+            "needs --hillshade",
+        ),
+        (
+            &["style", "b.pmtiles", "--contour-layer", "c"],
+            "needs --contours",
+        ),
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+    }
 }
 
 fn stdout(output: &Output) -> String {

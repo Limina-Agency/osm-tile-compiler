@@ -4,9 +4,9 @@ use super::args::{list, option, value};
 use super::status::{Status, megabytes};
 use crate::interrupt;
 use osm_tile_compiler::{
-    FetchEvent, FetchMode, StylePackEvent, StylePackRequest, SupplementalDataset,
-    fetch_sources as fetch_datasets, kib, maplibre_style, resolve_languages, with_sar_layers,
-    write_style_pack,
+    FetchEvent, FetchMode, Relief, StylePackEvent, StylePackRequest, SupplementalDataset,
+    fetch_sources as fetch_datasets, kib, maplibre_style, resolve_languages, with_relief,
+    with_sar_layers, write_style_pack,
 };
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,7 @@ pub(super) struct StyleArgs {
     base_url: Option<String>,
     sar: bool,
     tile_format: osm_tile_compiler::TileFormat,
+    relief: Relief,
 }
 
 pub(super) fn parse_fetch_sources(args: &[OsString]) -> Result<Command, String> {
@@ -54,6 +55,7 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
     let mut base_url = None;
     let mut sar = false;
     let mut tile_format = osm_tile_compiler::TileFormat::Mvt;
+    let mut relief = Relief::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let Some(flag) = option(arg) else {
@@ -94,6 +96,35 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
                 tile_format = osm_tile_compiler::TileFormat::from_id(&id)
                     .ok_or_else(|| format!("--tile-format must be mvt or mlt, got '{id}'"))?;
             }
+            "--hillshade" | "--terrain" => {
+                if relief.dem_url.is_some() {
+                    return Err("give one of --hillshade and --terrain".into());
+                }
+                relief.dem_url = Some(value(&mut args, &flag)?.to_string_lossy().into_owned());
+                relief.terrain = flag == "--terrain";
+            }
+            "--dem-encoding" => {
+                let encoding = value(&mut args, &flag)?.to_string_lossy().into_owned();
+                if !matches!(encoding.as_str(), "terrarium" | "mapbox") {
+                    return Err(format!(
+                        "--dem-encoding takes terrarium or mapbox, got '{encoding}'"
+                    ));
+                }
+                relief.encoding = encoding;
+            }
+            "--dem-tile-size" => {
+                let size: u32 = super::args::number(value(&mut args, &flag)?, &flag)?;
+                if !matches!(size, 256 | 512) {
+                    return Err("--dem-tile-size must be 256 or 512".into());
+                }
+                relief.tile_size = size;
+            }
+            "--contours" => {
+                relief.contours_url = Some(value(&mut args, &flag)?.to_string_lossy().into_owned());
+            }
+            "--contour-layer" => {
+                relief.contour_layer = value(&mut args, &flag)?.to_string_lossy().into_owned();
+            }
             _ => return Err(format!("unknown style option '{flag}'")),
         }
     }
@@ -108,6 +139,19 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
             }
         }
     }
+    if relief.dem_url.is_none() {
+        for (given, flag) in [
+            (relief.encoding != "terrarium", "--dem-encoding"),
+            (relief.tile_size != 512, "--dem-tile-size"),
+        ] {
+            if given {
+                return Err(format!("{flag} needs --hillshade or --terrain"));
+            }
+        }
+    }
+    if relief.contours_url.is_none() && relief.contour_layer != "contour" {
+        return Err("--contour-layer needs --contours".into());
+    }
     Ok(Command::Style(StyleArgs {
         archive: archive.ok_or("style needs an archive URL")?,
         glyphs,
@@ -118,6 +162,7 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
         base_url,
         sar,
         tile_format,
+        relief,
     }))
 }
 
@@ -198,9 +243,14 @@ pub(super) fn style(args: StyleArgs) -> Result<(), String> {
         } else {
             style
         };
-        match args.tile_format {
-            osm_tile_compiler::TileFormat::Mvt => print!("{style}"),
-            format => print!("{}", osm_tile_compiler::with_tile_format(&style, format)),
+        let style = match args.tile_format {
+            osm_tile_compiler::TileFormat::Mvt => style,
+            format => osm_tile_compiler::with_tile_format(&style, format),
+        };
+        if args.relief.is_empty() {
+            print!("{style}");
+        } else {
+            print!("{}", with_relief(&style, &args.relief));
         }
         return Ok(());
     };
@@ -233,6 +283,7 @@ pub(super) fn style(args: StyleArgs) -> Result<(), String> {
     request.base_url = args.base_url;
     request.sar = args.sar;
     request.tile_format = args.tile_format;
+    request.relief = args.relief;
     if let Some(glyphs) = args.glyphs {
         request.glyphs = glyphs;
     }

@@ -854,6 +854,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(inspect, module)?)?;
     module.add_function(wrap_pyfunction!(verify, module)?)?;
     module.add_function(wrap_pyfunction!(raster::dem, module)?)?;
+    module.add_function(wrap_pyfunction!(raster::contours, module)?)?;
     module.add_function(wrap_pyfunction!(raster::warp_raster, module)?)?;
     module.add_function(wrap_pyfunction!(raster::_reproject_xy, module)?)?;
     module.add_function(wrap_pyfunction!(raster::point_to_tile, module)?)?;

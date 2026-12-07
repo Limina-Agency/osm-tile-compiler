@@ -1,6 +1,7 @@
 //! The human command line: `compile`, `building-levels`, `search-index`,
 //! `search`, `fetch-sources`, `style`, `inspect`, `verify`, `extract`, `diff`,
-//! `apply`, `update`, `serve`, `martin-config`, `dem`, `reproject`, `keygen`, `sign`,
+//! `apply`, `update`, `serve`, `martin-config`, `dem`, `contours`,
+//! `reproject`, `keygen`, `sign`,
 //! `verify-signature`, `completions`, `help`, `--version`.
 //! Progress goes to stderr; stdout carries only what was asked for (help,
 //! the version, `--json`). Usage errors exit with 2, failures with 1, and
@@ -84,6 +85,8 @@ enum Command {
     #[cfg(feature = "raster")]
     Dem(Box<raster::DemArgs>),
     #[cfg(feature = "raster")]
+    Contours(Box<raster::ContourArgs>),
+    #[cfg(feature = "raster")]
     Reproject(Box<reproject::ReprojectArgs>),
     Completions(String),
     Keygen(PathBuf),
@@ -150,6 +153,8 @@ pub fn main(args: Vec<OsString>) -> i32 {
         #[cfg(feature = "raster")]
         Command::Dem(args) => raster::dem(*args),
         #[cfg(feature = "raster")]
+        Command::Contours(args) => raster::contours(*args),
+        #[cfg(feature = "raster")]
         Command::Reproject(args) => reproject::run(*args),
         Command::Keygen(path) => keygen(&path),
         Command::Sign { file, key, json } => sign(&file, &key, json),
@@ -210,9 +215,11 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         #[cfg(feature = "raster")]
         Some("dem") => raster::parse_dem(rest),
         #[cfg(feature = "raster")]
+        Some("contours") => raster::parse_contours(rest),
+        #[cfg(feature = "raster")]
         Some("reproject") => reproject::parse(rest),
         #[cfg(not(feature = "raster"))]
-        Some("dem" | "reproject") => {
+        Some("dem" | "contours" | "reproject") => {
             Err("this build leaves out raster support (the `raster` feature)".into())
         }
         Some("keygen") => parse_keygen(rest),

@@ -6,8 +6,8 @@ them to Web Mercator, and writes the results as tiles. Nothing links GDAL or
 PROJ; coordinate systems come from proj4rs and the EPSG definitions the
 vector data layers already use.
 
-The command line's raster commands, `dem` and `reproject`, are behind the
-`raster` feature, which is on by default.
+The command line's raster commands, `dem`, `contours` and `reproject`, are
+behind the `raster` feature, which is on by default.
 
 ## Elevation tiles: `dem`
 
@@ -82,6 +82,62 @@ Four GLO-30 tiles over Małopolska (2° × 2°, 30 m), z0–z12, 512 px tiles, o
 The warp is 2.5 to 3 times as fast as gdalwarp on the same grid and matches
 it to 0.0007 m with exact transforms; `benchmarks/raster/README.md` has the
 comparison.
+
+## Contour lines: `contours`
+
+```sh
+# GLO-30 tiles in a directory: zooms 9 to 14, intervals chosen by zoom
+osm-tile-compiler contours glo30/ -o contours.pmtiles
+
+# 10 m lines with every 50 m major, zooms 12 to 15, over HTTP
+osm-tile-compiler contours https://example.org/dem/utm34.tif -o contours.pmtiles \
+  --interval 10:50 --min-zoom 12 --max-zoom 15 --bounds 19.7 49.1 20.3 49.4
+```
+
+`contours` reads the same sources as `dem` and writes one vector layer
+(`contour` by default, MVT, gzip) in PMTiles or MBTiles:
+
+- **Lines:** each tile's heights are warped from the sources on a 256 px
+  grid with an 8 px margin, so lines continue across tile edges, then traced
+  with marching squares (the `contour` crate), clipped to the tile plus a
+  4 px buffer and simplified (Douglas–Peucker, `--simplify` tile pixels,
+  0.5 by default). No elevation archive is needed first.
+- **Fields:** `ele`, the height in metres (an integer), and `level`, 1 on
+  major lines and 0 on minor ones, for styling and labels.
+- **Intervals:** `--interval auto` (default) gives minor/major spacing of
+  100/500 m at z9, 50/250 at z10, 25/100 at z11, 20/100 at z12 and 10/50
+  from z13. A number fixes the minor spacing at every zoom (every fifth line
+  major); `MINOR:MAJOR` sets both.
+- **No data:** lines stop where no source has data, instead of tracing the
+  edge of the hole. The metadata lists the layer and its fields
+  (`vector_layers`) and the intervals of each zoom.
+
+The four GLO-30 tiles over Małopolska (2° × 2°), z9–z14 with the auto
+intervals, on the same 4 vCPU container: 17,580 tiles, 1.35 million lines,
+68 MB, 43 s, at most 380 MB of memory. `inspect` and `verify` read the
+archive like any vector archive.
+
+## Relief in the style
+
+`style` adds relief to the basemap's style (OSM Bright), and so does an
+offline style pack (`--offline`):
+
+```sh
+osm-tile-compiler style basemap.pmtiles --terrain terrain.pmtiles --contours contours.pmtiles > style.json
+osm-tile-compiler style basemap.pmtiles --hillshade https://tiles.example.org/terrain.json --offline pack/
+```
+
+- `--hillshade URL` adds a `raster-dem` source (`--dem-encoding`,
+  `--dem-tile-size`; Terrarium and 512 px by default, as `dem` writes) and a
+  hillshade layer above the land cover and below the water, roads and
+  labels. `--terrain URL` also raises the map in 3D, from a second source on
+  the same archive, as MapLibre advises so that hillshade keeps its
+  resolution.
+- `--contours URL` adds minor and major contour lines at the same depth,
+  and labels the major lines' heights below the basemap's labels, in the
+  style's own Noto Sans (so an offline pack's glyphs cover them).
+- URLs are PMTiles paths or URLs (`pmtiles://` is added), TileJSON URLs
+  ending in `.json`, or `{z}/{x}/{y}` tile URLs.
 
 ## Reprojection: `reproject`
 
