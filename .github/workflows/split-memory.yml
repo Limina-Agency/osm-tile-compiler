@@ -21,7 +21,7 @@ env:
   SHARDS: "64"
   INGEST_REF: perf/splitter-memory
   # Limits to try, in order; "max" is no limit.
-  CAPS: max 8G 6G
+  CAPS: max 6G 5G
   DATA: /data
   LOGS: ${{ github.workspace }}/logs
   CARGO_TERM_COLOR: never
