@@ -7,21 +7,21 @@ name: Split memory under a cap
 
 on:
   push:
-    branches: [experiment/split-memory-cap]
+    branches: [experiment/split-memory-packed]
 
 permissions:
   contents: read
 
 concurrency:
-  group: split-memory
+  group: split-memory-packed
   cancel-in-progress: true
 
 env:
   AREA: europe
   SHARDS: "64"
-  INGEST_REF: main
+  INGEST_REF: perf/splitter-memory
   # Limits to try, in order; "max" is no limit.
-  CAPS: max 8G
+  CAPS: max 8G 6G
   DATA: /data
   LOGS: ${{ github.workspace }}/logs
   CARGO_TERM_COLOR: never
