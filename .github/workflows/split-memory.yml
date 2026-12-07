@@ -84,8 +84,8 @@ jobs:
       - name: Download the extract
         run: |
           base="https://download.geofabrik.de/$AREA"
-          curl -fsSL --retry 5 --retry-delay 30 -o "$DATA/input.osm.pbf" "$base-latest.osm.pbf"
-          curl -fsSL --retry 5 -o "$DATA/input.osm.pbf.md5" "$base-latest.osm.pbf.md5"
+          curl -fsSL --retry 10 --retry-delay 30 --retry-all-errors -o "$DATA/input.osm.pbf" "$base-latest.osm.pbf"
+          curl -fsSL --retry 10 --retry-delay 30 --retry-all-errors -o "$DATA/input.osm.pbf.md5" "$base-latest.osm.pbf.md5"
           (cd "$DATA" && echo "$(cut -d' ' -f1 input.osm.pbf.md5)  input.osm.pbf" | md5sum -c -)
           ls -l "$DATA"
 
