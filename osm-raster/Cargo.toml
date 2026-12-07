@@ -1,0 +1,64 @@
+[package]
+name = "osm-raster"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust raster pipeline: reads Cloud Optimized GeoTIFFs, warps them to Web Mercator and writes Terrarium or Terrain-RGB raster-dem tiles as PMTiles or MBTiles"
+readme = "README.md"
+keywords = ["cog", "geotiff", "terrain", "pmtiles", "reprojection"]
+categories = ["science::geo"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["proj", "raster"]
+# Every EPSG code, PROJ string and WKT that proj4rs can express. Without it
+# only WGS84 and Web Mercator are known.
+proj = ["dep:proj4rs", "dep:crs-definitions", "dep:proj4wkt"]
+# The raster pipeline: GeoTIFF and COG reading (local and HTTP), warping,
+# raster-dem encoding, contours, hillshade and the archive writers.
+raster = [
+    "proj",
+    "dep:tiff-reader",
+    "dep:geotiff-core",
+    "dep:geotiff-writer",
+    "dep:rayon",
+    "dep:ureq",
+    "dep:png",
+    "dep:image-webp",
+    "dep:pmtiles",
+    "dep:rusqlite",
+    "dep:contour",
+    "dep:geo-types",
+    "dep:fast-mvt",
+    "dep:flate2",
+]
+
+[dependencies]
+regex = "1.13.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+proj4rs = { version = "0.3", default-features = false, optional = true }
+crs-definitions = { version = "0.6", default-features = false, features = ["proj4"], optional = true }
+proj4wkt = { version = "0.2", optional = true }
+
+tiff-reader = { version = "0.11.1", default-features = false, features = ["zstd", "jpeg", "webp"], optional = true }
+geotiff-core = { version = "0.11.1", optional = true }
+geotiff-writer = { version = "0.11.1", default-features = false, optional = true }
+rayon = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+png = { version = "0.18", optional = true }
+image-webp = { version = "0.2.5", optional = true }
+pmtiles = { workspace = true, features = ["write"], optional = true }
+rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+contour = { version = "0.13.1", default-features = false, optional = true }
+geo-types = { workspace = true, optional = true }
+fast-mvt = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+pmtiles = { workspace = true, features = ["write"] }
