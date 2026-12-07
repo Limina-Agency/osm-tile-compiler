@@ -1906,6 +1906,7 @@ dependencies = [
 name = "osm-tile-compiler-python"
 version = "0.6.0"
 dependencies = [
+ "osm-raster",
  "osm-tile-compiler",
  "pyo3",
  "pythonize",
