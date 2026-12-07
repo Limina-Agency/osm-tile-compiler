@@ -36,10 +36,20 @@ fn main() {
         .map(|s| RasterSource::open(s, &SourceOptions::default()).unwrap())
         .collect();
     let refs: Vec<&RasterSource> = sources.iter().collect();
-    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut bounds = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
     for s in &sources {
         let b = s.mercator_bounds();
-        bounds = [bounds[0].min(b[0]), bounds[1].min(b[1]), bounds[2].max(b[2]), bounds[3].max(b[3])];
+        bounds = [
+            bounds[0].min(b[0]),
+            bounds[1].min(b[1]),
+            bounds[2].max(b[2]),
+            bounds[3].max(b[3]),
+        ];
     }
     let (x0, y0, x1, y1) = tile_range(bounds, zoom).unwrap();
     let (nx, ny) = ((x1 - x0 + 1) as usize, (y1 - y0 + 1) as usize);

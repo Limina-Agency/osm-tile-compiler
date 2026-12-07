@@ -21,6 +21,7 @@ Usage:
   osm-tile-compiler update <INPUT.pbf> [CHANGES.osc...] --output <NEW.pbf> [OPTIONS]
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
+  osm-tile-compiler dem <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler keygen <FILE.key>
   osm-tile-compiler sign <FILE> --key <FILE.key> [--json]
   osm-tile-compiler verify-signature <FILE> [--trusted-key <KEY>]... [--signature <FILE.sig>] [--json]
@@ -52,6 +53,7 @@ Usage:
   osm-tile-compiler update <INPUT.pbf> [CHANGES.osc...] --output <NEW.pbf> [OPTIONS]
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
+  osm-tile-compiler dem <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler keygen <FILE.key>
   osm-tile-compiler sign <FILE> --key <FILE.key> [--json]
   osm-tile-compiler verify-signature <FILE> [--trusted-key <KEY>]... [--signature <FILE.sig>] [--json]
@@ -107,6 +109,10 @@ Commands:
   martin-config    Experimental: write a Martin tile server config that
                    serves the archives (and any later added to a directory
                    given), with an OSM Bright style for each
+  dem              Make raster-dem elevation tiles (Terrarium or Mapbox
+                   Terrain-RGB) for MapLibre hillshade and 3D terrain from
+                   GeoTIFF or Cloud Optimized GeoTIFF elevation rasters in
+                   any coordinate system, local or over HTTP
   keygen           Write a new ed25519 signing key to FILE.key and its public
                    key to FILE.key.pub, for sign, diff --sign and
                    --trusted-key
@@ -367,6 +373,48 @@ Martin config options (experimental):
   Give DIR/martin.yaml to martin as its config file. Each archive's style is
   /style/<NAME>; its tiles are /<NAME>/<Z>/<X>/<Y>. The styles name Martin by
   relative URLs, which Martin makes absolute for each client.
+
+DEM options:
+  DEM.tif|DIR|URL|LIST.txt
+                        Elevation rasters: GeoTIFF or COG files, directories
+                        of them (searched for .tif and .tiff), http:// or
+                        https:// URLs of COGs (read by range requests, so only
+                        the blocks the tiles need are downloaded), or .txt
+                        files listing any of these one per line. Where they
+                        overlap, the first given wins
+  --output <FILE>       Archive to write; replaced if it exists
+  --archive <FORMAT>    pmtiles or mbtiles [default: mbtiles for a .mbtiles
+                        --output, otherwise pmtiles]
+  --encoding <E>        terrarium or mapbox (Terrain-RGB), as the raster-dem
+                        source's encoding [default: terrarium]
+  --format <F>          png or webp (lossless) [default: png, smaller with
+                        this build's encoders]
+  --precision <P>       auto, full or a step in metres: heights are rounded
+                        to it. auto rounds to about 1/64 of a pixel's ground
+                        width, which hillshade and terrain cannot show, and
+                        halves the archive [default: auto]
+  --tile-size <N>       256 or 512 pixels [default: 512]
+  --min-zoom <N>        Lowest zoom [default: 0]
+  --max-zoom <N|auto>   Highest zoom; auto picks the first zoom whose pixels
+                        are as fine as the finest source's [default: auto]
+  --bounds <W S E N>    Only this box, in degrees [default: the sources']
+  --resampling <R>      nearest, bilinear or cubic [default: bilinear]
+  --nodata-height <M>   Height for pixels no source covers or that hold the
+                        source's nodata value [default: 0]
+  --band <N>            The band holding heights, from 1 [default: 1]
+  --source-crs <CRS>    The sources' coordinate system (EPSG:<code>, a PROJ
+                        string or WKT), over what their GeoKeys say
+  --source-nodata <V>   The sources' nodata value, over their GDAL_NODATA tag
+  --cache <SIZE>        Memory for source blocks, as 2G or 512M [default: 1G]
+  --threads <N>         Worker threads [default: available cores]
+  --scratch <DIR>       Where tiles wait before the archive is written
+                        [default: beside --output]
+  --name <TEXT>, --description <TEXT>, --attribution <HTML>
+                        Archive metadata
+  --json                Print the report as JSON on stdout
+  Only the highest zoom is warped from the sources (with their overviews,
+  as gdalwarp picks them); lower zooms average the zoom above. Style the
+  archive with a raster-dem source of the same encoding and tileSize.
 
 Building levels options:
   --threads <N>         Worker threads [default: available cores]; the archive

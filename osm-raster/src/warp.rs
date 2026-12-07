@@ -226,12 +226,9 @@ impl SourceMap {
                     let b = nodes[j * nx + i + 1];
                     let c = nodes[(j + 1) * nx + i];
                     let d = nodes[(j + 1) * nx + i + 1];
-                    let guess = (
-                        (a.0 + b.0 + c.0 + d.0) / 4.0,
-                        (a.1 + b.1 + c.1 + d.1) / 4.0,
-                    );
+                    let guess = ((a.0 + b.0 + c.0 + d.0) / 4.0, (a.1 + b.1 + c.1 + d.1) / 4.0);
                     let error = (guess.0 - truth.0).abs().max((guess.1 - truth.1).abs());
-                    if !(error <= threshold) {
+                    if error.is_nan() || error > threshold {
                         ok = false;
                         break 'cells;
                     }
@@ -293,7 +290,11 @@ impl SourceMap {
                 }
             }
         }
-        let scale = if finite > 0 { spread / finite as f64 } else { 1.0 };
+        let scale = if finite > 0 {
+            spread / finite as f64
+        } else {
+            1.0
+        };
         // Nothing to read when the whole grid falls outside the source.
         let (lw, lh) = (f64::from(level.width), f64::from(level.height));
         let mut inside = false;
@@ -343,7 +344,12 @@ fn sample(
     let (lw, lh) = (f64::from(level.width), f64::from(level.height));
     // The window of the level the target needs.
     let radius = f64::from(options.resampling.radius());
-    let (mut c0, mut r0, mut c1, mut r1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let (mut c0, mut r0, mut c1, mut r1) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
     let filled_already = out.as_ref();
     for (index, (&c, &r)) in map.cols.iter().zip(&map.rows).enumerate() {
         if !c.is_finite() || filled_already.is_some_and(|o| !o[index].is_nan()) {
@@ -461,7 +467,11 @@ impl Window<'_> {
                 weight += w;
             }
         }
-        if weight > 1e-6 { sum / weight } else { f32::NAN }
+        if weight > 1e-6 {
+            sum / weight
+        } else {
+            f32::NAN
+        }
     }
 
     fn cubic(&self, c: f64, r: f64) -> f32 {

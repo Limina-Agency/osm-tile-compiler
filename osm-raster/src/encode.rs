@@ -36,10 +36,16 @@ impl DemEncoding {
     /// The colour of a height in metres; NaN (no data) is encoded as 0 m.
     #[inline]
     pub fn encode(self, height: f32) -> [u8; 3] {
-        let height = if height.is_finite() { f64::from(height) } else { 0.0 };
+        let height = if height.is_finite() {
+            f64::from(height)
+        } else {
+            0.0
+        };
         match self {
             Self::Terrarium => {
-                let v = ((height + 32768.0) * 256.0).round().clamp(0.0, 16_777_215.0) as u32;
+                let v = ((height + 32768.0) * 256.0)
+                    .round()
+                    .clamp(0.0, 16_777_215.0) as u32;
                 [(v >> 16) as u8, (v >> 8) as u8, v as u8]
             }
             Self::Mapbox => {
@@ -60,18 +66,84 @@ impl DemEncoding {
     }
 }
 
+/// How finely heights are kept.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Precision {
+    /// Every step the encoding has: 1/256 m for Terrarium, 0.1 m for
+    /// Mapbox.
+    Full,
+    /// A step that grows with the pixel size: about 1/64 of a pixel's
+    /// ground width, rounded down to a power of two of the encoding's step.
+    /// Heights change by at most half the step, which keeps hillshade and
+    /// contours unchanged at the zoom's scale and halves the size of
+    /// lossless tiles.
+    #[default]
+    Auto,
+    /// A fixed step in metres.
+    Metres(f32),
+}
+
+impl Precision {
+    /// `auto`, `full` or a number of metres.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(Self::Auto),
+            "full" => Some(Self::Full),
+            _ => text
+                .parse::<f32>()
+                .ok()
+                .filter(|m| m.is_finite() && *m > 0.0)
+                .map(Self::Metres),
+        }
+    }
+
+    /// The step in metres for pixels `pixel_m` metres wide on the ground;
+    /// 0 keeps heights as they are.
+    pub fn step(self, encoding: DemEncoding, pixel_m: f64) -> f32 {
+        let unit = match encoding {
+            DemEncoding::Terrarium => 1.0 / 256.0,
+            DemEncoding::Mapbox => 0.1,
+        };
+        match self {
+            Self::Full => 0.0,
+            Self::Metres(m) => m,
+            Self::Auto => {
+                let ideal = pixel_m / 64.0 / unit;
+                if ideal.is_nan() || ideal < 2.0 {
+                    return 0.0;
+                }
+                // At most 16 m, so that low zooms keep their mountains.
+                let k = ideal.log2().floor().min((16.0 / unit).log2().floor());
+                (unit * 2f64.powf(k)) as f32
+            }
+        }
+    }
+}
+
+/// Rounds heights to multiples of `step`; NaN stays NaN.
+pub fn quantize(heights: &mut [f32], step: f32) {
+    if step > 0.0 {
+        for h in heights {
+            *h = (*h / step).round() * step;
+        }
+    }
+}
+
 /// The image format of the tiles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ImageFormat {
-    /// Lossless WebP, smaller than PNG; MapLibre GL JS and Native read it.
+    /// PNG, the default: with the pure-Rust encoders it is smaller than
+    /// lossless WebP for elevation tiles.
     #[default]
-    Webp,
     Png,
+    /// Lossless WebP, which MapLibre GL JS and Native read.
+    Webp,
 }
 
 impl ImageFormat {
-    pub const ALL: [Self; 2] = [Self::Webp, Self::Png];
+    pub const ALL: [Self; 2] = [Self::Png, Self::Webp];
 
     pub fn id(self) -> &'static str {
         match self {
@@ -121,7 +193,8 @@ impl ImageFormat {
             }
             Self::Webp => {
                 let mut out = Vec::with_capacity(pixels.len() / 2);
-                let (color, data): (image_webp::ColorType, std::borrow::Cow<[u8]>) = match channels {
+                let (color, data): (image_webp::ColorType, std::borrow::Cow<[u8]>) = match channels
+                {
                     1 => (image_webp::ColorType::L8, pixels.into()),
                     2 => (image_webp::ColorType::La8, pixels.into()),
                     3 => (image_webp::ColorType::Rgb8, pixels.into()),
@@ -169,6 +242,25 @@ mod tests {
     }
 
     #[test]
+    fn precision_follows_pixel_size() {
+        // z12 at 50°N: pixels of about 24.6 m, a step of a quarter metre.
+        assert_eq!(Precision::Auto.step(DemEncoding::Terrarium, 24.6), 0.25);
+        assert_eq!(
+            Precision::Auto.step(DemEncoding::Terrarium, 1.0),
+            1.0 / 64.0
+        );
+        assert_eq!(Precision::Auto.step(DemEncoding::Terrarium, 0.1), 0.0);
+        assert_eq!(Precision::Auto.step(DemEncoding::Terrarium, 1e6), 16.0);
+        assert!((Precision::Auto.step(DemEncoding::Mapbox, 24.6) - 0.2).abs() < 1e-6);
+        assert_eq!(Precision::Full.step(DemEncoding::Terrarium, 100.0), 0.0);
+        let mut h = [1.3f32, f32::NAN, -0.2];
+        quantize(&mut h, 0.25);
+        assert_eq!(h[0], 1.25);
+        assert!(h[1].is_nan());
+        assert_eq!(h[2], -0.25);
+    }
+
+    #[test]
     fn images_encode() {
         let heights: Vec<f32> = (0..64 * 64).map(|i| i as f32 * 0.5).collect();
         for format in ImageFormat::ALL {
@@ -181,7 +273,7 @@ mod tests {
         let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(&webp)).unwrap();
         let mut rgb = vec![0; decoder.output_buffer_size().unwrap()];
         decoder.read_image(&mut rgb).unwrap();
-        for (i, px) in rgb.chunks_exact(3).enumerate() {
+        for (i, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
             let h = DemEncoding::Terrarium.decode([px[0], px[1], px[2]]);
             assert!((h - f64::from(heights[i])).abs() < 1e-6);
         }

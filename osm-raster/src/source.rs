@@ -234,7 +234,7 @@ impl RasterSource {
             ifd: base_index,
             width: base.width(),
             height: base.height(),
-            transform: transform.clone(),
+            transform,
         }];
         for (index, ifd) in ifds.iter().enumerate() {
             if index == base_index || index == metadata_index || !is_overview(base, ifd) {
@@ -256,7 +256,7 @@ impl RasterSource {
                 },
             });
         }
-        levels[1..].sort_by(|a, b| b.width.cmp(&a.width));
+        levels[1..].sort_by_key(|level| std::cmp::Reverse(level.width));
         let crs = match &options.crs {
             Some(text) => Crs::parse(text)?,
             None => crs_of(&info, &geokeys)?,
@@ -502,7 +502,8 @@ fn geokey_directory(ifd: &Ifd) -> Result<GeoKeyDirectory> {
         Some(TagValue::Ascii(text)) => text.as_str(),
         _ => "",
     };
-    GeoKeyDirectory::parse(directory, doubles, ascii).ok_or("the GeoKey directory is invalid".into())
+    GeoKeyDirectory::parse(directory, doubles, ascii)
+        .ok_or("the GeoKey directory is invalid".into())
 }
 
 fn doubles(ifd: &Ifd, code: u16) -> Option<Vec<f64>> {
@@ -599,7 +600,12 @@ fn mercator_footprint(crs: &Crs, bounds: [f64; 4]) -> Option<[f64; 4]> {
     }
     let [x0, y0, x1, y1] = bounds;
     let steps = 64;
-    let mut lonlat = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut lonlat = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
     let mut any = false;
     for i in 0..=steps {
         let t = f64::from(i) / f64::from(steps);

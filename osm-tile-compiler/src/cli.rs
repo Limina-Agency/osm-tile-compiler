@@ -12,6 +12,8 @@ mod compile;
 mod data_layers;
 mod help;
 mod martin;
+#[cfg(feature = "raster")]
+mod raster;
 mod schema;
 mod search;
 mod serve;
@@ -77,6 +79,8 @@ enum Command {
     Update(Box<UpdateArgs>),
     Serve(serve::ServeArgs),
     MartinConfig(martin::MartinArgs),
+    #[cfg(feature = "raster")]
+    Dem(Box<raster::DemArgs>),
     Completions(String),
     Keygen(PathBuf),
     Sign {
@@ -139,6 +143,8 @@ pub fn main(args: Vec<OsString>) -> i32 {
         Command::Update(args) => update(*args),
         Command::Serve(args) => serve::run(args),
         Command::MartinConfig(args) => martin::run(args),
+        #[cfg(feature = "raster")]
+        Command::Dem(args) => raster::dem(*args),
         Command::Keygen(path) => keygen(&path),
         Command::Sign { file, key, json } => sign(&file, &key, json),
         Command::VerifySignature {
@@ -195,6 +201,12 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         Some("update") => parse_update(rest),
         Some("serve") => serve::parse(rest),
         Some("martin-config") => martin::parse(rest),
+        #[cfg(feature = "raster")]
+        Some("dem") => raster::parse_dem(rest),
+        #[cfg(not(feature = "raster"))]
+        Some("dem" | "reproject") => {
+            Err("this build leaves out raster support (the `raster` feature)".into())
+        }
         Some("keygen") => parse_keygen(rest),
         Some(name @ ("sign" | "verify-signature")) => parse_signature_command(name, rest),
         Some("completions") => parse_completions(rest),

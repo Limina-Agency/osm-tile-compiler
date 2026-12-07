@@ -327,7 +327,10 @@ pub fn lonlat_to_mercator(lon: f64, lat: f64) -> (f64, f64) {
     let lat = lat.clamp(-89.999_999, 89.999_999);
     (
         MERCATOR_RADIUS * lon.to_radians(),
-        MERCATOR_RADIUS * (std::f64::consts::FRAC_PI_4 + lat.to_radians() / 2.0).tan().ln(),
+        MERCATOR_RADIUS
+            * (std::f64::consts::FRAC_PI_4 + lat.to_radians() / 2.0)
+                .tan()
+                .ln(),
     )
 }
 
@@ -473,7 +476,9 @@ mod tests {
 
     #[test]
     fn web_mercator_inverts_exactly() {
-        let (x, y) = Crs::WebMercator.to_lonlat(2_226_389.8158654715, 0.0).unwrap();
+        let (x, y) = Crs::WebMercator
+            .to_lonlat(2_226_389.8158654715, 0.0)
+            .unwrap();
         assert!((x - 20.0).abs() < 1e-9 && y.abs() < 1e-9);
         let (x, y) = Crs::WebMercator.from_lonlat(20.0, 50.0).unwrap();
         let (lon, lat) = Crs::WebMercator.to_lonlat(x, y).unwrap();

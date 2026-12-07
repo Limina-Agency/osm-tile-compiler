@@ -1827,6 +1827,7 @@ dependencies = [
  "geotiff-core",
  "geotiff-writer",
  "image-webp",
+ "ndarray",
  "pmtiles",
  "png",
  "proj4rs",

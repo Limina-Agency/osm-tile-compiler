@@ -436,7 +436,14 @@ impl Archive {
             .and_then(|j| serde_json::from_str::<Value>(j).ok())
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
-        for key in ["name", "description", "attribution", "version"] {
+        for key in [
+            "name",
+            "description",
+            "attribution",
+            "version",
+            "encoding",
+            "tileSize",
+        ] {
             if let Some(value) = rows.get(key) {
                 metadata[key] = Value::from(value.as_str());
             }
@@ -608,6 +615,9 @@ fn tilejson(
         "attribution",
         "version",
         "vector_layers",
+        // Raster-dem archives: how heights are coloured, and the tile size.
+        "encoding",
+        "tileSize",
     ] {
         if let Some(value) = metadata.get(key) {
             tilejson[key] = value.clone();
@@ -1073,6 +1083,9 @@ fn tile(archive: &Archive, z: u8, x: u32, y: u32, accepts_gzip: bool) -> Respons
 /// layer and the style lacks them, and the view starting at the archive's
 /// center.
 fn style(state: &State, archive: &Archive, origin: &str) -> Value {
+    if matches!(archive.extension, "png" | "jpg" | "webp" | "avif") {
+        return raster_style(archive, origin);
+    }
     let mut style = match &state.style_pack {
         Some(pack) => pack.style.clone(),
         None => serde_json::from_str(&crate::maplibre_style("unused", None, None))
@@ -1112,6 +1125,49 @@ fn style(state: &State, archive: &Archive, origin: &str) -> Value {
         style["zoom"] = json!(zoom);
     }
     style
+}
+
+/// The style of a raster archive: hillshade over 3D terrain for elevation
+/// tiles (those whose metadata names a raster-dem `encoding`), otherwise
+/// the images themselves.
+fn raster_style(archive: &Archive, origin: &str) -> Value {
+    let tilejson = &archive.tilejson;
+    let url = format!("{origin}/tiles/{}.json", percent_encode(&archive.info.name));
+    // MBTiles metadata holds text.
+    let tile_size = tilejson["tileSize"]
+        .as_u64()
+        .or_else(|| tilejson["tileSize"].as_str()?.parse().ok())
+        .unwrap_or(256);
+    let center = &tilejson["center"];
+    let view = json!([center[0], center[1]]);
+    let zoom = center[2].clone();
+    match tilejson["encoding"].as_str() {
+        Some(encoding @ ("terrarium" | "mapbox")) => {
+            let source = json!({ "type": "raster-dem", "url": url, "tileSize": tile_size, "encoding": encoding });
+            json!({
+                "version": 8,
+                "name": archive.info.name,
+                "center": view,
+                "zoom": zoom,
+                "pitch": 60,
+                "sources": { "hillshade": source, "terrain": source },
+                "layers": [
+                    { "id": "background", "type": "background", "paint": { "background-color": "#f2efe9" } },
+                    { "id": "hillshade", "type": "hillshade", "source": "hillshade",
+                      "paint": { "hillshade-exaggeration": 0.5 } }
+                ],
+                "terrain": { "source": "terrain", "exaggeration": 1.0 }
+            })
+        }
+        _ => json!({
+            "version": 8,
+            "name": archive.info.name,
+            "center": view,
+            "zoom": zoom,
+            "sources": { "raster": { "type": "raster", "url": url, "tileSize": tile_size } },
+            "layers": [{ "id": "raster", "type": "raster", "source": "raster" }]
+        }),
+    }
 }
 
 /// A glyph range of the pack. MapLibre asks for a comma-separated font stack

@@ -170,7 +170,12 @@ fn read_entry(spill: &mut File, entry: &Entry, buffer: &mut Vec<u8>) -> Result<(
         .map_err(io("scratch file"))
 }
 
-fn write_pmtiles(path: &Path, spill: &mut File, entries: &[Entry], info: &ArchiveInfo) -> Result<()> {
+fn write_pmtiles(
+    path: &Path,
+    spill: &mut File,
+    entries: &[Entry],
+    info: &ArchiveInfo,
+) -> Result<()> {
     let file = File::create(path).map_err(io("output archive"))?;
     let [west, south, east, north] = info.bounds;
     let mut writer = pmtiles::PmTilesWriter::new(info.format.pmtiles())
@@ -197,7 +202,12 @@ fn write_pmtiles(path: &Path, spill: &mut File, entries: &[Entry], info: &Archiv
         .map_err(|e| RasterError(format!("PMTiles: {e}")))
 }
 
-fn write_mbtiles(path: &Path, spill: &mut File, entries: &[Entry], info: &ArchiveInfo) -> Result<()> {
+fn write_mbtiles(
+    path: &Path,
+    spill: &mut File,
+    entries: &[Entry],
+    info: &ArchiveInfo,
+) -> Result<()> {
     let sql = |e: rusqlite::Error| RasterError(format!("MBTiles: {e}"));
     let mut db = rusqlite::Connection::open(path).map_err(sql)?;
     db.execute_batch(

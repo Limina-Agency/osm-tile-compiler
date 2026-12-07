@@ -109,7 +109,7 @@ pub fn tile_range(bounds: [f64; 4], z: u8) -> Option<(u32, u32, u32, u32)> {
 /// The zoom whose pixels, at `tile_size` pixels a tile, are as fine as
 /// `resolution_m` Web Mercator metres or finer.
 pub fn zoom_for_resolution(resolution_m: f64, tile_size: u32) -> u8 {
-    if !(resolution_m > 0.0) {
+    if resolution_m.is_nan() || resolution_m <= 0.0 {
         return 0;
     }
     let zoom = (2.0 * EXTENT / (f64::from(tile_size) * resolution_m)).log2();
@@ -147,7 +147,10 @@ mod tests {
         let b = tile.bounds();
         assert_eq!(tile_range(b, 12), Some((2263, 1395, 2263, 1395)));
         assert_eq!(tile_range(b, 13), Some((4526, 2790, 4527, 2791)));
-        assert_eq!(Tile::new(0, 0, 0).bounds(), [-EXTENT, -EXTENT, EXTENT, EXTENT]);
+        assert_eq!(
+            Tile::new(0, 0, 0).bounds(),
+            [-EXTENT, -EXTENT, EXTENT, EXTENT]
+        );
     }
 
     #[test]
