@@ -67,9 +67,144 @@ INSERT INTO gpkg_spatial_ref_sys VALUES
 
 struct Table {
     insert: String,
-    insert_rtree: String,
+    /// The R-tree's name, unquoted.
+    rtree: String,
     /// `[min_x, max_x, min_y, max_y]` so far.
     extent: Option<[f64; 4]>,
+    /// Each feature's R-tree entry, written by `finish`.
+    index: Vec<(i64, [f32; 4])>,
+}
+
+/// `[min_x, max_x, min_y, max_y]` in single precision, as the R-tree keeps
+/// it, rounded outwards so that it still holds the geometry.
+fn outwards(e: [f64; 4]) -> [f32; 4] {
+    let down = |v: f64| {
+        let f = v as f32;
+        if f64::from(f) > v { f.next_down() } else { f }
+    };
+    let up = |v: f64| {
+        let f = v as f32;
+        if f64::from(f) < v { f.next_up() } else { f }
+    };
+    [down(e[0]), up(e[1]), down(e[2]), up(e[3])]
+}
+
+/// An R-tree cell: a 64-bit ID and four 32-bit floats.
+const CELL_BYTES: usize = 24;
+
+/// A packed R-tree over entries in order: full nodes of consecutive
+/// entries, then of consecutive nodes, up to one root.
+struct PackedRtree<'a> {
+    entries: &'a [(i64, [f32; 4])],
+    per_node: usize,
+    /// Each level's node boxes, leaves first; the last level is the root.
+    levels: Vec<Vec<[f32; 4]>>,
+}
+
+impl<'a> PackedRtree<'a> {
+    fn new(entries: &'a [(i64, [f32; 4])], per_node: usize) -> Self {
+        let union = |boxes: &[[f32; 4]]| {
+            boxes.iter().fold(
+                [
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                ],
+                |a, b| {
+                    [
+                        a[0].min(b[0]),
+                        a[1].max(b[1]),
+                        a[2].min(b[2]),
+                        a[3].max(b[3]),
+                    ]
+                },
+            )
+        };
+        let boxes = entries.iter().map(|(_, e)| *e).collect::<Vec<_>>();
+        let mut levels = vec![boxes.chunks(per_node).map(union).collect::<Vec<_>>()];
+        while levels.last().expect("one level").len() > 1 {
+            let next = levels
+                .last()
+                .expect("one level")
+                .chunks(per_node)
+                .map(union)
+                .collect();
+            levels.push(next);
+        }
+        Self {
+            entries,
+            per_node,
+            levels,
+        }
+    }
+
+    /// The node number of the first node of each level: the root is 1,
+    /// then each level down follows the one above.
+    fn first_numbers(&self) -> Vec<i64> {
+        let mut first = vec![0; self.levels.len()];
+        let mut next = 1;
+        for level in (0..self.levels.len()).rev() {
+            first[level] = next;
+            next += self.levels[level].len() as i64;
+        }
+        first
+    }
+
+    /// Every node: its number, its depth field (the tree's depth in the
+    /// root, else 0), its cells and its parent's number.
+    fn nodes(&self) -> impl Iterator<Item = (i64, u16, Vec<(i64, [f32; 4])>, Option<i64>)> + '_ {
+        let first = self.first_numbers();
+        let top = self.levels.len() - 1;
+        (0..self.levels.len()).rev().flat_map(move |level| {
+            let first = first.clone();
+            (0..self.levels[level].len()).map(move |index| {
+                let range = index * self.per_node..((index + 1) * self.per_node);
+                let cells = if level == 0 {
+                    self.entries[range.start..range.end.min(self.entries.len())].to_vec()
+                } else {
+                    let below = &self.levels[level - 1];
+                    (range.start..range.end.min(below.len()))
+                        .map(|child| (first[level - 1] + child as i64, below[child]))
+                        .collect()
+                };
+                let depth = if level == top { top as u16 } else { 0 };
+                let parent =
+                    (level < top).then(|| first[level + 1] + (index / self.per_node) as i64);
+                (first[level] + index as i64, depth, cells, parent)
+            })
+        })
+    }
+
+    /// Each entry's ID and the number of the leaf holding it.
+    fn leaf_of(&self, entries: &[(i64, [f32; 4])]) -> Vec<(i64, i64)> {
+        let first = self.first_numbers()[0];
+        entries
+            .iter()
+            .enumerate()
+            .map(|(i, (id, _))| (*id, first + (i / self.per_node) as i64))
+            .collect()
+    }
+}
+
+/// The position of `(x, y)` along a Hilbert curve through a 2^16 grid.
+fn hilbert(mut x: u32, mut y: u32) -> u64 {
+    let mut d = 0u64;
+    let mut s = 1u32 << 15;
+    while s > 0 {
+        let rx = u32::from(x & s > 0);
+        let ry = u32::from(y & s > 0);
+        d += u64::from(s) * u64::from(s) * u64::from((3 * rx) ^ ry);
+        if ry == 0 {
+            if rx == 1 {
+                x = 0xFFFF - x;
+                y = 0xFFFF - y;
+            }
+            std::mem::swap(&mut x, &mut y);
+        }
+        s >>= 1;
+    }
+    d
 }
 
 pub(super) struct GpkgWriter {
@@ -146,8 +281,9 @@ impl GpkgWriter {
                 .join(", ");
             tables.push(Table {
                 insert: format!("INSERT INTO {table} ({names}) VALUES ({placeholders})"),
-                insert_rtree: format!("INSERT INTO {rtree} VALUES (?1, ?2, ?3, ?4, ?5)"),
+                rtree: format!("rtree_{}_geom", layer.name),
                 extent: None,
+                index: Vec::new(),
             });
         }
         Ok(Self {
@@ -182,15 +318,7 @@ impl GpkgWriter {
                 .map_err(|e| e.to_string())?;
         }
         if let Some(e) = envelope {
-            let fid = self.db.last_insert_rowid();
-            let mut insert = self
-                .db
-                .prepare_cached(&table.insert_rtree)
-                .map_err(|e| e.to_string())?;
-            // The index is single precision; SQLite rounds its bounds outwards.
-            insert
-                .execute(rusqlite::params![fid, e[0], e[1], e[2], e[3]])
-                .map_err(|e| e.to_string())?;
+            table.index.push((self.db.last_insert_rowid(), outwards(e)));
             table.extent = Some(match table.extent {
                 None => e,
                 Some(x) => [
@@ -204,8 +332,99 @@ impl GpkgWriter {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Result<(), String> {
-        for (table, name) in self.tables.iter().zip(&self.names) {
+    /// Fills a layer's R-tree. Inserting the entries one at a time would
+    /// take SQLite as long as writing the features; instead they are packed
+    /// in the order of a Hilbert curve through their centres into full
+    /// nodes, level by level (a packed Hilbert R-tree), and the nodes written
+    /// straight into the R-tree's tables in the R-tree module's format.
+    fn fill_index(&self, table: &mut Table) -> Result<(), String> {
+        let Some([min_x, max_x, min_y, max_y]) = table.extent else {
+            return Ok(());
+        };
+        let scale = |value: f32, min: f64, max: f64| {
+            let span = (max - min).max(f64::MIN_POSITIVE);
+            (((f64::from(value) - min) / span).clamp(0.0, 1.0) * 65535.0) as u32
+        };
+        let mut entries = std::mem::take(&mut table.index);
+        entries.sort_by_cached_key(|(_, e)| {
+            hilbert(
+                scale(e[0] / 2.0 + e[1] / 2.0, min_x, max_x),
+                scale(e[2] / 2.0 + e[3] / 2.0, min_y, max_y),
+            )
+        });
+        let rtree = &table.rtree;
+        let sql = |e: rusqlite::Error| e.to_string();
+        // The module sizes its nodes from the page size when it creates the
+        // table and reads that size back from the root node.
+        let node_size: i64 = self
+            .db
+            .query_row(
+                &format!(
+                    "SELECT length(data) FROM {} WHERE nodeno = 1",
+                    quote(&format!("{rtree}_node"))
+                ),
+                [],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        let node_size = usize::try_from(node_size).map_err(|e| e.to_string())?;
+        let packed = PackedRtree::new(&entries, (node_size - 4) / CELL_BYTES);
+        self.db
+            .execute(
+                &format!("DELETE FROM {}", quote(&format!("{rtree}_node"))),
+                [],
+            )
+            .map_err(sql)?;
+        let mut node = self
+            .db
+            .prepare(&format!(
+                "INSERT INTO {} VALUES (?1, ?2)",
+                quote(&format!("{rtree}_node"))
+            ))
+            .map_err(sql)?;
+        let mut parent = self
+            .db
+            .prepare(&format!(
+                "INSERT INTO {} VALUES (?1, ?2)",
+                quote(&format!("{rtree}_parent"))
+            ))
+            .map_err(sql)?;
+        let mut blob = Vec::with_capacity(node_size);
+        for (number, depth, cells, up) in packed.nodes() {
+            blob.clear();
+            blob.extend_from_slice(&depth.to_be_bytes());
+            blob.extend_from_slice(&(cells.len() as u16).to_be_bytes());
+            for (id, e) in cells {
+                blob.extend_from_slice(&id.to_be_bytes());
+                for value in e {
+                    blob.extend_from_slice(&value.to_be_bytes());
+                }
+            }
+            blob.resize(node_size, 0);
+            node.execute(rusqlite::params![number, blob]).map_err(sql)?;
+            if let Some(up) = up {
+                parent.execute(rusqlite::params![number, up]).map_err(sql)?;
+            }
+        }
+        let mut leaves = packed.leaf_of(&entries);
+        leaves.sort_unstable();
+        let mut rowid = self
+            .db
+            .prepare(&format!(
+                "INSERT INTO {} VALUES (?1, ?2)",
+                quote(&format!("{rtree}_rowid"))
+            ))
+            .map_err(sql)?;
+        for (fid, leaf) in leaves {
+            rowid.execute(rusqlite::params![fid, leaf]).map_err(sql)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Result<(), String> {
+        let mut tables = std::mem::take(&mut self.tables);
+        for (table, name) in tables.iter_mut().zip(&self.names) {
+            self.fill_index(table)?;
             if let Some([min_x, max_x, min_y, max_y]) = table.extent {
                 self.db
                     .execute(

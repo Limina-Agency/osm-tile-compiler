@@ -127,6 +127,10 @@ fn writes_a_geopackage_readers_recognize() {
         )
         .unwrap();
     assert_eq!(triggers, 6);
+    let rtree: String = db
+        .query_row("SELECT rtreecheck('rtree_areas_geom')", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rtree, "ok");
     let check: String = db
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .unwrap();
@@ -264,4 +268,70 @@ fn sample_for_ogrinfo() {
         )
         .unwrap();
     writer.finish().unwrap();
+}
+
+#[test]
+fn the_packed_index_finds_what_a_scan_finds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("many.gpkg");
+    let layers = [LayerSpec::new(
+        "lines",
+        GeometryType::LineString,
+        vec![Column::new("n", ColumnType::Integer)],
+    )];
+    let mut writer = VectorWriter::create(&path, None, &layers, false).unwrap();
+    // Enough lines for three levels of 51-cell nodes, spread pseudo-randomly.
+    let mut seed = 12345u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut boxes = Vec::new();
+    for n in 0..20_000 {
+        let (x, y) = (next() * 10.0 - 5.0, next() * 10.0 + 40.0);
+        let (dx, dy) = (next() * 0.01, next() * 0.01);
+        let line: Geometry<f64> = line_string![(x: x, y: y), (x: x + dx, y: y + dy)].into();
+        writer.write(0, &line, &[Value::Integer(n)]).unwrap();
+        boxes.push((x, x + dx, y, y + dy));
+    }
+    writer.finish().unwrap();
+    let db = Connection::open(&path).unwrap();
+    let check: String = db
+        .query_row("SELECT rtreecheck('rtree_lines_geom')", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
+    for (west, east, south, north) in [
+        (-1.0, 1.0, 44.0, 45.0),
+        (3.0, 3.2, 41.0, 49.0),
+        (-5.0, 5.0, 40.0, 50.0),
+    ] {
+        let found: i64 = db
+            .query_row(
+                "SELECT count(*) FROM rtree_lines_geom WHERE maxx >= ?1 AND minx <= ?2 AND maxy >= ?3 AND miny <= ?4",
+                [west, east, south, north],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // The index's single precision boxes hold the exact ones, so it may
+        // find a line just beyond an edge, never miss one.
+        let exact = boxes
+            .iter()
+            .filter(|b| b.1 >= west && b.0 <= east && b.3 >= south && b.2 <= north)
+            .count() as i64;
+        assert!(found >= exact && found <= exact + 2, "{found} {exact}");
+    }
+    // The index stays usable: SQLite's own inserts and deletes go on from it.
+    db.execute("DELETE FROM rtree_lines_geom WHERE id % 3 = 0", [])
+        .unwrap();
+    db.execute(
+        "INSERT INTO rtree_lines_geom VALUES (100000, 0, 1, 42, 43)",
+        [],
+    )
+    .unwrap();
+    let check: String = db
+        .query_row("SELECT rtreecheck('rtree_lines_geom')", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(check, "ok");
 }
