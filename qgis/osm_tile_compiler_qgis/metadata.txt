@@ -1,0 +1,21 @@
+[general]
+name=OSM Tile Compiler
+qgisMinimumVersion=3.40
+qgisMaximumVersion=4.99
+description=Compile OpenStreetMap extracts into offline vector basemaps (MBTiles, PMTiles) with osm-tile-compiler
+about=Processing tools, a dock panel and an offline place search for osm-tile-compiler, which turns OpenStreetMap .osm.pbf extracts into OpenMapTiles-schema vector basemaps. Compile an area to MBTiles and open it styled in QGIS, add project layers as tile layers, cut and inspect PMTiles archives, export archives with an offline style pack for phones or share them over the network, and extract, clip, merge, update and describe OSM extracts. The plugin is pure Python: it drives osm-tile-compiler, an external program you install once from its releases page (or the osm_tile_compiler Python package), and never downloads or installs programs. Map data © OpenStreetMap contributors (ODbL).
+version=0.1.0
+author=Anton Krupko
+email=anthonykrupko@gmail.com
+license=GPL-2.0-or-later
+homepage=https://github.com/Limina-Agency/osm-tile-compiler/tree/main/qgis
+repository=https://github.com/Limina-Agency/osm-tile-compiler
+tracker=https://github.com/Limina-Agency/osm-tile-compiler/issues
+category=Vector
+icon=icons/icon.svg
+tags=openstreetmap,osm,vector tiles,mbtiles,pmtiles,basemap,offline,processing,maplibre
+experimental=True
+deprecated=False
+hasProcessingProvider=yes
+server=False
+changelog=0.1.0 First release: Processing provider, dock panel, offline place search.
