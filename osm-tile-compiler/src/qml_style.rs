@@ -1796,9 +1796,9 @@ fn sar_rules() -> Vec<Rule> {
         rules.push(Rule {
             min: 12,
             symbol: Symbol::Marker {
-                color,
-                size: &[(12.0, 8.0), (16.0, 16.0)],
-                stroke: Some(("#ffffff", 1.5)),
+                color: color.into(),
+                size: std::borrow::Cow::Borrowed(&[(12.0, 8.0), (16.0, 16.0)]),
+                stroke: Some(("#ffffff".into(), 1.5)),
             },
             ..point(
                 &format!("sar-status-point-{subclass}"),
