@@ -445,17 +445,16 @@ def vertical_datum(text):
     return _DATUM_ALIASES[key]
 
 
-def raster_source(path, vertical_datum=None, crs=None, nodata=None, band=None):
+def raster_source(path, vertical_datum=None, vertical_offset=None):
     """One entry of a raster job's ``sources`` list (``dem``, ``contours``,
-    ``raster_mosaic``): ``{"path", "verticalDatum"?, "crs"?, "nodata"?,
-    "band"?}``. The list is in priority order: where sources overlap, the
-    first wins."""
+    ``raster_mosaic``): ``{"path", "verticalDatum"?, "verticalOffset"?}``.
+    The list is in priority order: where sources overlap, the first wins.
+    The compiler names ellipsoidal heights ``ellipsoid`` and leaves geoid
+    (orthometric) heights as the default."""
     return {
         "path": str(path),
-        "verticalDatum": vertical_datum if vertical_datum and vertical_datum != "orthometric" else None,
-        "crs": crs or None,
-        "nodata": float(nodata) if nodata is not None else None,
-        "band": int(band) if band else None,
+        "verticalDatum": "ellipsoid" if vertical_datum == "ellipsoidal" else None,
+        "verticalOffset": float(vertical_offset) if vertical_offset else None,
     }
 
 
@@ -496,7 +495,7 @@ def dem_request(
 ):
     """``dem``: raster-dem tiles (Terrarium or Mapbox Terrain-RGB) from
     elevation rasters, as the ``dem`` command makes them. ``sources`` from
-    ``raster_sources``; ``blendWidth`` (metres) feathers the seams where a
+    ``raster_sources``; ``blend`` (metres) feathers the seams where a
     source of higher priority ends over one of lower priority."""
     return {
         "sources": list(sources),
@@ -507,7 +506,7 @@ def dem_request(
         "minZoom": int(min_zoom) if min_zoom is not None else None,
         "maxZoom": int(max_zoom) if max_zoom is not None else None,
         "bounds": area_bounds,
-        "blendWidth": _blend(blend_width),
+        "blend": _blend(blend_width),
         "resampling": resampling or None,
         "nodataHeight": float(nodata_height) if nodata_height is not None else None,
         "precision": precision if precision not in (None, "", "auto") else None,
@@ -542,7 +541,7 @@ def contours_request(
         "layer": layer if layer and layer != "contour" else None,
         "simplify": float(simplify) if simplify is not None else None,
         "bounds": area_bounds,
-        "blendWidth": _blend(blend_width),
+        "blend": _blend(blend_width),
         "name": name or None,
         "attribution": attribution or None,
     }
@@ -560,7 +559,7 @@ def raster_mosaic_request(
         "to": crs or None,
         "resolution": float(resolution) if resolution else None,
         "bounds": area_bounds,
-        "blendWidth": _blend(blend_width),
+        "blend": _blend(blend_width),
         "resampling": resampling or None,
     }
 

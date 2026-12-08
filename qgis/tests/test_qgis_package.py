@@ -103,7 +103,7 @@ def test_package_for_teams_runs_every_step(fake, provider, tmp_path):
     assert [entry["layer"] for entry in overlay["dataLayers"]] == ["sectors"]
     assert overlay["dataLayers"][0]["source"]["path"].endswith(".gpkg")
     dem = _envelopes(recorded, "dem")[0]["request"]
-    assert dem["sources"] == [{"path": DEM, "verticalDatum": "ellipsoidal"}] and dem["blendWidth"] == 120.0
+    assert dem["sources"] == [{"path": DEM, "verticalDatum": "ellipsoid"}] and dem["blend"] == 120.0
     manifest = json.loads(result["REPORT"])
     assert manifest["name"] == "Valley search" and manifest["steps"]["overlay"] == "built"
     assert (folder / "qgis" / "basemap.mbtiles").exists() and (folder / "layer-styles.yml").exists()
@@ -247,12 +247,12 @@ def test_dem_to_terrain_request_and_elevation_layer(fake, provider, tmp_path):
     )
     request = _envelopes(recorded, "dem")[0]["request"]
     assert request == {
-        "sources": [{"path": DEM, "verticalDatum": "ellipsoidal"}, {"path": DEM}],
+        "sources": [{"path": DEM, "verticalDatum": "ellipsoid"}, {"path": DEM}],
         "output": str(output),
         "minZoom": 0,
         "maxZoom": 12,
         "bounds": BOX,
-        "blendWidth": 80.0,
+        "blend": 80.0,
     }
     layers = [layer for layer in _layers() if isinstance(layer, QgsRasterLayer)]
     assert len(layers) == 1
@@ -300,10 +300,10 @@ def test_contours_and_merge_requests(fake, provider, tmp_path):
         {"DEMS": [DEM, DEM], "ELLIPSOIDAL": True, "CRS": "EPSG:2180", "BLEND": 30, "OUTPUT": str(merged)},
     )
     assert _envelopes(recorded, "raster_mosaic")[0]["request"] == {
-        "sources": [{"path": DEM, "verticalDatum": "ellipsoidal"}, {"path": DEM, "verticalDatum": "ellipsoidal"}],
+        "sources": [{"path": DEM, "verticalDatum": "ellipsoid"}, {"path": DEM, "verticalDatum": "ellipsoid"}],
         "output": str(merged),
         "to": "EPSG:2180",
-        "blendWidth": 30.0,
+        "blend": 30.0,
     }
     rasters = [layer for layer in _layers() if isinstance(layer, QgsRasterLayer)]
     assert [layer.name() for layer in rasters] == ["merged"] and rasters[0].isValid()

@@ -66,13 +66,13 @@ def test_append_layers_request():
 
 def test_raster_sources_and_datums():
     assert jobs.raster_sources(["/a.tif", "/b.tif"]) == [
-        {"path": "/a.tif", "verticalDatum": None, "crs": None, "nodata": None, "band": None},
-        {"path": "/b.tif", "verticalDatum": None, "crs": None, "nodata": None, "band": None},
+        {"path": "/a.tif", "verticalDatum": None, "verticalOffset": None},
+        {"path": "/b.tif", "verticalDatum": None, "verticalOffset": None},
     ]
     sources = jobs.raster_sources(["/a.tif", "/b.tif", "/c.tif"], ["ellipsoid", "", "geoid"])
-    assert [source["verticalDatum"] for source in sources] == ["ellipsoidal", None, None]
+    assert [source["verticalDatum"] for source in sources] == ["ellipsoid", None, None]
     sources = jobs.raster_sources(["/a.tif", "/b.tif"], ["orthometric"], ellipsoidal=True)
-    assert [source["verticalDatum"] for source in sources] == [None, "ellipsoidal"]
+    assert [source["verticalDatum"] for source in sources] == [None, "ellipsoid"]
     with pytest.raises(ValueError):
         jobs.raster_sources(["/a.tif"], ["sideways"])
     with pytest.raises(ValueError):
@@ -84,13 +84,13 @@ def test_dem_contours_mosaic_requests():
     dem = jobs.dem_request(sources, "/x/terrain.pmtiles", area_bounds=BOX, blend_width=150, max_zoom=13)
     assert build_envelope("dem", dem)["request"] == {
         "sources": [
-            {"path": "/lidar.tif", "verticalDatum": "ellipsoidal"},
+            {"path": "/lidar.tif", "verticalDatum": "ellipsoid"},
             {"path": "https://example.org/srtm.tif"},
         ],
         "output": "/x/terrain.pmtiles",
         "maxZoom": 13,
         "bounds": BOX,
-        "blendWidth": 150.0,
+        "blend": 150.0,
     }
     dem = jobs.dem_request(
         sources[1:], "/x/t.mbtiles", encoding="mapbox", image_format="webp", tile_size=256, min_zoom=2
@@ -105,7 +105,7 @@ def test_dem_contours_mosaic_requests():
     }
     contours = jobs.contours_request(sources, "/x/contours.pmtiles", interval="10:50", min_zoom=11, layer="contour")
     assert build_envelope("contours", contours)["request"] == {
-        "sources": [{"path": "/lidar.tif", "verticalDatum": "ellipsoidal"}, {"path": "https://example.org/srtm.tif"}],
+        "sources": [{"path": "/lidar.tif", "verticalDatum": "ellipsoid"}, {"path": "https://example.org/srtm.tif"}],
         "output": "/x/contours.pmtiles",
         "interval": "10:50",
         "minZoom": 11,
@@ -115,11 +115,11 @@ def test_dem_contours_mosaic_requests():
     )
     mosaic = jobs.raster_mosaic_request(sources, "/x/merged.tif", crs="EPSG:2180", resolution=1, blend_width=50)
     assert build_envelope("raster_mosaic", mosaic)["request"] == {
-        "sources": [{"path": "/lidar.tif", "verticalDatum": "ellipsoidal"}, {"path": "https://example.org/srtm.tif"}],
+        "sources": [{"path": "/lidar.tif", "verticalDatum": "ellipsoid"}, {"path": "https://example.org/srtm.tif"}],
         "output": "/x/merged.tif",
         "to": "EPSG:2180",
         "resolution": 1.0,
-        "blendWidth": 50.0,
+        "blend": 50.0,
     }
 
 
@@ -313,8 +313,8 @@ def test_package_steps_and_outputs(fake_backend, fake_env, tmp_path):
     overlay = _request(fake_env, "compile_data_layers")[0]
     assert overlay["dataLayers"][0]["layer"] == "sectors" and overlay["output"].endswith("overlay.pmtiles")
     dem = _request(fake_env, "dem")[0]
-    assert dem["sources"] == [{"path": str(tmp_path / "dem.tif"), "verticalDatum": "ellipsoidal"}]
-    assert dem["blendWidth"] == 100.0 and dem["bounds"] == BOX
+    assert dem["sources"] == [{"path": str(tmp_path / "dem.tif"), "verticalDatum": "ellipsoid"}]
+    assert dem["blend"] == 100.0 and dem["bounds"] == BOX
     assert _request(fake_env, "contours")[0]["sources"] == dem["sources"]
     pack = _request(fake_env, "write_style_pack")[0]
     assert pack["archiveUrl"] == "pmtiles://basemap.pmtiles" and pack["sar"] is True
