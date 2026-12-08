@@ -16,6 +16,7 @@ Usage:
   osm-tile-compiler schema layers <FILE.yml|shortbread|openmaptiles>
   osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>] [--terrain <URL>] [--contours <URL>]
   osm-tile-compiler style <ARCHIVE> --format qml [--output <FILE.qml>] [--schema <S>] [--sar] [--json]
+  osm-tile-compiler style <ARCHIVE> [--format qml] [--schema-file <S.yml>] [--layer-styles <STYLES.yml> [--layer-styles-archive <URL>]]
   osm-tile-compiler inspect <FILE.pmtiles> [--json]
   osm-tile-compiler data-info <FILE>[,<KEY>=<VALUE>...] [--json]
   osm-tile-compiler verify <FILE.pmtiles> [--json]
@@ -65,6 +66,7 @@ Usage:
   osm-tile-compiler schema layers <FILE.yml|shortbread|openmaptiles>
   osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>] [--terrain <URL>] [--contours <URL>]
   osm-tile-compiler style <ARCHIVE> --format qml [--output <FILE.qml>] [--schema <S>] [--sar] [--json]
+  osm-tile-compiler style <ARCHIVE> [--format qml] [--schema-file <S.yml>] [--layer-styles <STYLES.yml> [--layer-styles-archive <URL>]]
   osm-tile-compiler inspect <FILE.pmtiles> [--json]
   osm-tile-compiler data-info <FILE>[,<KEY>=<VALUE>...] [--json]
   osm-tile-compiler verify <FILE.pmtiles> [--json]
@@ -128,7 +130,8 @@ Commands:
                    'pmtiles://' is prepended unless present. With --offline,
                    write it to a directory with its fonts and icons instead;
                    with --format qml, write a QGIS style for the archive's
-                   vector tile layer
+                   vector tile layer. --schema-file and --layer-styles add
+                   the style blocks of a schema and of a layer styles file
   inspect          Describe a PMTiles archive: header, metadata, tile sizes per
                    zoom and the largest tiles, and any problems 'verify' finds
   data-info        Describe a vector data file as compile --data reads it:
@@ -720,6 +723,16 @@ Style options:
                         local archive with a sar layer gets its styles too
   --json                Print what was written as JSON on stdout (with the
                         style itself when there is no --output)
+  --schema-file <FILE>  The archive's YAML schema: draw the style blocks of
+                        its layers after the basemap; with no layer the
+                        basemap style draws, the style holds only these
+  --layer-styles <FILE> A layer styles file (docs/styles.md): style blocks for
+                        data layers and overlays, drawn after everything else.
+                        For a local archive of data layers alone, the style
+                        holds only these
+  --layer-styles-archive <URL>
+                        The archive the layer styles' layers are in, when not
+                        ARCHIVE (an overlay); MapLibre only
   --hillshade <URL>     Shade the relief from a raster-dem archive (as dem
                         writes), above the land cover and below the water:
                         a PMTiles path or URL, a TileJSON URL (.json) or a

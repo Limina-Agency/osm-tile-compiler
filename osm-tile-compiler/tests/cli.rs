@@ -1526,6 +1526,109 @@ fn style_writes_a_qgis_style_with_format_qml() {
 }
 
 #[test]
+fn style_draws_the_style_blocks_of_a_schema_and_a_layer_styles_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = temp.path().join("field.yml");
+    std::fs::write(
+        &schema,
+        "sources: {osm: {type: osm}, team: {type: geojson, local_path: team.geojson}}\n\
+         layers:\n- id: segments\n  features: [{source: team}]\n  \
+         style: {fill: {color: '#ff000040'}, label: {text: '{name}'}}\n",
+    )
+    .unwrap();
+    let styles = temp.path().join("styles.yml");
+    std::fs::write(
+        &styles,
+        "layers: [{id: teams, style: {circle: {color: '#0000ff', radius: 5}}}]\n",
+    )
+    .unwrap();
+    let output = run([
+        "style".as_ref(),
+        "https://example.com/field.pmtiles".as_ref(),
+        "--schema-file".as_ref(),
+        schema.as_os_str(),
+        "--layer-styles".as_ref(),
+        styles.as_os_str(),
+        "--layer-styles-archive".as_ref(),
+        "https://example.com/overlay.pmtiles".as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let style: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ids = style["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        [
+            "segments-0-fill",
+            "segments-0-label",
+            "styles-teams-0-circle"
+        ]
+    );
+    assert_eq!(
+        style["sources"]["layer-styles"]["url"],
+        "pmtiles://https://example.com/overlay.pmtiles"
+    );
+
+    let qml = temp.path().join("field.qml");
+    let output = run([
+        "style".as_ref(),
+        "field.pmtiles".as_ref(),
+        "--format".as_ref(),
+        "qml".as_ref(),
+        "--schema-file".as_ref(),
+        schema.as_os_str(),
+        "--output".as_ref(),
+        qml.as_os_str(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("style blocks only"));
+    assert!(
+        std::fs::read_to_string(&qml)
+            .unwrap()
+            .contains("layer=\"segments\"")
+    );
+
+    std::fs::write(
+        &styles,
+        "layers: [{id: teams, style: {circle: {colour: red}}}]\n",
+    )
+    .unwrap();
+    for (args, expected) in [
+        (
+            vec!["--layer-styles".as_ref(), styles.as_os_str()],
+            "layers[0].style.circle: unknown key 'colour'",
+        ),
+        (
+            vec!["--layer-styles-archive".as_ref(), "o.pmtiles".as_ref()],
+            "--layer-styles-archive needs --layer-styles",
+        ),
+        (
+            vec![
+                "--schema-file".as_ref(),
+                schema.as_os_str(),
+                "--offline".as_ref(),
+                "pack".as_ref(),
+            ],
+            "--schema-file does not go with --offline",
+        ),
+    ] {
+        let output = run([OsStr::new("style"), "a.pmtiles".as_ref()]
+            .into_iter()
+            .chain(args.iter().copied()));
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            text(&output.stderr).contains(expected),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn worker_mode_still_reports_bad_arguments_as_error_events() {
     let usage = serde_json::json!({
         "protocolVersion": 1,

@@ -397,6 +397,7 @@ impl BasemapRequest {
         if self.merge_cache.write || self.merge_cache.reuse_from.is_some() {
             return refuse("merge caches");
         }
+        schema.check_files().map_err(CompileError::InvalidRequest)?;
         let all = schema.layers();
         let known = |names: &[crate::LayerName]| {
             for layer in names {
@@ -702,6 +703,25 @@ fn compile(
             }
         };
     }
+    // A schema's own files are read before the OSM extract, so that one
+    // that cannot be read fails the compile at once.
+    let mut file_reads = Vec::new();
+    if let Some(schema) = &compile_request.schema
+        && schema.reads_files()
+        && matches!(resumed, None | Some(ResumePoint::ReadSources))
+    {
+        let bounds = crate::omt::schema::files::read_bounds(
+            compile_request.bounds.normalized(),
+            compile_request.max_zoom,
+        );
+        file_reads = schema
+            .load_files(Some(bounds), &|| control.is_cancelled())
+            .map_err(|e| match control.check() {
+                Err(cancelled) => cancelled,
+                Ok(()) => e,
+            })?;
+        control.check()?;
+    }
     // The archive is moved into place only when complete; it and the
     // levels are removed again if a later step fails or is cancelled,
     // unless a checkpoint keeps them for the next attempt.
@@ -737,6 +757,14 @@ fn compile(
             }
         },
     };
+    for read in file_reads.iter().filter(|read| read.features == 0) {
+        result.warnings.push(format!(
+            "schema source {} ({} in {}) has no features within the compile's bounds",
+            read.source,
+            read.layer,
+            read.file.display()
+        ));
+    }
     if discarded {
         result.warnings.push(format!(
             "discarded the checkpoint in {}: it was left by a compile of another request or of \
