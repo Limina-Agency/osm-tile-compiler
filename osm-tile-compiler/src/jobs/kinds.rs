@@ -47,6 +47,12 @@ pub const KINDS: &[&str] = &[
     "fetch_sources",
     "fetch_extract",
     "capabilities",
+    "osm_layers",
+    "osm_tag_census",
+    "pbf_info",
+    "pbf_merge",
+    "pbf_clip",
+    "changed_area",
 ];
 
 /// Parses an envelope and its request: the kind and the work to run.
@@ -88,6 +94,34 @@ pub fn parse(json: &str) -> Result<(&'static str, Work), JobError> {
             fetch_jobs::fetch_extract_work(envelope.request)?,
         )),
         "capabilities" => Ok(("capabilities", capabilities_work(envelope.request)?)),
+        "osm_layers" => Ok((
+            "osm_layers",
+            super::convention_work("osm_layers", envelope.request, crate::run_osm_layers)?,
+        )),
+        "osm_tag_census" => Ok((
+            "osm_tag_census",
+            super::convention_work(
+                "osm_tag_census",
+                envelope.request,
+                crate::run_osm_tag_census,
+            )?,
+        )),
+        "pbf_info" => Ok((
+            "pbf_info",
+            super::convention_work("pbf_info", envelope.request, crate::run_pbf_info)?,
+        )),
+        "pbf_merge" => Ok((
+            "pbf_merge",
+            super::convention_work("pbf_merge", envelope.request, crate::run_pbf_merge)?,
+        )),
+        "pbf_clip" => Ok((
+            "pbf_clip",
+            super::convention_work("pbf_clip", envelope.request, crate::run_pbf_clip)?,
+        )),
+        "changed_area" => Ok((
+            "changed_area",
+            super::convention_work("changed_area", envelope.request, crate::run_changed_area)?,
+        )),
         other => Err(JobError::invalid_request(format!(
             "Unknown request kind '{other}'; this library runs: {}",
             KINDS.join(", ")
