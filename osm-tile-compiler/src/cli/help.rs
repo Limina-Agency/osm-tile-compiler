@@ -19,6 +19,10 @@ Usage:
   osm-tile-compiler diff <OLD.pmtiles> <NEW.pmtiles> --output <FILE.delta> [--sign <KEY>] [--changed-tiles <FILE>] [--json]
   osm-tile-compiler apply <OLD.pmtiles> <FILE.delta> (--output <NEW.pmtiles> | --in-place) [--trusted-key <KEY>]... [--json]
   osm-tile-compiler update <INPUT.pbf> [CHANGES.osc...] --output <NEW.pbf> [OPTIONS]
+  osm-tile-compiler pbf-info <INPUT.pbf> [--json]
+  osm-tile-compiler pbf-merge <A.pbf> <B.pbf>... --output <OUT.pbf> [--overwrite] [--threads <N>] [--json]
+  osm-tile-compiler pbf-clip <INPUT.pbf> --output <OUT.pbf> (--bounds <W S E N> | --polygon <FILE>) [--filter <EXPR>]... [OPTIONS]
+  osm-tile-compiler changed-area <INPUT.pbf> --changes <CHANGES.osc>... --output <BOXES.geojson> [OPTIONS]
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler keygen <FILE.key>
@@ -51,6 +55,10 @@ Usage:
   osm-tile-compiler diff <OLD.pmtiles> <NEW.pmtiles> --output <FILE.delta> [--sign <KEY>] [--changed-tiles <FILE>] [--json]
   osm-tile-compiler apply <OLD.pmtiles> <FILE.delta> (--output <NEW.pmtiles> | --in-place) [--trusted-key <KEY>]... [--json]
   osm-tile-compiler update <INPUT.pbf> [CHANGES.osc...] --output <NEW.pbf> [OPTIONS]
+  osm-tile-compiler pbf-info <INPUT.pbf> [--json]
+  osm-tile-compiler pbf-merge <A.pbf> <B.pbf>... --output <OUT.pbf> [--overwrite] [--threads <N>] [--json]
+  osm-tile-compiler pbf-clip <INPUT.pbf> --output <OUT.pbf> (--bounds <W S E N> | --polygon <FILE>) [--filter <EXPR>]... [OPTIONS]
+  osm-tile-compiler changed-area <INPUT.pbf> --changes <CHANGES.osc>... --output <BOXES.geojson> [OPTIONS]
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler keygen <FILE.key>
@@ -103,6 +111,17 @@ Commands:
   update           Experimental: apply OSM change files, or the diffs a
                    replication server published since INPUT.pbf, and write
                    the updated extract to NEW.pbf, without a database
+  pbf-info         Describe a PBF from its header and block layout, at once
+                   on any size of file: bounds, data timestamp, replication
+                   sequence and server, features, writing program, blocks
+  pbf-merge        Merge PBFs sorted by type then id into one, as osmium
+                   merge does; where they overlap, the first input wins
+  pbf-clip         Cut a box or polygon out of a PBF, and with --filter keep
+                   only the objects whose tags match, as osmium extract's
+                   complete_ways strategy and osmium tags-filter do
+  changed-area     Write where change files (or a replication server's diffs)
+                   change the map, as GeoJSON boxes and optionally a z/x/y
+                   tile list, without writing the updated PBF
   serve            Serve archives (PMTiles or MBTiles) over HTTP for a
                    preview: tiles, TileJSON, a MapLibre style for each, and
                    the glyphs and sprite of an offline style pack
@@ -343,6 +362,45 @@ Update options (experimental):
   Changes to objects the input holds are always kept; new objects are kept
   when they are inside the box or reach into the extract. Rewritten blocks
   carry no object metadata.
+
+PBF tool options:
+  --output <FILE>       pbf-merge, pbf-clip: PBF to write; changed-area: the
+                        GeoJSON boxes to write. Must not exist yet, unless
+                        --overwrite
+  --overwrite           Replace existing outputs; the new file is written
+                        beside them and moved into place when complete
+  --threads <N>         Worker threads [default: available cores]
+  --json                Print the report as JSON on stdout (pbf-info: instead
+                        of the summary)
+  pbf-clip:
+  --bounds <W S E N>    Keep what lies in this box (W > E crosses the
+                        antimeridian): the nodes in it, the ways with a node
+                        in it and the relations with such a member
+  --polygon <FILE>      The same within a GeoJSON or .poly polygon
+  --filter <EXPR>       Keep only objects whose tags match: comma-separated
+                        terms that must all match, each key, key=value,
+                        key=v1|v2, key!=value, !key or key=*. Repeat it for
+                        objects matching any; without --bounds or --polygon
+                        it filters the whole file
+  --references <WHICH>  What else to keep: none, way-nodes (every node of a
+                        kept way) or multipolygons (also every member way of a
+                        kept multipolygon, with its nodes) [default: way-nodes]
+  The output is sorted by type then id, with the region's box in its header
+  and the input's replication timestamp, sequence and server.
+  changed-area:
+  --changes <FILE>      A change file (.osc or .osc.gz); repeat it, oldest first
+  --replication <SOURCE>, --until <SEQ>, --max-diffs <N>, --no-clip
+                        As for update
+  --bounds <W S E N>    Keep only changes that touch this box [default: the
+                        header's box]
+  --tiles <FILE>        Also write the tiles the boxes reach, one z/x/y per
+                        line, with a quarter tile around them, as update
+                        --changed-tiles does
+  --zoom <N>            The zoom of --tiles [default: 14]
+  --min-zoom <N>        List --tiles from this zoom up to --zoom [default:
+                        --zoom]
+  Each box is a changed object before or after the change, a way whose node
+  moved or a multipolygon whose member changed.
 
 Serve options:
   --style-pack <DIR>    A pack 'style --offline' wrote: its style is served for

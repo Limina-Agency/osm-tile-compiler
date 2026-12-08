@@ -1651,7 +1651,7 @@ dependencies = [
 [[package]]
 name = "osm-pbf-ingest"
 version = "0.7.0"
-source = "git+https://github.com/Limina-Agency/osm-pbf-ingest?branch=chore%2Fmerge-continent-scale#8da4e56dce1a25364ee4c81fd1842cc487dad059"
+source = "git+https://github.com/Limina-Agency/osm-pbf-ingest?branch=feat%2Fpbf-extract-writer#92eeb809472806a5d579ae3076cee987211ebf9a"
 dependencies = [
  "buffa",
  "compact_str",

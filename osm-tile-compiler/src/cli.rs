@@ -1,7 +1,8 @@
 //! The human command line: `compile`, `building-levels`, `search-index`,
 //! `search`, `fetch-sources`, `style`, `inspect`, `verify`, `extract`, `diff`,
-//! `apply`, `update`, `serve`, `martin-config`, `keygen`, `sign`, `verify-signature`,
-//! `capabilities`, `completions`, `help`, `--version`.
+//! `apply`, `update`, `pbf-info`, `pbf-merge`, `pbf-clip`, `changed-area`, `serve`,
+//! `martin-config`, `keygen`, `sign`, `verify-signature`, `capabilities`, `completions`,
+//! `help`, `--version`.
 //! Progress goes to stderr; stdout carries only what was asked for (help,
 //! the version, `--json`). Usage errors exit with 2, failures with 1, and
 //! a command stopped by Ctrl-C with 130 (see `interrupt`).
@@ -13,6 +14,7 @@ mod compile;
 mod data_layers;
 mod help;
 mod martin;
+mod pbf_tools;
 mod schema;
 mod search;
 mod serve;
@@ -76,6 +78,7 @@ enum Command {
     Diff(DeltaArgs),
     Apply(DeltaArgs),
     Update(Box<UpdateArgs>),
+    Pbf(pbf_tools::PbfCommand),
     Serve(serve::ServeArgs),
     MartinConfig(martin::MartinArgs),
     Completions(String),
@@ -141,6 +144,7 @@ pub fn main(args: Vec<OsString>) -> i32 {
         Command::Diff(args) => diff(args),
         Command::Apply(args) => apply(args),
         Command::Update(args) => update(*args),
+        Command::Pbf(command) => pbf_tools::run(command),
         Command::Serve(args) => serve::run(args),
         Command::MartinConfig(args) => martin::run(args),
         Command::Keygen(path) => keygen(&path),
@@ -198,6 +202,10 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         Some("extract") => parse_extract(rest),
         Some(name @ ("diff" | "apply")) => parse_delta_command(name, rest),
         Some("update") => parse_update(rest),
+        Some("pbf-info") => pbf_tools::parse_pbf_info(rest),
+        Some("pbf-merge") => pbf_tools::parse_pbf_merge(rest),
+        Some("pbf-clip") => pbf_tools::parse_pbf_clip(rest),
+        Some("changed-area") => pbf_tools::parse_changed_area(rest),
         Some("serve") => serve::parse(rest),
         Some("martin-config") => martin::parse(rest),
         Some("keygen") => parse_keygen(rest),

@@ -197,6 +197,11 @@ impl CompileArea {
         Ok(Self { polygons })
     }
 
+    /// The polygons, in degrees.
+    pub(crate) fn polygons(&self) -> &MultiPolygon<f64> {
+        &self.polygons
+    }
+
     /// The bounding box, its latitudes limited to Web Mercator's. Its
     /// longitudes are the narrowest range holding every polygon, which wraps
     /// when the polygons cross the antimeridian or lie close to it on both
