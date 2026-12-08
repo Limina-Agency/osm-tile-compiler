@@ -42,7 +42,7 @@ todo = "warn"
 unimplemented = "warn"
 
 # osm-pbf-ingest's feat/pbf-extract-writer branch (extract::extract_pbf, which
-# pbf-clip writes with), checked out beside this one while it is developed.
-# Switch to the pushed git branch, then drop this once it is released.
+# pbf-clip writes with; it builds on the continent-scale merge). Drop this once
+# it is released.
 [patch.crates-io]
-osm-pbf-ingest = { path = "/home/user/wt/ingest-pbf-tools" }
+osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", branch = "feat/pbf-extract-writer" }
