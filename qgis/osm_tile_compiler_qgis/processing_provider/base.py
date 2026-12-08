@@ -186,7 +186,9 @@ class OtcAlgorithm(QgsProcessingAlgorithm):
         source = self.parameterAsSource(parameters, name, context)
         if source is None:
             return None
-        transform = QgsCoordinateTransform(source.sourceCrs(), QgsCoordinateReferenceSystem(WGS84), context.transformContext())
+        transform = QgsCoordinateTransform(
+            source.sourceCrs(), QgsCoordinateReferenceSystem(WGS84), context.transformContext()
+        )
         features = []
         for feature in source.getFeatures():
             if feedback.isCanceled():

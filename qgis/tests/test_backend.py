@@ -36,8 +36,14 @@ from osm_tile_compiler_qgis.backend.protocol import (
 
 
 def test_envelope_shape_and_nulls_dropped():
-    envelope = build_envelope("osm_layers", {"input": "/a.pbf", "output": "/b.gpkg", "filters": None, "nested": {"x": None, "y": 1}})
-    assert envelope == {"abiVersion": 1, "kind": "osm_layers", "request": {"input": "/a.pbf", "output": "/b.gpkg", "nested": {"y": 1}}}
+    envelope = build_envelope(
+        "osm_layers", {"input": "/a.pbf", "output": "/b.gpkg", "filters": None, "nested": {"x": None, "y": 1}}
+    )
+    assert envelope == {
+        "abiVersion": 1,
+        "kind": "osm_layers",
+        "request": {"input": "/a.pbf", "output": "/b.gpkg", "nested": {"y": 1}},
+    }
 
 
 @pytest.mark.parametrize("kind", ["", "Compile", "rm -rf", None, "a-b"])
@@ -52,36 +58,73 @@ def test_envelope_rejects_non_dict_request():
 
 
 def test_clean_keeps_falsy_values():
-    assert clean({"a": 0, "b": False, "c": [], "d": None, "e": [None, {"f": None}]}) == {"a": 0, "b": False, "c": [], "e": [None, {}]}
+    assert clean({"a": 0, "b": False, "c": [], "d": None, "e": [None, {"f": None}]}) == {
+        "a": 0,
+        "b": False,
+        "c": [],
+        "e": [None, {}],
+    }
 
 
 def test_compile_request_matches_c_abi():
     request = jobs.compile_request(
-        "/in.pbf", "/out.mbtiles", "/src", "/tmp",
-        area_bounds=jobs.bounds(7.4, 43.7, 7.5, 43.8), polygon="/area.geojson", area_only=True,
-        min_zoom=2, max_zoom=14, exclude_layers=["poi"], languages=["en"], tile_format="mlt",
-        omit_sources=["water_polygons"], sar=True, threads=2, name="Monaco",
+        "/in.pbf",
+        "/out.mbtiles",
+        "/src",
+        "/tmp",
+        area_bounds=jobs.bounds(7.4, 43.7, 7.5, 43.8),
+        polygon="/area.geojson",
+        area_only=True,
+        min_zoom=2,
+        max_zoom=14,
+        exclude_layers=["poi"],
+        languages=["en"],
+        tile_format="mlt",
+        omit_sources=["water_polygons"],
+        sar=True,
+        threads=2,
+        name="Monaco",
         data_layers=[jobs.data_layer("My Stations", "/s.gpkg", table="s", min_zoom=12)],
     )
     assert request == {
-        "inputPbf": "/in.pbf", "output": "/out.mbtiles", "sources": "/src", "tempDir": "/tmp",
-        "format": "mbtiles", "tileFormat": "mlt", "omitSources": ["water_polygons"],
-        "area": {"bounds": {"west": 7.4, "south": 43.7, "east": 7.5, "north": 43.8}, "polygon": "/area.geojson", "read": "near_area"},
-        "zoom": {"min": 2, "max": 14}, "layers": {"except": ["poi"]}, "languages": ["en"], "sar": True,
-        "threads": 2, "archive": {"name": "Monaco"},
+        "inputPbf": "/in.pbf",
+        "output": "/out.mbtiles",
+        "sources": "/src",
+        "tempDir": "/tmp",
+        "format": "mbtiles",
+        "tileFormat": "mlt",
+        "omitSources": ["water_polygons"],
+        "area": {
+            "bounds": {"west": 7.4, "south": 43.7, "east": 7.5, "north": 43.8},
+            "polygon": "/area.geojson",
+            "read": "near_area",
+        },
+        "zoom": {"min": 2, "max": 14},
+        "layers": {"except": ["poi"]},
+        "languages": ["en"],
+        "sar": True,
+        "threads": 2,
+        "archive": {"name": "Monaco"},
         "dataLayers": [{"layer": "my_stations", "source": {"path": "/s.gpkg", "table": "s"}, "min_zoom": 12}],
     }
     assert jobs.compile_request("/a.pbf", "/b.pmtiles", "/s", "/t")["format"] == "pmtiles"
 
 
 def test_layer_zooms_and_lists():
-    assert jobs.parse_layer_zooms("stations=12-14; parcels=13\nroads=-10") == {"stations": (12, 14), "parcels": (13, None), "roads": (None, 10)}
+    assert jobs.parse_layer_zooms("stations=12-14; parcels=13\nroads=-10") == {
+        "stations": (12, 14),
+        "parcels": (13, None),
+        "roads": (None, 10),
+    }
     for bad in ("x", "x=15-3", "x=20", "x=a"):
         with pytest.raises(ValueError):
             jobs.parse_layer_zooms(bad)
     assert jobs.split_list(" en, pl ;de") == ["en", "pl", "de"]
     assert jobs.split_list("  ") is None
-    assert jobs.split_filters("highway\namenity=shelter|hut,access!=private") == ["highway", "amenity=shelter|hut,access!=private"]
+    assert jobs.split_filters("highway\namenity=shelter|hut,access!=private") == [
+        "highway",
+        "amenity=shelter|hut,access!=private",
+    ]
     assert jobs.tile_layer_name("My Layer (2)") == "my_layer_2"
     assert jobs.tile_layer_name("2024") == "layer_2024"
 
@@ -94,15 +137,22 @@ def test_missing_datasets(tmp_path):
 
 def test_legacy_compile_argv(tmp_path):
     request = jobs.compile_request(
-        "/in.pbf", "/out.mbtiles", "/src", "/tmp", area_bounds=jobs.bounds(7.4, 43.7, 7.5, 43.8),
-        min_zoom=0, max_zoom=12, omit_sources=list(jobs.DATASETS), layers=["water", "transportation"],
+        "/in.pbf",
+        "/out.mbtiles",
+        "/src",
+        "/tmp",
+        area_bounds=jobs.bounds(7.4, 43.7, 7.5, 43.8),
+        min_zoom=0,
+        max_zoom=12,
+        omit_sources=list(jobs.DATASETS),
+        layers=["water", "transportation"],
         data_layers=[jobs.data_layer("d", "/d.gpkg")],
     )
     argv = jobs.legacy_argv("compile_basemap", request, str(tmp_path))
     assert argv[:4] == ["compile", "/in.pbf", "--output", "/out.mbtiles"]
-    assert ["--omit-sources", "all"] == argv[argv.index("--omit-sources"):argv.index("--omit-sources") + 2]
+    assert ["--omit-sources", "all"] == argv[argv.index("--omit-sources") : argv.index("--omit-sources") + 2]
     assert "--sources" not in argv
-    assert argv[argv.index("--bounds") + 1:argv.index("--bounds") + 5] == ["7.4", "43.7", "7.5", "43.8"]
+    assert argv[argv.index("--bounds") + 1 : argv.index("--bounds") + 5] == ["7.4", "43.7", "7.5", "43.8"]
     assert argv[argv.index("--layers") + 1] == "water,transportation"
     assert json.loads((tmp_path / "data-layers.json").read_text())[0]["layer"] == "d"
     assert argv[-1] == "--json"
@@ -116,29 +166,44 @@ def test_legacy_compile_argv(tmp_path):
 
 
 def test_parse_progress_result_error():
-    event = parse_event('{"protocolVersion":1,"event":"progress","stage":"read_osm","message":"Reading","fraction":0.25,"overall":0.1}')
+    event = parse_event(
+        '{"protocolVersion":1,"event":"progress","stage":"read_osm","message":"Reading","fraction":0.25,"overall":0.1}'
+    )
     assert event.type == "progress"
     assert event.progress == Progress("read_osm", "Reading", 0.25, 0.1)
     assert event.progress.percent() == pytest.approx(10.0)
     event = parse_event(b'{"protocolVersion":1,"event":"result","kind":"pbf_info","result":{"nodes":3}}\n')
     assert event.type == "result" and event.result == {"nodes": 3}
-    event = parse_event('{"protocolVersion":1,"event":"error","errorKind":"out_of_space","message":"disk full","stage":"write_tiles"}', kind="compile_basemap")
+    event = parse_event(
+        '{"protocolVersion":1,"event":"error","errorKind":"out_of_space","message":"disk full","stage":"write_tiles"}',
+        kind="compile_basemap",
+    )
     assert isinstance(event.error, JobError)
-    assert (event.error.error_kind, event.error.stage, event.error.kind) == ("out_of_space", "write_tiles", "compile_basemap")
+    assert (event.error.error_kind, event.error.stage, event.error.kind) == (
+        "out_of_space",
+        "write_tiles",
+        "compile_basemap",
+    )
+    named = parse_event('{"event":"error","errorKind":"download","kind":"fetch_sources","message":"offline"}')
+    assert (named.error.error_kind, named.error.kind) == ("download", "fetch_sources")
     cancelled = parse_event('{"event":"error","errorKind":"cancelled","message":"stopped"}')
     assert isinstance(cancelled.error, JobCancelled)
 
 
 def test_parse_legacy_events():
     # The 0.6 compile-only protocol: `percent` holding a fraction, `complete`.
-    event = parse_event('{"protocolVersion":1,"event":"progress","stage":"Downloading","percent":0.5,"message":"Downloading"}')
+    event = parse_event(
+        '{"protocolVersion":1,"event":"progress","stage":"Downloading","percent":0.5,"message":"Downloading"}'
+    )
     assert event.progress.fraction == 0.5
     assert parse_event('{"event":"progress","percent":50}').progress.fraction == 0.5
     complete = parse_event('{"protocolVersion":1,"event":"complete","tilesWritten":10}')
     assert complete.type == "complete" and complete.result == {"tilesWritten": 10}
 
 
-@pytest.mark.parametrize("line", ["", "   ", "Reading OSM", "{not json", "[1,2]", '{"no":"event"}', '{"event":"unknown"}'])
+@pytest.mark.parametrize(
+    "line", ["", "   ", "Reading OSM", "{not json", "[1,2]", '{"no":"event"}', '{"event":"unknown"}']
+)
 def test_parse_ignores_noise(line):
     assert parse_event(line) is None
 
@@ -149,7 +214,10 @@ def test_parse_refuses_newer_protocol():
 
 
 def test_capabilities_document():
-    caps = Capabilities.from_json('{"version":"0.6.0","protocolVersion":1,"abiVersion":1,"jobKinds":["osm_layers","inspect"],"tileFormats":["mvt","mlt"],"schemas":["openmaptiles","shortbread"],"outputFormats":["pmtiles","mbtiles"]}')
+    caps = Capabilities.from_json(
+        '{"version":"0.6.0","protocolVersion":1,"abiVersion":1,"jobKinds":["osm_layers","inspect"],'
+        '"tileFormats":["mvt","mlt"],"schemas":["openmaptiles","shortbread"],"outputFormats":["pmtiles","mbtiles"]}'
+    )
     assert caps.supports("osm_layers") and not caps.supports("pbf_clip")
     assert caps.version_tuple() == (0, 6, 0)
     assert caps.supports_option("serve.mltAsMvt")
@@ -191,7 +259,11 @@ def test_run_envelope_job(fake_backend, fake_env, tmp_path):
     assert json.loads(output.read_text())["type"] == "FeatureCollection"
     envelope = [entry for entry in fake_env() if "envelope" in entry][0]
     assert envelope["argv"][:2] == ["--parent-stdin", "--request"]
-    assert envelope["envelope"] == {"abiVersion": 1, "kind": "tile_size_grid", "request": {"archive": "/a.pmtiles", "output": str(output)}}
+    assert envelope["envelope"] == {
+        "abiVersion": 1,
+        "kind": "tile_size_grid",
+        "request": {"archive": "/a.pmtiles", "output": str(output)},
+    }
     assert not os.path.exists(envelope["argv"][2]), "the envelope's scratch directory is removed"
 
 
@@ -228,7 +300,12 @@ def test_cancel_closes_stdin(fake_backend):
     seen = []
     started = time.monotonic()
     with pytest.raises(JobCancelled):
-        backend.run("compile_basemap", {"inputPbf": "/a.pbf", "output": "/b.mbtiles", "sources": "/s", "tempDir": "/t"}, progress=seen.append, cancelled=lambda: len(seen) >= 3)
+        backend.run(
+            "compile_basemap",
+            {"inputPbf": "/a.pbf", "output": "/b.mbtiles", "sources": "/s", "tempDir": "/t"},
+            progress=seen.append,
+            cancelled=lambda: len(seen) >= 3,
+        )
     assert time.monotonic() - started < 10
     assert len(seen) >= 3
 
@@ -248,7 +325,11 @@ def test_legacy_compiler(fake_backend, fake_env, tmp_path):
     assert caps.supports("compile_basemap") and not caps.supports("osm_layers")
     seen = []
     output = tmp_path / "monaco.mbtiles"
-    result = backend.run("compile_basemap", jobs.compile_request("/in.pbf", output, "/src", str(tmp_path), omit_sources=["all"]), progress=seen.append)
+    result = backend.run(
+        "compile_basemap",
+        jobs.compile_request("/in.pbf", output, "/src", str(tmp_path), omit_sources=["all"]),
+        progress=seen.append,
+    )
     assert result["legacy"] is True
     assert result["argv"][:2] == ["compile", "/in.pbf"]
     assert output.exists()
@@ -299,7 +380,8 @@ def test_serve_start_stop(fake_backend, tmp_path):
     try:
         assert server.url.startswith("http://127.0.0.1:")
         assert server.lan_url.startswith("http://192.168.1.20:")
-        with urllib.request.urlopen(server.url + "/tiles/monaco.json", timeout=5) as response:  # nosec B310: local test server
+        # Local test server.
+        with urllib.request.urlopen(server.url + "/tiles/monaco.json", timeout=5) as response:  # nosec B310
             tilejson = json.load(response)
         assert tilejson["tiles"][0].endswith("/tiles/monaco/{z}/{x}/{y}.mvt")
     finally:
@@ -370,11 +452,27 @@ def test_wheel_backend_mapping():
     caps = backend.capabilities()
     assert caps.supports("compile_basemap") and caps.supports("inspect") and not caps.supports("extract")
     seen = []
-    request = jobs.compile_request("/in.pbf", "/o.mbtiles", "/s", "/t", area_bounds=jobs.bounds(1, 2, 3, 4), max_zoom=12, exclude_layers=["poi"], omit_sources=["all"])
+    request = jobs.compile_request(
+        "/in.pbf",
+        "/o.mbtiles",
+        "/s",
+        "/t",
+        area_bounds=jobs.bounds(1, 2, 3, 4),
+        max_zoom=12,
+        exclude_layers=["poi"],
+        omit_sources=["all"],
+    )
     assert backend.run("compile_basemap", request, progress=seen.append) == {"archive": "/o.mbtiles"}
     name, positional, options = module.calls[0]
     assert positional == ("/in.pbf", "/o.mbtiles", "/s", "/t")
-    assert options == {"format": "mbtiles", "omit_sources": ["all"], "bounds": (1, 2, 3, 4), "max_zoom": 12, "exclude_layers": ["poi"], "threads": 2}
+    assert options == {
+        "format": "mbtiles",
+        "omit_sources": ["all"],
+        "bounds": (1, 2, 3, 4),
+        "max_zoom": 12,
+        "exclude_layers": ["poi"],
+        "threads": 2,
+    }
     assert seen == [Progress("read_osm", "Reading", 0.5, 0.2)]
     with pytest.raises(JobCancelled):
         backend.run("compile_basemap", request, cancelled=lambda: True)

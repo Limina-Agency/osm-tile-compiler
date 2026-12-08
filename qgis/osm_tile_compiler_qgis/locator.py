@@ -133,7 +133,11 @@ class OsmSearchFilter(QgsLocatorFilter):
                 result.displayString = text
                 result.description = kind
                 result.group = os.path.basename(index)
-                result.userData = {"longitude": float(hit["longitude"]), "latitude": float(hit["latitude"]), "layer": hit.get("layer")}
+                result.userData = {
+                    "longitude": float(hit["longitude"]),
+                    "latitude": float(hit["latitude"]),
+                    "layer": hit.get("layer"),
+                }
                 result.score = 1.0 - rank / (LIMIT + 1)
                 self.resultFetched.emit(result)
 

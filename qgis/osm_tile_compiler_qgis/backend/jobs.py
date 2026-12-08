@@ -247,29 +247,41 @@ def compile_request(
     return request
 
 
-def osm_layers_request(input_pbf, output, layers=None, filters=None, area_bounds=None, polygon=None, keys=None):
-    """``osm_layers``: OSM features as points, lines and polygons in a
-    GeoPackage (``osm-layers PBF --output out.gpkg [--layers] [--filter]...``)."""
+#: ``osm_layers``'s geometry layers, by the name the plugin shows.
+OSM_GEOMETRIES = {"points": "point", "lines": "line", "polygons": "polygon"}
+
+
+def osm_layers_request(
+    input_pbf, output, geometry=None, filters=None, area_bounds=None, polygon=None, tags=None, routes=None
+):
+    """``osm_layers``: OSM features as points, lines and polygons (and route
+    relations) in a GeoPackage or GeoJSON file, as ``osm-layers`` writes
+    them. ``geometry`` takes ``point``, ``line``, ``polygon`` (or their
+    plurals); ``tags`` are the keys written as columns of their own. A
+    polygon replaces the box: the request takes one of them."""
+    if geometry:
+        geometry = [OSM_GEOMETRIES.get(item.lower(), item.lower()) for item in geometry]
     return {
         "input": str(input_pbf),
         "output": str(output),
-        "layers": list(layers) if layers else None,
         "filters": list(filters) if filters else None,
-        "bounds": area_bounds,
+        "bounds": None if polygon else area_bounds,
         "polygon": str(polygon) if polygon else None,
-        "keys": list(keys) if keys else None,
+        "geometry": geometry or None,
+        "routes": list(routes) if routes else None,
+        "tags": list(tags) if tags else None,
     }
 
 
-def osm_tag_census_request(input_pbf, keys=None, filters=None, area_bounds=None, limit=None, output=None):
-    """``osm_tag_census``: how often each key and value occurs."""
+def osm_tag_census_request(input_pbf, key=None, area_bounds=None, polygon=None, top=None):
+    """``osm_tag_census``: how often each key, and its commonest values,
+    occur; with ``key``, that key's every value."""
     return {
         "input": str(input_pbf),
-        "keys": list(keys) if keys else None,
-        "filters": list(filters) if filters else None,
-        "bounds": area_bounds,
-        "limit": int(limit) if limit else None,
-        "output": str(output) if output else None,
+        "key": key or None,
+        "bounds": None if polygon else area_bounds,
+        "polygon": str(polygon) if polygon else None,
+        "top": int(top) if top else None,
     }
 
 
@@ -282,10 +294,14 @@ def pbf_merge_request(inputs, output):
 
 
 def pbf_clip_request(input_pbf, output, area_bounds=None, polygon=None, filters=None):
+    """``pbf_clip``. Its box is ``[west, south, east, north]``."""
+    box = None
+    if area_bounds:
+        box = [area_bounds[key] for key in ("west", "south", "east", "north")]
     return {
         "input": str(input_pbf),
         "output": str(output),
-        "bounds": area_bounds,
+        "bounds": box,
         "polygon": str(polygon) if polygon else None,
         "filters": list(filters) if filters else None,
     }
@@ -301,27 +317,36 @@ def changed_area_request(input_pbf, changes, output, min_zoom=None, max_zoom=Non
     }
 
 
-def compile_data_layers_request(data_layers, output, min_zoom=None, max_zoom=None, tile_format=None, area_bounds=None, name=None):
-    request = {
+def compile_data_layers_request(
+    data_layers, output, min_zoom=None, max_zoom=None, tile_format=None, area_bounds=None, name=None
+):
+    """``compile_data_layers``: vector tiles of data layers alone."""
+    return {
         "dataLayers": list(data_layers),
         "output": str(output),
+        "tileFormat": tile_format if tile_format and tile_format != "mvt" else None,
+        "minZoom": int(min_zoom) if min_zoom is not None else None,
+        "maxZoom": int(max_zoom) if max_zoom is not None else None,
         "bounds": area_bounds,
-        "name": name,
+        "name": name or None,
     }
-    if min_zoom is not None or max_zoom is not None:
-        request["zoom"] = {
-            key: int(value) for key, value in (("min", min_zoom), ("max", max_zoom)) if value is not None
-        }
-    if tile_format and tile_format != "mvt":
-        request["tileFormat"] = tile_format
-    return request
 
 
 def tile_size_grid_request(archive, output, zoom=None):
     return {"archive": str(archive), "output": str(output), "zoom": zoom}
 
 
-def update_request(input_pbf, output, change_files=None, replication=None, until=None, max_diffs=None, area_bounds=None, no_clip=False, threads=None):
+def update_request(
+    input_pbf,
+    output,
+    change_files=None,
+    replication=None,
+    until=None,
+    max_diffs=None,
+    area_bounds=None,
+    no_clip=False,
+    threads=None,
+):
     return {
         "input": str(input_pbf),
         "output": str(output),
@@ -492,7 +517,13 @@ def _legacy_update(request, scratch_dir):
 
 def _legacy_style_pack(request, scratch_dir):
     args = ["style", request["archiveUrl"], "--offline", request["directory"]]
-    for flag, key in (("--archive-file", "archiveFile"), ("--glyphs", "glyphs"), ("--sprite", "sprite"), ("--base-url", "baseUrl"), ("--tile-format", "tileFormat")):
+    for flag, key in (
+        ("--archive-file", "archiveFile"),
+        ("--glyphs", "glyphs"),
+        ("--sprite", "sprite"),
+        ("--base-url", "baseUrl"),
+        ("--tile-format", "tileFormat"),
+    ):
         if request.get(key):
             args += [flag, request[key]]
     if request.get("languages"):
@@ -508,8 +539,22 @@ _LEGACY_BUILDERS = {
     "write_style_pack": _legacy_style_pack,
     "extract": _legacy_extract,
     "update": _legacy_update,
-    "diff": lambda request, scratch: ["diff", request["base"], request["target"], "--output", request["output"], "--json"],
-    "apply": lambda request, scratch: ["apply", request["base"], request["delta"], "--output", request["output"], "--json"],
+    "diff": lambda request, scratch: [
+        "diff",
+        request["base"],
+        request["target"],
+        "--output",
+        request["output"],
+        "--json",
+    ],
+    "apply": lambda request, scratch: [
+        "apply",
+        request["base"],
+        request["delta"],
+        "--output",
+        request["output"],
+        "--json",
+    ],
     "inspect": lambda request, scratch: ["inspect", request["archive"], "--json"],
     "verify": lambda request, scratch: ["verify", request["archive"], "--json"],
 }

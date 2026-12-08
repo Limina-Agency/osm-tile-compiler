@@ -75,7 +75,9 @@ class CompileTask(QgsTask):
                     self.request["geofabrikArea"] = self.area_name
                     self.request["downloadDir"] = os.path.join(self.request["sources"], "extracts")
                     os.makedirs(self.request["downloadDir"], exist_ok=True)
-            self.result = self.backend.run("compile_basemap", self.request, progress=self._progress, cancelled=self.isCanceled)
+            self.result = self.backend.run(
+                "compile_basemap", self.request, progress=self._progress, cancelled=self.isCanceled
+            )
             if self.request.get("tileFormat", "mvt") == "mvt":
                 self.message.emit("Fetching the style")
                 self.style = fetch_style(self.backend, self.request["output"], sar=self.request.get("sar", False))
@@ -163,7 +165,7 @@ class OsmTileCompilerDock(QgsDockWidget):
         form.addRow("Save as", self.output)
 
         self.fetch_sources = QCheckBox("Download missing supplemental datasets (about 1 GB once)")
-        self.search_index = QCheckBox("Write a search index (for the locator)")
+        self.search_index = QCheckBox("Write a search index for the locator (PMTiles only)")
         form.addRow(self.fetch_sources)
         form.addRow(self.search_index)
 
@@ -303,6 +305,8 @@ class OsmTileCompilerDock(QgsDockWidget):
             output += ".mbtiles"
         if os.path.exists(output):
             raise ValueError(f"{output} exists already")
+        if self.search_index.isChecked() and not output.lower().endswith(".pmtiles"):
+            raise ValueError("A search index needs a PMTiles basemap (.pmtiles)")
         if self.min_zoom.value() > self.max_zoom.value():
             raise ValueError("The lowest zoom is above the highest")
         sources = settings.sources_dir()
@@ -398,7 +402,11 @@ class OsmTileCompilerDock(QgsDockWidget):
             return
         QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            url = manager.start_share([archive], style_pack=self.style_pack.filePath().strip() or None, port=settings.integer(settings.SHARE_PORT, 8080))
+            url = manager.start_share(
+                [archive],
+                style_pack=self.style_pack.filePath().strip() or None,
+                port=settings.integer(settings.SHARE_PORT, 8080),
+            )
         except BackendError as error:
             self._message(str(error), Qgis.MessageLevel.Critical)
             self.share_button.setChecked(False)

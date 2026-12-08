@@ -10,6 +10,10 @@ import urllib.request
 from .backend import BackendError, UnsupportedKind
 from .layers import archive_tile_format, fetch_style, vector_tile_layer
 
+#: Sharing with phones on the network is the point of "Share to phones";
+#: the dock says so while it is on.
+ALL_INTERFACES = "0.0.0.0"  # nosec B104
+
 
 class ServeManager:
     """The ``serve`` processes the plugin started; ``stop_all`` ends them."""
@@ -57,12 +61,16 @@ class ServeManager:
             # Phones draw MLT themselves; serve the archive as it is.
             mlt_as_mvt = False
         try:
-            self.share = cli.start_serve(archives, host="0.0.0.0", port=port, style_pack=style_pack, mlt_as_mvt=mlt_as_mvt)  # nosec B104: sharing with devices on the network is the point
+            self.share = cli.start_serve(
+                archives, host=ALL_INTERFACES, port=port, style_pack=style_pack, mlt_as_mvt=mlt_as_mvt
+            )
         except BackendError:
             if not port:
                 raise
             # The port is taken: let the system pick one.
-            self.share = cli.start_serve(archives, host="0.0.0.0", port=0, style_pack=style_pack, mlt_as_mvt=mlt_as_mvt)  # nosec B104
+            self.share = cli.start_serve(
+                archives, host=ALL_INTERFACES, port=0, style_pack=style_pack, mlt_as_mvt=mlt_as_mvt
+            )
         self.share_archives = archives
         return self.share_url()
 
@@ -107,7 +115,8 @@ class ServeManager:
         tilejson_url = f"{server.url}/tiles/{name}.json"
         if not tilejson_url.startswith("http://127.0.0.1:") and not tilejson_url.startswith("http://localhost:"):
             raise BackendError(f"unexpected local server address {server.url}")
-        with urllib.request.urlopen(tilejson_url, timeout=10) as response:  # nosec B310: our own server on localhost
+        # Our own server on localhost.
+        with urllib.request.urlopen(tilejson_url, timeout=10) as response:  # nosec B310
             tilejson = json.load(response)
         template = tilejson["tiles"][0]
         return template, int(tilejson.get("minzoom", 0)), int(tilejson.get("maxzoom", 14))

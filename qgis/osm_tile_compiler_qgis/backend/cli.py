@@ -16,7 +16,9 @@ import os
 import queue
 import re
 import shutil
-import subprocess  # nosec B404: the compiler is an external tool run with an argument list
+
+# The compiler is an external tool run with an argument list.
+import subprocess  # nosec B404
 import sys
 import tempfile
 import threading
@@ -157,7 +159,8 @@ class CliBackend:
     # Processes
 
     def _run_quick(self, args, timeout=60):
-        return subprocess.run(  # nosec B603: argument list, no shell
+        # Argument list, no shell.
+        return subprocess.run(  # nosec B603
             self.command + list(args),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -199,7 +202,8 @@ class CliBackend:
 
     def _start(self, args, stdin):
         try:
-            return subprocess.Popen(  # nosec B603: argument list, no shell
+            # Argument list, no shell.
+            return subprocess.Popen(  # nosec B603
                 self.command + list(args),
                 stdin=stdin,
                 stdout=subprocess.PIPE,

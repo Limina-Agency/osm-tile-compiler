@@ -20,10 +20,27 @@ import threading
 import time
 
 ALL_KINDS = [
-    "compile_basemap", "write_style_pack", "fetch_sources", "fetch_extract", "extract", "update",
-    "diff", "apply", "inspect", "verify", "verify_delta", "capabilities", "osm_layers",
-    "osm_tag_census", "pbf_info", "pbf_merge", "pbf_clip", "changed_area", "compile_data_layers",
-    "style", "tile_size_grid",
+    "compile_basemap",
+    "write_style_pack",
+    "fetch_sources",
+    "fetch_extract",
+    "extract",
+    "update",
+    "diff",
+    "apply",
+    "inspect",
+    "verify",
+    "verify_delta",
+    "capabilities",
+    "osm_layers",
+    "osm_tag_census",
+    "pbf_info",
+    "pbf_merge",
+    "pbf_clip",
+    "changed_area",
+    "compile_data_layers",
+    "style",
+    "tile_size_grid",
 ]
 
 LEGACY = os.environ.get("FAKE_OTC_LEGACY") == "1"
@@ -63,11 +80,16 @@ def on_term(signum, frame):
 
 SQUARE = {
     "type": "FeatureCollection",
-    "features": [{
-        "type": "Feature",
-        "properties": {"tiles": 4, "bytes": 1234, "z": 14},
-        "geometry": {"type": "Polygon", "coordinates": [[[7.41, 43.72], [7.44, 43.72], [7.44, 43.75], [7.41, 43.75], [7.41, 43.72]]]},
-    }],
+    "features": [
+        {
+            "type": "Feature",
+            "properties": {"tiles": 4, "bytes": 1234, "z": 14},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[7.41, 43.72], [7.44, 43.72], [7.44, 43.75], [7.41, 43.75], [7.41, 43.72]]],
+            },
+        }
+    ],
 }
 
 
@@ -162,7 +184,15 @@ def run_envelope(path):
     for index, stage in enumerate(("read_osm", "write_tiles", "finish")):
         if BEHAVIOR == "garbage":
             sys.stdout.write("not json\n{broken\n")
-        emit({"event": "progress", "stage": stage, "message": f"Stage {stage}", "fraction": 0.5, "overall": (index + 1) / 3})
+        emit(
+            {
+                "event": "progress",
+                "stage": stage,
+                "message": f"Stage {stage}",
+                "fraction": 0.5,
+                "overall": (index + 1) / 3,
+            }
+        )
     write_output(kind, request)
     emit({"event": "result", "kind": kind, "result": result_for(kind, request)})
     return 0
@@ -174,8 +204,20 @@ def maplibre_style(url):
         "sources": {"openmaptiles": {"type": "vector", "url": url}},
         "layers": [
             {"id": "background", "type": "background", "paint": {"background-color": "#f8f4f0"}},
-            {"id": "water", "type": "fill", "source": "openmaptiles", "source-layer": "water", "paint": {"fill-color": "#a0c8f0"}},
-            {"id": "road", "type": "line", "source": "openmaptiles", "source-layer": "transportation", "paint": {"line-color": "#ffffff", "line-width": 2}},
+            {
+                "id": "water",
+                "type": "fill",
+                "source": "openmaptiles",
+                "source-layer": "water",
+                "paint": {"fill-color": "#a0c8f0"},
+            },
+            {
+                "id": "road",
+                "type": "line",
+                "source": "openmaptiles",
+                "source-layer": "transportation",
+                "paint": {"line-color": "#ffffff", "line-width": 2},
+            },
         ],
     }
 
@@ -223,12 +265,14 @@ def serve(args):
             for name in names:
                 if self.path == f"/tiles/{name}.json":
                     shown = f"http://127.0.0.1:{server.server_address[1]}"
-                    body = json.dumps({
-                        "tilejson": "3.0.0",
-                        "tiles": [f"{shown}/tiles/{name}/{{z}}/{{x}}/{{y}}.mvt"],
-                        "minzoom": 0,
-                        "maxzoom": 14,
-                    }).encode()
+                    body = json.dumps(
+                        {
+                            "tilejson": "3.0.0",
+                            "tiles": [f"{shown}/tiles/{name}/{{z}}/{{x}}/{{y}}.mvt"],
+                            "minzoom": 0,
+                            "maxzoom": 14,
+                        }
+                    ).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
@@ -241,7 +285,10 @@ def serve(args):
     shown_host = "127.0.0.1" if host == "0.0.0.0" else host
     actual = server.server_address[1]
     for name, path in zip(names, archives):
-        sys.stderr.write(f"Serving {path} (pmtiles, zooms 0-14): style http://{shown_host}:{actual}/styles/{name}.json, map http://{shown_host}:{actual}/maps/{name}\n")
+        sys.stderr.write(
+            f"Serving {path} (pmtiles, zooms 0-14): style http://{shown_host}:{actual}/styles/{name}.json, "
+            f"map http://{shown_host}:{actual}/maps/{name}\n"
+        )
     if host == "0.0.0.0":
         sys.stderr.write(f"Other devices: http://192.168.1.20:{actual}/\n")
     sys.stderr.write(f"Listening on http://{shown_host}:{actual}/; press Ctrl-C to stop\n")
@@ -294,15 +341,19 @@ def main():
             sys.stderr.write("unknown command 'capabilities'\n")
             return 2
         kinds = os.environ.get("FAKE_OTC_KINDS")
-        print(json.dumps({
-            "version": "0.7.0",
-            "protocolVersion": 1,
-            "abiVersion": 1,
-            "jobKinds": kinds.split(",") if kinds else ALL_KINDS,
-            "tileFormats": ["mvt", "mlt"],
-            "schemas": ["openmaptiles", "shortbread"],
-            "outputFormats": ["pmtiles", "mbtiles"],
-        }))
+        print(
+            json.dumps(
+                {
+                    "version": "0.7.0",
+                    "protocolVersion": 1,
+                    "abiVersion": 1,
+                    "jobKinds": kinds.split(",") if kinds else ALL_KINDS,
+                    "tileFormats": ["mvt", "mlt"],
+                    "schemas": ["openmaptiles", "shortbread"],
+                    "outputFormats": ["pmtiles", "mbtiles"],
+                }
+            )
+        )
         return 0
     if args[0] in ("--parent-stdin", "--request"):
         if args[0] == "--parent-stdin":
@@ -310,7 +361,13 @@ def main():
             args = args[1:]
         if LEGACY:
             record({"argv": sys.argv[1:]})
-            emit({"event": "error", "errorKind": "invalid_request", "message": "Invalid compiler request: unknown field abiVersion"})
+            emit(
+                {
+                    "event": "error",
+                    "errorKind": "invalid_request",
+                    "message": "Invalid compiler request: unknown field abiVersion",
+                }
+            )
             return 1
         return run_envelope(args[1])
     if args[0] == "serve":
@@ -327,17 +384,45 @@ def main():
         return 0
     if args[0] == "search":
         record({"argv": args})
-        query = " ".join(arg for arg in args[2:] if not arg.startswith("--") and not arg.replace(".", "").lstrip("-").isdigit())
+        query = " ".join(
+            arg for arg in args[2:] if not arg.startswith("--") and not arg.replace(".", "").lstrip("-").isdigit()
+        )
         if "nothing" in query:
             sys.stderr.write(f"Nothing found for '{query}'\n")
             return 0
-        print(json.dumps([{
-            "name": "Monte-Carlo", "other_names": [], "layer": "place", "class": "suburb", "subclass": "",
-            "longitude": 7.4246, "latitude": 43.7384, "context": "Monaco", "distance_m": None,
-            "ele": None, "reference": None, "feature_id": 12, "score": 3.5,
-        }]))
+        print(
+            json.dumps(
+                [
+                    {
+                        "name": "Monte-Carlo",
+                        "other_names": [],
+                        "layer": "place",
+                        "class": "suburb",
+                        "subclass": "",
+                        "longitude": 7.4246,
+                        "latitude": 43.7384,
+                        "context": "Monaco",
+                        "distance_m": None,
+                        "ele": None,
+                        "reference": None,
+                        "feature_id": 12,
+                        "score": 3.5,
+                    }
+                ]
+            )
+        )
         return 0
-    if LEGACY or args[0] in ("compile", "inspect", "verify", "extract", "update", "fetch-sources", "diff", "apply", "style"):
+    if LEGACY or args[0] in (
+        "compile",
+        "inspect",
+        "verify",
+        "extract",
+        "update",
+        "fetch-sources",
+        "diff",
+        "apply",
+        "style",
+    ):
         return legacy_command(args)
     sys.stderr.write(f"unknown command '{args[0]}'\n")
     return 2

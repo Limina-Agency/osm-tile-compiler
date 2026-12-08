@@ -46,13 +46,46 @@ class OsmTileCompilerProvider(QgsProcessingProvider):
             ProcessingConfig.settingIcons[self.name()] = self.icon()
             group = self.name()
             for setting in (
-                Setting(group, settings.COMPILER_PATH, tr("osm-tile-compiler executable (empty: find it on PATH)"), "", valuetype=Setting.FILE),
-                Setting(group, settings.BACKEND, tr("Backend"), "auto", valuetype=Setting.SELECTION, options=list(settings.BACKEND_MODES)),
+                Setting(
+                    group,
+                    settings.COMPILER_PATH,
+                    tr("osm-tile-compiler executable (empty: find it on PATH)"),
+                    "",
+                    valuetype=Setting.FILE,
+                ),
+                Setting(
+                    group,
+                    settings.BACKEND,
+                    tr("Backend"),
+                    "auto",
+                    valuetype=Setting.SELECTION,
+                    options=list(settings.BACKEND_MODES),
+                ),
                 Setting(group, settings.THREADS, tr("Threads (0: all cores)"), 0),
-                Setting(group, settings.TEMP_DIR, tr("Scratch directory (empty: the system's)"), "", valuetype=Setting.FOLDER),
-                Setting(group, settings.SOURCES_DIR, tr("Supplemental datasets and extracts directory"), settings.default_sources_dir(), valuetype=Setting.FOLDER),
-                Setting(group, settings.SEARCH_INDEX, tr("Search index for the locator (empty: those beside open basemaps)"), "", valuetype=Setting.FILE),
-                Setting(group, settings.HIDE_UNSUPPORTED, tr("Hide tools the installed compiler does not offer"), False),
+                Setting(
+                    group,
+                    settings.TEMP_DIR,
+                    tr("Scratch directory (empty: the system's)"),
+                    "",
+                    valuetype=Setting.FOLDER,
+                ),
+                Setting(
+                    group,
+                    settings.SOURCES_DIR,
+                    tr("Supplemental datasets and extracts directory"),
+                    settings.default_sources_dir(),
+                    valuetype=Setting.FOLDER,
+                ),
+                Setting(
+                    group,
+                    settings.SEARCH_INDEX,
+                    tr("Search index for the locator (empty: those beside open basemaps)"),
+                    "",
+                    valuetype=Setting.FILE,
+                ),
+                Setting(
+                    group, settings.HIDE_UNSUPPORTED, tr("Hide tools the installed compiler does not offer"), False
+                ),
                 Setting(group, settings.SHARE_PORT, tr("Port for sharing to phones"), 8080),
             ):
                 ProcessingConfig.addSetting(setting)

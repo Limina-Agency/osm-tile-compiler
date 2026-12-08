@@ -166,10 +166,16 @@ def parse_event(line, kind=None):
 
 def error_from_event(raw, kind=None):
     """The exception an ``error`` event (or a C ABI error object) stands for."""
-    error_kind = raw.get("errorKind") or raw.get("kind") or "failed"
+    if "errorKind" in raw:
+        # A worker error event: `kind` is the job's.
+        error_kind = raw.get("errorKind") or "failed"
+        job_kind = raw.get("kind") or kind
+    else:
+        # A C ABI error object: `kind` is the error's.
+        error_kind = raw.get("kind") or "failed"
+        job_kind = kind
     message = raw.get("message") or "The compiler failed"
     stage = raw.get("stage")
-    job_kind = raw.get("jobKind") or kind
     if error_kind == "cancelled":
         return JobCancelled(message, kind=job_kind, stage=stage)
     return JobError(message, kind=job_kind, error_kind=error_kind, stage=stage)
@@ -261,7 +267,4 @@ class Capabilities:
         )
 
     def __repr__(self):
-        return (
-            f"Capabilities(version={self.version!r}, legacy={self.legacy}, "
-            f"job_kinds={sorted(self.job_kinds)})"
-        )
+        return f"Capabilities(version={self.version!r}, legacy={self.legacy}, " f"job_kinds={sorted(self.job_kinds)})"

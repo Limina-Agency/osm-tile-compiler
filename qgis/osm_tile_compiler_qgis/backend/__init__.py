@@ -35,7 +35,9 @@ __all__ = [
 class BackendConfig:
     """What the plugin's settings say about running the compiler."""
 
-    def __init__(self, compiler_path=None, mode="auto", threads=0, temp_dir=None, sources_dir=None, command_prefix=None, env=None):
+    def __init__(
+        self, compiler_path=None, mode="auto", threads=0, temp_dir=None, sources_dir=None, command_prefix=None, env=None
+    ):
         self.compiler_path = compiler_path or None
         self.mode = mode or "auto"
         self.threads = int(threads or 0)
@@ -121,7 +123,13 @@ def select_backend(config, use_cache=True):
     cli = None
     if config.mode in ("auto", "cli"):
         if config.command_prefix:
-            cli = CliBackend(config.compiler_path, command_prefix=config.command_prefix, env=config.env, temp_dir=config.temp_dir, threads=config.threads)
+            cli = CliBackend(
+                config.compiler_path,
+                command_prefix=config.command_prefix,
+                env=config.env,
+                temp_dir=config.temp_dir,
+                threads=config.threads,
+            )
         else:
             executable = find_executable(config.compiler_path)
             if executable:
@@ -142,7 +150,9 @@ def select_backend(config, use_cache=True):
     if not backends:
         if config.compiler_path:
             raise CompilerNotFound(f"osm-tile-compiler was not found at {config.compiler_path}")
-        raise CompilerNotFound("osm-tile-compiler was not found on PATH, and the osm_tile_compiler Python module is not installed")
+        raise CompilerNotFound(
+            "osm-tile-compiler was not found on PATH, and the osm_tile_compiler Python module is not installed"
+        )
     backend = CompositeBackend(backends)
     _CACHE.clear()
     _CACHE[key] = backend

@@ -40,7 +40,13 @@ def _advanced(parameter):
 
 def _zoom(name, description, default, optional=False):
     parameter = QgsProcessingParameterNumber(
-        name, description, Qgis.ProcessingNumberParameterType.Integer, defaultValue=default, optional=optional, minValue=0, maxValue=16
+        name,
+        description,
+        Qgis.ProcessingNumberParameterType.Integer,
+        defaultValue=default,
+        optional=optional,
+        minValue=0,
+        maxValue=16,
     )
     return parameter
 
@@ -57,7 +63,9 @@ def _file(name, description, file_filter, optional=False, behavior=None):
 
 
 def _polygon(name="POLYGON", description="Polygon layer limiting the area"):
-    return QgsProcessingParameterFeatureSource(name, tr(description), [Qgis.ProcessingSourceType.VectorPolygon], optional=True)
+    return QgsProcessingParameterFeatureSource(
+        name, tr(description), [Qgis.ProcessingSourceType.VectorPolygon], optional=True
+    )
 
 
 def _optional_int(parameters, name, algorithm, context):
@@ -68,13 +76,17 @@ def _optional_int(parameters, name, algorithm, context):
 
 def _report_outputs(algorithm):
     algorithm.addParameter(
-        QgsProcessingParameterFileDestination("OUTPUT_HTML", tr("Report"), "HTML files (*.html)", optional=True, createByDefault=False)
+        QgsProcessingParameterFileDestination(
+            "OUTPUT_HTML", tr("Report"), "HTML files (*.html)", optional=True, createByDefault=False
+        )
     )
 
 
 def _check_output_free(path):
     if path and os.path.exists(path):
-        raise QgsProcessingException(tr("{path} exists already; the compiler does not overwrite files.").format(path=path))
+        raise QgsProcessingException(
+            tr("{path} exists already; the compiler does not overwrite files.").format(path=path)
+        )
 
 
 # ==========================================================================
@@ -97,13 +109,26 @@ class CompileBasemap(OtcAlgorithm):
 
     def define(self):
         self.addParameter(_file("INPUT", tr("OSM extract (.osm.pbf)"), PBF_FILTER, optional=True))
-        self.addParameter(QgsProcessingParameterString("AREA", tr("…or Geofabrik region (name, id or ISO code)"), optional=True))
+        self.addParameter(
+            QgsProcessingParameterString("AREA", tr("…or Geofabrik region (name, id or ISO code)"), optional=True)
+        )
         self.addParameter(QgsProcessingParameterExtent("EXTENT", tr("Area to compile"), optional=True))
         self.addParameter(_polygon())
-        self.addParameter(QgsProcessingParameterBoolean("AREA_ONLY", tr("Read only the OSM data in and near the area (faster)"), defaultValue=False))
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                "AREA_ONLY", tr("Read only the OSM data in and near the area (faster)"), defaultValue=False
+            )
+        )
         self.addParameter(_zoom("MIN_ZOOM", tr("Lowest zoom"), 0))
         self.addParameter(_zoom("MAX_ZOOM", tr("Highest zoom"), 14))
-        self.addParameter(QgsProcessingParameterEnum("TILE_FORMAT", tr("Tile encoding"), options=["MVT", "MLT (smaller; QGIS cannot draw it)"], defaultValue=0))
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                "TILE_FORMAT",
+                tr("Tile encoding"),
+                options=["MVT", "MLT (smaller; QGIS cannot draw it)"],
+                defaultValue=0,
+            )
+        )
         self.addParameter(
             QgsProcessingParameterEnum(
                 "SOURCES",
@@ -116,22 +141,84 @@ class CompileBasemap(OtcAlgorithm):
                 defaultValue=0,
             )
         )
-        self.addParameter(_advanced(QgsProcessingParameterString("LAYERS", tr("Only these layers (comma separated)"), optional=True)))
-        self.addParameter(_advanced(QgsProcessingParameterString("EXCLUDE_LAYERS", tr("Leave out these layers"), optional=True)))
-        self.addParameter(_advanced(QgsProcessingParameterString("LANGUAGES", tr("name:<lang> languages (comma separated; empty: all)"), optional=True)))
-        self.addParameter(_advanced(QgsProcessingParameterEnum("SCHEMA", tr("Tile schema"), options=["OpenMapTiles", "Shortbread", tr("Custom YAML schema")], defaultValue=0)))
-        self.addParameter(_advanced(_file("SCHEMA_FILE", tr("Custom schema (YAML)"), "YAML (*.yml *.yaml)", optional=True)))
-        self.addParameter(_advanced(QgsProcessingParameterBoolean("SAR", tr("Also write the search-and-rescue layer 'sar'"), defaultValue=False)))
-        self.addParameter(_advanced(QgsProcessingParameterBoolean("SEARCH_INDEX", tr("Also write a search index (for the locator)"), defaultValue=False)))
+        self.addParameter(
+            _advanced(QgsProcessingParameterString("LAYERS", tr("Only these layers (comma separated)"), optional=True))
+        )
+        self.addParameter(
+            _advanced(QgsProcessingParameterString("EXCLUDE_LAYERS", tr("Leave out these layers"), optional=True))
+        )
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterString(
+                    "LANGUAGES", tr("name:<lang> languages (comma separated; empty: all)"), optional=True
+                )
+            )
+        )
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterEnum(
+                    "SCHEMA",
+                    tr("Tile schema"),
+                    options=["OpenMapTiles", "Shortbread", tr("Custom YAML schema")],
+                    defaultValue=0,
+                )
+            )
+        )
+        self.addParameter(
+            _advanced(_file("SCHEMA_FILE", tr("Custom schema (YAML)"), "YAML (*.yml *.yaml)", optional=True))
+        )
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterBoolean(
+                    "SAR", tr("Also write the search-and-rescue layer 'sar'"), defaultValue=False
+                )
+            )
+        )
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterBoolean(
+                    "SEARCH_INDEX", tr("Also write a search index for the locator (PMTiles only)"), defaultValue=False
+                )
+            )
+        )
         self.addParameter(_advanced(QgsProcessingParameterString("NAME", tr("Archive name"), optional=True)))
         self.addParameter(
-            QgsProcessingParameterMultipleLayers("DATA_LAYERS", tr("Project vector layers to add as tile layers"), Qgis.ProcessingSourceType.Vector, optional=True)
+            QgsProcessingParameterMultipleLayers(
+                "DATA_LAYERS",
+                tr("Project vector layers to add as tile layers"),
+                Qgis.ProcessingSourceType.Vector,
+                optional=True,
+            )
         )
-        self.addParameter(_advanced(QgsProcessingParameterString("DATA_ZOOMS", tr("Zooms per data layer (name=min-max; ...)"), optional=True)))
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterString(
+                    "DATA_ZOOMS", tr("Zooms per data layer (name=min-max; ...)"), optional=True
+                )
+            )
+        )
         self.addParameter(
             QgsProcessingParameterFileDestination("OUTPUT", tr("Basemap"), "MBTiles (*.mbtiles);;PMTiles (*.pmtiles)")
         )
-        self.addParameter(_advanced(QgsProcessingParameterBoolean("LOAD_OUTPUT", tr("Open the basemap in the project"), defaultValue=True)))
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterBoolean("LOAD_OUTPUT", tr("Open the basemap in the project"), defaultValue=True)
+            )
+        )
+
+    def checkParameterValues(self, parameters, context):  # noqa: N802
+        ok, message = super().checkParameterValues(parameters, context)
+        if not ok:
+            return ok, message
+        output = self.parameterAsFileOutput(parameters, "OUTPUT", context)
+        if self.parameterAsBool(parameters, "SEARCH_INDEX", context) and output.lower().endswith(".mbtiles"):
+            return False, tr("A search index needs a PMTiles basemap (.pmtiles)")
+        if (
+            not self.parameterAsFile(parameters, "INPUT", context)
+            and not self.parameterAsString(parameters, "AREA", context).strip()
+        ):
+            return False, tr("Give an OSM extract or a Geofabrik region")
+        return True, ""
 
     def prepareAlgorithm(self, parameters, context, feedback):  # noqa: N802
         # Project layers are read here, on the main thread.
@@ -158,7 +245,9 @@ class CompileBasemap(OtcAlgorithm):
         else:
             omit = jobs.missing_datasets(sources)
             if omit:
-                feedback.pushInfo(tr("Leaving out supplemental datasets not in {dir}: {ids}").format(dir=sources, ids=", ".join(omit)))
+                feedback.pushInfo(
+                    tr("Leaving out supplemental datasets not in {dir}: {ids}").format(dir=sources, ids=", ".join(omit))
+                )
         schema_choice = SCHEMAS[self.parameterAsEnum(parameters, "SCHEMA", context)]
         schema = schema_choice
         if schema_choice == "custom":
@@ -168,7 +257,9 @@ class CompileBasemap(OtcAlgorithm):
         tile_format = TILE_FORMATS[self.parameterAsEnum(parameters, "TILE_FORMAT", context)]
         caps = backend.capabilities()
         if tile_format not in caps.tile_formats:
-            raise QgsProcessingException(tr("The installed compiler cannot write {format} tiles").format(format=tile_format))
+            raise QgsProcessingException(
+                tr("The installed compiler cannot write {format} tiles").format(format=tile_format)
+            )
         if tile_format == "mlt":
             feedback.pushWarning(tr("QGIS cannot draw MLT tiles; the basemap is for MapLibre viewers."))
         min_zoom = self.parameterAsInt(parameters, "MIN_ZOOM", context)
@@ -203,19 +294,27 @@ class CompileBasemap(OtcAlgorithm):
         if area_name and not input_pbf:
             if backend.supports("fetch_extract"):
                 feedback.pushInfo(tr("Finding {area} in Geofabrik's index").format(area=area_name))
-                fetched = self.run_job("fetch_extract", {"directory": os.path.join(sources, "extracts"), "area": area_name}, feedback)
+                fetched = self.run_job(
+                    "fetch_extract", {"directory": os.path.join(sources, "extracts"), "area": area_name}, feedback
+                )
                 request["inputPbf"] = fetched["path"]
             elif backend.cli is not None and backend.cli.capabilities().legacy:
                 request["geofabrikArea"] = area_name
                 request["downloadDir"] = os.path.join(sources, "extracts")
                 os.makedirs(request["downloadDir"], exist_ok=True)
             else:
-                raise QgsProcessingException(tr("The installed compiler cannot download Geofabrik extracts; give a .osm.pbf"))
+                raise QgsProcessingException(
+                    tr("The installed compiler cannot download Geofabrik extracts; give a .osm.pbf")
+                )
         result = self.run_job("compile_basemap", request, feedback)
         feedback.pushInfo(tr("Wrote {path}").format(path=output))
         if self.parameterAsBool(parameters, "LOAD_OUTPUT", context) and tile_format == "mvt":
             name = self.parameterAsString(parameters, "NAME", context) or os.path.splitext(os.path.basename(output))[0]
-            style = self.style_for(output, feedback, sar=request.get("sar", False)) if schema_choice == "openmaptiles" else None
+            style = (
+                self.style_for(output, feedback, sar=request.get("sar", False))
+                if schema_choice == "openmaptiles"
+                else None
+            )
             self.load_on_completion("tiles" if output.lower().endswith(".mbtiles") else "pmtiles", output, name, style)
         return {"OUTPUT": output, "RESULT": json.dumps(result, ensure_ascii=False)}
 
@@ -233,10 +332,22 @@ class DownloadDatasets(OtcAlgorithm):
     def define(self):
         self.addParameter(
             QgsProcessingParameterEnum(
-                "DATASETS", tr("Datasets"), options=list(jobs.DATASETS), allowMultiple=True, defaultValue=list(range(len(jobs.DATASETS)))
+                "DATASETS",
+                tr("Datasets"),
+                options=list(jobs.DATASETS),
+                allowMultiple=True,
+                defaultValue=list(range(len(jobs.DATASETS))),
             )
         )
-        self.addParameter(_file("DIRECTORY", tr("Sources directory (empty: the plugin's)"), "", optional=True, behavior=Qgis.ProcessingFileParameterBehavior.Folder))
+        self.addParameter(
+            _file(
+                "DIRECTORY",
+                tr("Sources directory (empty: the plugin's)"),
+                "",
+                optional=True,
+                behavior=Qgis.ProcessingFileParameterBehavior.Folder,
+            )
+        )
         self.addOutput(QgsProcessingOutputFolder("OUTPUT", tr("Sources directory")))
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
@@ -296,7 +407,9 @@ class CutArea(OtcAlgorithm):
         self.addParameter(_zoom("MIN_ZOOM", tr("Lowest zoom"), None, optional=True))
         self.addParameter(_zoom("MAX_ZOOM", tr("Highest zoom"), None, optional=True))
         self.addParameter(QgsProcessingParameterFileDestination("OUTPUT", tr("Cut archive"), "PMTiles (*.pmtiles)"))
-        self.addParameter(_advanced(QgsProcessingParameterBoolean("LOAD_OUTPUT", tr("Show it in the project"), defaultValue=False)))
+        self.addParameter(
+            _advanced(QgsProcessingParameterBoolean("LOAD_OUTPUT", tr("Show it in the project"), defaultValue=False))
+        )
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
         source = self.parameterAsString(parameters, "INPUT", context).strip()
@@ -331,9 +444,21 @@ class ExportForDevices(OtcAlgorithm):
     def define(self):
         self.addParameter(_file("INPUT", tr("PMTiles archive"), "PMTiles (*.pmtiles)"))
         self.addParameter(QgsProcessingParameterExtent("EXTENT", tr("Cut to this area first"), optional=True))
-        self.addParameter(QgsProcessingParameterString("LANGUAGES", tr("Also fonts for these languages (comma separated)"), optional=True))
-        self.addParameter(_advanced(QgsProcessingParameterString("ARCHIVE_URL", tr("Archive URL in the style (empty: pmtiles://<file name>)"), optional=True)))
-        self.addParameter(_advanced(QgsProcessingParameterBoolean("SAR", tr("Draw the 'sar' layer"), defaultValue=False)))
+        self.addParameter(
+            QgsProcessingParameterString(
+                "LANGUAGES", tr("Also fonts for these languages (comma separated)"), optional=True
+            )
+        )
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterString(
+                    "ARCHIVE_URL", tr("Archive URL in the style (empty: pmtiles://<file name>)"), optional=True
+                )
+            )
+        )
+        self.addParameter(
+            _advanced(QgsProcessingParameterBoolean("SAR", tr("Draw the 'sar' layer"), defaultValue=False))
+        )
         self.addParameter(QgsProcessingParameterFolderDestination("OUTPUT", tr("Folder for the device")))
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
@@ -348,7 +473,10 @@ class ExportForDevices(OtcAlgorithm):
         else:
             feedback.setProgressText(tr("Copying the archive"))
             shutil.copyfile(archive, target)
-        url = self.parameterAsString(parameters, "ARCHIVE_URL", context).strip() or f"pmtiles://{os.path.basename(target)}"
+        url = (
+            self.parameterAsString(parameters, "ARCHIVE_URL", context).strip()
+            or f"pmtiles://{os.path.basename(target)}"
+        )
         style_dir = os.path.join(folder, "style")
         _check_output_free(style_dir)
         report = self.run_job(
@@ -378,13 +506,21 @@ class TileSizeGrid(OtcAlgorithm):
         self.addParameter(_file("INPUT", tr("Archive"), ARCHIVE_FILTER))
         self.addParameter(_zoom("ZOOM", tr("Zoom (empty: the highest)"), None, optional=True))
         self.addParameter(QgsProcessingParameterFileDestination("OUTPUT", tr("Tile grid"), "GeoJSON (*.geojson)"))
-        self.addParameter(_advanced(QgsProcessingParameterBoolean("LOAD_OUTPUT", tr("Open the grid in the project"), defaultValue=True)))
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterBoolean("LOAD_OUTPUT", tr("Open the grid in the project"), defaultValue=True)
+            )
+        )
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
         archive = self.parameterAsFile(parameters, "INPUT", context)
         output = self.parameterAsFileOutput(parameters, "OUTPUT", context)
         _check_output_free(output)
-        report = self.run_job("tile_size_grid", jobs.tile_size_grid_request(archive, output, _optional_int(parameters, "ZOOM", self, context)), feedback)
+        report = self.run_job(
+            "tile_size_grid",
+            jobs.tile_size_grid_request(archive, output, _optional_int(parameters, "ZOOM", self, context)),
+            feedback,
+        )
         if self.parameterAsBool(parameters, "LOAD_OUTPUT", context):
             self.load_on_completion("vector", output, tr("Tile sizes"))
         return {"OUTPUT": output, "REPORT": json.dumps(report, ensure_ascii=False)}
@@ -400,14 +536,30 @@ class DataLayersToTiles(OtcAlgorithm):
     )
 
     def define(self):
-        self.addParameter(QgsProcessingParameterMultipleLayers("LAYERS", tr("Vector layers"), Qgis.ProcessingSourceType.Vector))
+        self.addParameter(
+            QgsProcessingParameterMultipleLayers("LAYERS", tr("Vector layers"), Qgis.ProcessingSourceType.Vector)
+        )
         self.addParameter(_zoom("MIN_ZOOM", tr("Lowest zoom"), 0))
         self.addParameter(_zoom("MAX_ZOOM", tr("Highest zoom"), 14))
-        self.addParameter(_advanced(QgsProcessingParameterString("DATA_ZOOMS", tr("Zooms per layer (name=min-max; ...)"), optional=True)))
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterString("DATA_ZOOMS", tr("Zooms per layer (name=min-max; ...)"), optional=True)
+            )
+        )
         self.addParameter(QgsProcessingParameterExtent("EXTENT", tr("Area (empty: the layers')"), optional=True))
-        self.addParameter(QgsProcessingParameterEnum("TILE_FORMAT", tr("Tile encoding"), options=["MVT", "MLT"], defaultValue=0))
-        self.addParameter(QgsProcessingParameterFileDestination("OUTPUT", tr("Vector tiles"), "MBTiles (*.mbtiles);;PMTiles (*.pmtiles)"))
-        self.addParameter(_advanced(QgsProcessingParameterBoolean("LOAD_OUTPUT", tr("Open the tiles in the project"), defaultValue=True)))
+        self.addParameter(
+            QgsProcessingParameterEnum("TILE_FORMAT", tr("Tile encoding"), options=["MVT", "MLT"], defaultValue=0)
+        )
+        self.addParameter(
+            QgsProcessingParameterFileDestination(
+                "OUTPUT", tr("Vector tiles"), "MBTiles (*.mbtiles);;PMTiles (*.pmtiles)"
+            )
+        )
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterBoolean("LOAD_OUTPUT", tr("Open the tiles in the project"), defaultValue=True)
+            )
+        )
 
     def prepareAlgorithm(self, parameters, context, feedback):  # noqa: N802
         layers = self.parameterAsLayerList(parameters, "LAYERS", context) or []
@@ -431,7 +583,11 @@ class DataLayersToTiles(OtcAlgorithm):
         )
         report = self.run_job("compile_data_layers", request, feedback)
         if self.parameterAsBool(parameters, "LOAD_OUTPUT", context) and tile_format == "mvt":
-            self.load_on_completion("tiles" if output.lower().endswith(".mbtiles") else "pmtiles", output, os.path.splitext(os.path.basename(output))[0])
+            self.load_on_completion(
+                "tiles" if output.lower().endswith(".mbtiles") else "pmtiles",
+                output,
+                os.path.splitext(os.path.basename(output))[0],
+            )
         return {"OUTPUT": output, "REPORT": json.dumps(report, ensure_ascii=False)}
 
 
@@ -449,21 +605,53 @@ class ExtractOsmLayers(_ExtractAlgorithm):
     DISPLAY = "Extract OSM layers"
     KINDS = ("osm_layers",)
     HELP = (
-        "Writes OSM features of an extract to a GeoPackage as points, lines and polygons, with "
-        "their tags. Tag filters: one per line, each an AND of comma-separated terms "
+        "Writes OSM features of an extract to a GeoPackage (or GeoJSON) as points, lines and "
+        "polygons, and route relations as routes, with their tags. With a polygon layer, the "
+        "extent is not used. Tag filters: one per line, each an AND of comma-separated terms "
         "(key, key=value, key=v1|v2, key!=value, !key, key=*); the lines are OR'ed. Example: "
         "<code>amenity=shelter|hut,access!=private</code>."
     )
 
     def define(self):
         self.addParameter(_file("INPUT", tr("OSM extract (.osm.pbf)"), PBF_FILTER))
-        self.addParameter(QgsProcessingParameterString("FILTERS", tr("Tag filters (one per line)"), multiLine=True, optional=True))
-        self.addParameter(QgsProcessingParameterString("LAYERS", tr("Geometry layers (points, lines, polygons; empty: all)"), optional=True))
-        self.addParameter(_advanced(QgsProcessingParameterString("KEYS", tr("Tags to keep as columns (empty: all)"), optional=True)))
+        self.addParameter(
+            QgsProcessingParameterString("FILTERS", tr("Tag filters (one per line)"), multiLine=True, optional=True)
+        )
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                "GEOMETRY",
+                tr("Geometry layers"),
+                options=[tr("Points"), tr("Lines"), tr("Polygons")],
+                allowMultiple=True,
+                defaultValue=[0, 1, 2],
+            )
+        )
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterString(
+                    "ROUTES", tr("Route relations to write (hiking, bicycle, bus, ...)"), optional=True
+                )
+            )
+        )
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterString(
+                    "TAGS", tr("Tags as columns of their own (empty: all tags in one column)"), optional=True
+                )
+            )
+        )
         self.addParameter(QgsProcessingParameterExtent("EXTENT", tr("Area"), optional=True))
         self.addParameter(_polygon())
-        self.addParameter(QgsProcessingParameterFileDestination("OUTPUT", tr("OSM layers"), "GeoPackage (*.gpkg)"))
-        self.addParameter(_advanced(QgsProcessingParameterBoolean("LOAD_OUTPUT", tr("Open the layers in the project"), defaultValue=True)))
+        self.addParameter(
+            QgsProcessingParameterFileDestination(
+                "OUTPUT", tr("OSM layers"), "GeoPackage (*.gpkg);;GeoJSON (*.geojson)"
+            )
+        )
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterBoolean("LOAD_OUTPUT", tr("Open the layers in the project"), defaultValue=True)
+            )
+        )
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
         output = self.parameterAsFileOutput(parameters, "OUTPUT", context)
@@ -471,11 +659,14 @@ class ExtractOsmLayers(_ExtractAlgorithm):
         request = jobs.osm_layers_request(
             self.parameterAsFile(parameters, "INPUT", context),
             output,
-            layers=jobs.split_list(self.parameterAsString(parameters, "LAYERS", context)),
+            geometry=[
+                ("point", "line", "polygon")[index] for index in self.parameterAsEnums(parameters, "GEOMETRY", context)
+            ],
             filters=jobs.split_filters(self.parameterAsString(parameters, "FILTERS", context)),
             area_bounds=self.bounds(parameters, "EXTENT", context),
             polygon=self.polygon_file(parameters, "POLYGON", context, feedback),
-            keys=jobs.split_list(self.parameterAsString(parameters, "KEYS", context)),
+            tags=jobs.split_list(self.parameterAsString(parameters, "TAGS", context)),
+            routes=jobs.split_list(self.parameterAsString(parameters, "ROUTES", context)),
         )
         report = self.run_job("osm_layers", request, feedback)
         if self.parameterAsBool(parameters, "LOAD_OUTPUT", context):
@@ -487,23 +678,34 @@ class OsmTagCensus(_ExtractAlgorithm):
     NAME = "osm_tag_census"
     DISPLAY = "OSM tag census"
     KINDS = ("osm_tag_census",)
-    HELP = "Counts how often each tag key and value occurs in an extract (optionally filtered or within an area)."
+    HELP = (
+        "Counts how often each tag key occurs in an extract, with its commonest values, optionally "
+        "within an area; or, for one key, every value it has."
+    )
 
     def define(self):
         self.addParameter(_file("INPUT", tr("OSM extract (.osm.pbf)"), PBF_FILTER))
-        self.addParameter(QgsProcessingParameterString("KEYS", tr("Only these keys (comma separated)"), optional=True))
-        self.addParameter(QgsProcessingParameterString("FILTERS", tr("Tag filters (one per line)"), multiLine=True, optional=True))
+        self.addParameter(QgsProcessingParameterString("KEY", tr("Only this key, with all its values"), optional=True))
         self.addParameter(QgsProcessingParameterExtent("EXTENT", tr("Area"), optional=True))
-        self.addParameter(QgsProcessingParameterNumber("LIMIT", tr("Most values per key"), Qgis.ProcessingNumberParameterType.Integer, defaultValue=50, minValue=1))
+        self.addParameter(_polygon())
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                "TOP",
+                tr("Commonest values listed per key"),
+                Qgis.ProcessingNumberParameterType.Integer,
+                defaultValue=20,
+                minValue=1,
+            )
+        )
         _report_outputs(self)
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
         request = jobs.osm_tag_census_request(
             self.parameterAsFile(parameters, "INPUT", context),
-            keys=jobs.split_list(self.parameterAsString(parameters, "KEYS", context)),
-            filters=jobs.split_filters(self.parameterAsString(parameters, "FILTERS", context)),
+            key=self.parameterAsString(parameters, "KEY", context).strip() or None,
             area_bounds=self.bounds(parameters, "EXTENT", context),
-            limit=self.parameterAsInt(parameters, "LIMIT", context),
+            polygon=self.polygon_file(parameters, "POLYGON", context, feedback),
+            top=self.parameterAsInt(parameters, "TOP", context),
         )
         report = self.run_job("osm_tag_census", request, feedback)
         html = self.parameterAsFileOutput(parameters, "OUTPUT_HTML", context)
@@ -516,14 +718,19 @@ class ExtractInfo(_ExtractAlgorithm):
     NAME = "extract_info"
     DISPLAY = "Extract info"
     KINDS = ("pbf_info",)
-    HELP = "Describes an OSM extract: its header (box, replication state), and how many nodes, ways and relations it holds."
+    HELP = (
+        "Describes an OSM extract: its header (box, replication state), and how many nodes, ways and "
+        "relations it holds."
+    )
 
     def define(self):
         self.addParameter(_file("INPUT", tr("OSM extract (.osm.pbf)"), PBF_FILTER))
         _report_outputs(self)
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
-        report = self.run_job("pbf_info", jobs.pbf_info_request(self.parameterAsFile(parameters, "INPUT", context)), feedback)
+        report = self.run_job(
+            "pbf_info", jobs.pbf_info_request(self.parameterAsFile(parameters, "INPUT", context)), feedback
+        )
         html = self.parameterAsFileOutput(parameters, "OUTPUT_HTML", context)
         self.write_report(html, self.DISPLAY, report)
         feedback.pushInfo(json.dumps(report, indent=1, ensure_ascii=False)[:4000])
@@ -541,7 +748,11 @@ class UpdateExtract(_ExtractAlgorithm):
 
     def define(self):
         self.addParameter(_file("INPUT", tr("OSM extract (.osm.pbf)"), PBF_FILTER))
-        self.addParameter(QgsProcessingParameterMultipleLayers("CHANGES", tr("Change files (.osc, .osc.gz)"), Qgis.ProcessingSourceType.File, optional=True))
+        self.addParameter(
+            QgsProcessingParameterMultipleLayers(
+                "CHANGES", tr("Change files (.osc, .osc.gz)"), Qgis.ProcessingSourceType.File, optional=True
+            )
+        )
         self.addParameter(
             QgsProcessingParameterEnum(
                 "REPLICATION",
@@ -550,14 +761,26 @@ class UpdateExtract(_ExtractAlgorithm):
                 defaultValue=1,
             )
         )
-        self.addParameter(_advanced(QgsProcessingParameterNumber("MAX_DIFFS", tr("Most diffs to download"), Qgis.ProcessingNumberParameterType.Integer, defaultValue=2000, minValue=1)))
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterNumber(
+                    "MAX_DIFFS",
+                    tr("Most diffs to download"),
+                    Qgis.ProcessingNumberParameterType.Integer,
+                    defaultValue=2000,
+                    minValue=1,
+                )
+            )
+        )
         self.addParameter(QgsProcessingParameterFileDestination("OUTPUT", tr("Updated extract"), "OSM PBF (*.osm.pbf)"))
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
         output = self.parameterAsFileOutput(parameters, "OUTPUT", context)
         _check_output_free(output)
         changes = self.parameterAsFileList(parameters, "CHANGES", context) if parameters.get("CHANGES") else []
-        replication = [None, "header", "minute", "hour", "day"][self.parameterAsEnum(parameters, "REPLICATION", context)]
+        replication = [None, "header", "minute", "hour", "day"][
+            self.parameterAsEnum(parameters, "REPLICATION", context)
+        ]
         if not changes and not replication:
             raise QgsProcessingException(tr("Give change files or choose replication diffs"))
         request = jobs.update_request(
@@ -579,9 +802,15 @@ class WhatChanged(_ExtractAlgorithm):
 
     def define(self):
         self.addParameter(_file("INPUT", tr("OSM extract (.osm.pbf)"), PBF_FILTER))
-        self.addParameter(QgsProcessingParameterMultipleLayers("CHANGES", tr("Change files (.osc, .osc.gz)"), Qgis.ProcessingSourceType.File))
+        self.addParameter(
+            QgsProcessingParameterMultipleLayers(
+                "CHANGES", tr("Change files (.osc, .osc.gz)"), Qgis.ProcessingSourceType.File
+            )
+        )
         self.addParameter(QgsProcessingParameterFileDestination("OUTPUT", tr("Changed area"), "GeoJSON (*.geojson)"))
-        self.addParameter(_advanced(QgsProcessingParameterBoolean("LOAD_OUTPUT", tr("Open it in the project"), defaultValue=True)))
+        self.addParameter(
+            _advanced(QgsProcessingParameterBoolean("LOAD_OUTPUT", tr("Open it in the project"), defaultValue=True))
+        )
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
         output = self.parameterAsFileOutput(parameters, "OUTPUT", context)
@@ -589,7 +818,11 @@ class WhatChanged(_ExtractAlgorithm):
         changes = self.parameterAsFileList(parameters, "CHANGES", context)
         if not changes:
             raise QgsProcessingException(tr("Give at least one change file"))
-        report = self.run_job("changed_area", jobs.changed_area_request(self.parameterAsFile(parameters, "INPUT", context), changes, output), feedback)
+        report = self.run_job(
+            "changed_area",
+            jobs.changed_area_request(self.parameterAsFile(parameters, "INPUT", context), changes, output),
+            feedback,
+        )
         if self.parameterAsBool(parameters, "LOAD_OUTPUT", context):
             self.load_on_completion("vector", output, tr("Changed area"))
         return {"OUTPUT": output, "REPORT": json.dumps(report, ensure_ascii=False)}
@@ -602,7 +835,9 @@ class MergeExtracts(_ExtractAlgorithm):
     HELP = "Merges OSM extracts (neighbouring regions, say) into one .osm.pbf; objects in several are kept once."
 
     def define(self):
-        self.addParameter(QgsProcessingParameterMultipleLayers("INPUTS", tr("OSM extracts"), Qgis.ProcessingSourceType.File))
+        self.addParameter(
+            QgsProcessingParameterMultipleLayers("INPUTS", tr("OSM extracts"), Qgis.ProcessingSourceType.File)
+        )
         self.addParameter(QgsProcessingParameterFileDestination("OUTPUT", tr("Merged extract"), "OSM PBF (*.osm.pbf)"))
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
@@ -628,7 +863,9 @@ class ClipExtract(_ExtractAlgorithm):
         self.addParameter(_file("INPUT", tr("OSM extract (.osm.pbf)"), PBF_FILTER))
         self.addParameter(QgsProcessingParameterExtent("EXTENT", tr("Area"), optional=True))
         self.addParameter(_polygon())
-        self.addParameter(QgsProcessingParameterString("FILTERS", tr("Tag filters (one per line)"), multiLine=True, optional=True))
+        self.addParameter(
+            QgsProcessingParameterString("FILTERS", tr("Tag filters (one per line)"), multiLine=True, optional=True)
+        )
         self.addParameter(QgsProcessingParameterFileDestination("OUTPUT", tr("Clipped extract"), "OSM PBF (*.osm.pbf)"))
 
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802

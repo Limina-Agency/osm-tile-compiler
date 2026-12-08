@@ -42,7 +42,9 @@ def _compile_args(request):
     center = request.get("center")
     schema = request.get("schema")
     if isinstance(schema, dict):
-        raise JobError("The wheel takes a schema file's path, not its text", kind="compile_basemap", error_kind="invalid_request")
+        raise JobError(
+            "The wheel takes a schema file's path, not its text", kind="compile_basemap", error_kind="invalid_request"
+        )
     options = {
         "extra_inputs": request.get("extraInputs"),
         "format": request.get("format"),

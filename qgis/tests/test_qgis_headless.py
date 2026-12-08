@@ -4,78 +4,14 @@ parameters, runs against the fake compiler, the dock and the locator."""
 
 import json
 import os
-import sys
 
 import pytest
 
 qgis_core = pytest.importorskip("qgis.core")
 
-from conftest import FAKE_CLI, MONACO  # noqa: E402
+from conftest import MONACO  # noqa: E402
 
-PLUGINS = "/usr/share/qgis/python/plugins"
-if os.path.isdir(PLUGINS) and PLUGINS not in sys.path:
-    sys.path.append(PLUGINS)
-
-
-@pytest.fixture(scope="session")
-def qgis_app():
-    from qgis.testing import start_app
-
-    app = start_app()
-    from processing.core.Processing import Processing
-
-    Processing.initialize()
-    return app
-
-
-@pytest.fixture(scope="session")
-def iface(qgis_app):
-    from qgis.testing.mocked import get_iface
-
-    return get_iface()
-
-
-@pytest.fixture
-def fake(qgis_app, fake_env, tmp_path, monkeypatch):
-    """The plugin's settings pointed at the fake compiler."""
-    from osm_tile_compiler_qgis import settings
-    from osm_tile_compiler_qgis.backend import BackendConfig
-
-    def configure(**env):
-        for key, value in env.items():
-            monkeypatch.setenv(key, value)
-        settings.clear_cache()
-        monkeypatch.setattr(settings, "CONFIG_OVERRIDE", BackendConfig(compiler_path=FAKE_CLI, command_prefix=[sys.executable], temp_dir=str(tmp_path)))
-        return fake_env
-
-    yield configure
-    settings.clear_cache()
-
-
-@pytest.fixture
-def plugin(iface):
-    import osm_tile_compiler_qgis
-
-    instance = osm_tile_compiler_qgis.classFactory(iface)
-    instance.initGui()
-    yield instance
-    instance.unload()
-
-
-@pytest.fixture
-def provider(plugin):
-    from qgis.core import QgsApplication
-
-    return QgsApplication.processingRegistry().providerById("osmtilecompiler")
-
-
-@pytest.fixture(autouse=True)
-def clean_project(qgis_app):
-    from qgis.core import QgsProject
-
-    QgsProject.instance().removeAllMapLayers()
-    yield
-    QgsProject.instance().removeAllMapLayers()
+pytestmark = pytest.mark.usefixtures("clean_project")
 
 
 EXPECTED = {
@@ -137,7 +73,9 @@ def _memory_layer(kind, name):
     feature = QgsFeature(layer.fields())
     feature.setAttributes(["x"])
     if kind == "Polygon":
-        feature.setGeometry(QgsGeometry.fromWkt("POLYGON((7.41 43.72, 7.44 43.72, 7.44 43.75, 7.41 43.75, 7.41 43.72))"))
+        feature.setGeometry(
+            QgsGeometry.fromWkt("POLYGON((7.41 43.72, 7.44 43.72, 7.44 43.75, 7.41 43.75, 7.41 43.72))")
+        )
     else:
         feature.setGeometry(QgsGeometry.fromWkt("POINT(7.42 43.73)"))
     layer.dataProvider().addFeatures([feature])
@@ -195,7 +133,9 @@ def sample_parameters(algorithm, tmp_path):
                 values[name] = [_memory_layer("Point", "stations").id()]
         elif isinstance(definition, QgsProcessingParameterString):
             values[name] = "" if definition.flags() & qgis_core.Qgis.ProcessingParameterFlag.Optional else str(archive)
-        elif isinstance(definition, (QgsProcessingParameterEnum, QgsProcessingParameterNumber, QgsProcessingParameterBoolean)):
+        elif isinstance(
+            definition, (QgsProcessingParameterEnum, QgsProcessingParameterNumber, QgsProcessingParameterBoolean)
+        ):
             values[name] = definition.defaultValue()
     return values
 
@@ -214,7 +154,11 @@ def test_every_algorithm_validates(fake, provider, tmp_path):
         for definition in algorithm.parameterDefinitions():
             assert definition.description(), (algorithm.name(), definition.name())
         missing = {}
-        mandatory = [d for d in algorithm.parameterDefinitions() if not d.flags() & qgis_core.Qgis.ProcessingParameterFlag.Optional and d.defaultValue() is None]
+        mandatory = [
+            d
+            for d in algorithm.parameterDefinitions()
+            if not d.flags() & qgis_core.Qgis.ProcessingParameterFlag.Optional and d.defaultValue() is None
+        ]
         if mandatory:
             assert not algorithm.checkParameterValues(missing, context)[0], algorithm.name()
 
@@ -267,7 +211,11 @@ def _run(algorithm_id, parameters, feedback=None):
 
 
 def _envelopes(recorded, kind=None):
-    return [entry["envelope"] for entry in recorded() if "envelope" in entry and (kind is None or entry["envelope"]["kind"] == kind)]
+    return [
+        entry["envelope"]
+        for entry in recorded()
+        if "envelope" in entry and (kind is None or entry["envelope"]["kind"] == kind)
+    ]
 
 
 def test_run_new_kinds_with_fake(fake, provider, tmp_path):
@@ -275,11 +223,20 @@ def test_run_new_kinds_with_fake(fake, provider, tmp_path):
 
     recorded = fake()
     gpkg = tmp_path / "layers.gpkg"
-    result = _run("osmtilecompiler:extract_osm_layers", {"INPUT": MONACO, "FILTERS": "highway\namenity=shelter|hut,access!=private", "EXTENT": "7.40,7.44,43.72,43.75 [EPSG:4326]", "OUTPUT": str(gpkg)})
+    result = _run(
+        "osmtilecompiler:extract_osm_layers",
+        {
+            "INPUT": MONACO,
+            "FILTERS": "highway\namenity=shelter|hut,access!=private",
+            "EXTENT": "7.40,7.44,43.72,43.75 [EPSG:4326]",
+            "OUTPUT": str(gpkg),
+        },
+    )
     assert result["OUTPUT"] == str(gpkg)
     request = _envelopes(recorded, "osm_layers")[0]["request"]
     assert request["filters"] == ["highway", "amenity=shelter|hut,access!=private"]
     assert request["bounds"] == {"west": 7.40, "south": 43.72, "east": 7.44, "north": 43.75}
+    assert request["geometry"] == ["point", "line", "polygon"]
     loaded = [layer for layer in QgsProject.instance().mapLayers().values() if isinstance(layer, QgsVectorLayer)]
     assert loaded and loaded[0].isValid() and loaded[0].featureCount() == 1
 
@@ -294,8 +251,8 @@ def test_run_new_kinds_with_fake(fake, provider, tmp_path):
     assert json.loads(result["REPORT"])["nodes"] == 30000
     assert "30000" in html.read_text()
 
-    result = _run("osmtilecompiler:osm_tag_census", {"INPUT": MONACO, "KEYS": "highway, amenity", "LIMIT": 5})
-    assert _envelopes(recorded, "osm_tag_census")[0]["request"] == {"input": MONACO, "keys": ["highway", "amenity"], "limit": 5}
+    _run("osmtilecompiler:osm_tag_census", {"INPUT": MONACO, "KEY": "highway", "TOP": 5})
+    assert _envelopes(recorded, "osm_tag_census")[0]["request"] == {"input": MONACO, "key": "highway", "top": 5}
 
     merged = tmp_path / "merged.osm.pbf"
     _run("osmtilecompiler:merge_extracts", {"INPUTS": [MONACO, MONACO], "OUTPUT": str(merged)})
@@ -303,15 +260,21 @@ def test_run_new_kinds_with_fake(fake, provider, tmp_path):
 
     polygon = _memory_layer("Polygon", "area")
     clipped = tmp_path / "clip.osm.pbf"
-    _run("osmtilecompiler:clip_extract", {"INPUT": MONACO, "POLYGON": polygon.id(), "FILTERS": "building", "OUTPUT": str(clipped)})
+    _run(
+        "osmtilecompiler:clip_extract",
+        {"INPUT": MONACO, "POLYGON": polygon.id(), "FILTERS": "building", "OUTPUT": str(clipped)},
+    )
     request = _envelopes(recorded, "pbf_clip")[0]["request"]
     with open(request["polygon"]) as file:
         assert json.load(file)["features"][0]["geometry"]["type"] == "Polygon"
-    assert request["filters"] == ["building"]
+    assert request["filters"] == ["building"] and "bounds" not in request
 
     change = tmp_path / "a.osc.gz"
     change.write_bytes(b"x")
-    _run("osmtilecompiler:what_changed", {"INPUT": MONACO, "CHANGES": [str(change)], "OUTPUT": str(tmp_path / "changed.geojson")})
+    _run(
+        "osmtilecompiler:what_changed",
+        {"INPUT": MONACO, "CHANGES": [str(change)], "OUTPUT": str(tmp_path / "changed.geojson")},
+    )
     assert _envelopes(recorded, "changed_area")[0]["request"]["changes"] == [str(change)]
 
 
@@ -349,12 +312,17 @@ def test_compile_request_from_parameters(fake, provider, tmp_path):
     assert request["languages"] == ["en", "fr"] and request["sar"] is True
     data = request["dataLayers"][0]
     assert data["layer"] == "my_stations" and (data["min_zoom"], data["max_zoom"]) == (12, 13)
-    assert data["source"]["path"].endswith(".gpkg") and os.path.isfile(data["source"]["path"]), "memory layer saved to a GeoPackage"
+    assert data["source"]["path"].endswith(".gpkg") and os.path.isfile(
+        data["source"]["path"]
+    ), "memory layer saved to a GeoPackage"
 
 
 def test_compile_area_name_fetches_extract_first(fake, provider, tmp_path):
     recorded = fake()
-    _run("osmtilecompiler:compile_basemap", {"AREA": "monaco", "SOURCES": 2, "OUTPUT": str(tmp_path / "m.mbtiles"), "LOAD_OUTPUT": False})
+    _run(
+        "osmtilecompiler:compile_basemap",
+        {"AREA": "monaco", "SOURCES": 2, "OUTPUT": str(tmp_path / "m.mbtiles"), "LOAD_OUTPUT": False},
+    )
     kinds = [envelope["kind"] for envelope in _envelopes(recorded)]
     assert kinds == ["fetch_extract", "compile_basemap"]
     assert _envelopes(recorded, "compile_basemap")[0]["request"]["inputPbf"].endswith("fake.osm.pbf")
