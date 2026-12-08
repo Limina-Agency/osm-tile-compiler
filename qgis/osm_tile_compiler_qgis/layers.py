@@ -169,13 +169,13 @@ def vector_layers(path, base_name=None):
     file (only the valid ones)."""
     base_name = base_name or os.path.splitext(os.path.basename(str(path)))[0]
     layers = []
-    details = QgsProviderRegistry.instance().querySublayers(str(path))
+    # The bookkeeping tables osm-layers adds are not layers to show.
+    details = [
+        detail
+        for detail in QgsProviderRegistry.instance().querySublayers(str(path))
+        if detail.providerKey() == "ogr" and detail.name() not in ("otc_source", "otc_original")
+    ]
     for detail in details:
-        if detail.providerKey() != "ogr":
-            continue
-        # The bookkeeping tables osm-layers adds are not layers to show.
-        if detail.name() in ("otc_source", "otc_original"):
-            continue
         name = base_name
         if len(details) > 1 and detail.name():
             name = f"{base_name} {detail.name()}"
