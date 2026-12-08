@@ -1,8 +1,9 @@
 //! The human command line: `compile`, `building-levels`, `search-index`,
 //! `search`, `fetch-sources`, `style`, `data-tiles`, `tile-sizes`, `features`, `inspect`,
 //! `verify`, `extract`, `diff`, `apply`, `update`, `pbf-info`, `pbf-merge`, `pbf-clip`,
-//! `changed-area`, `serve`, `martin-config`, `osm-layers`, `osm-tags`, `keygen`, `sign`,
-//! `verify-signature`, `capabilities`, `completions`, `help`, `--version`.
+//! `changed-area`, `serve`, `martin-config`, `osm-layers`, `osm-tags`, `dem`, `contours`,
+//! `reproject`, `keygen`, `sign`, `verify-signature`, `capabilities`, `completions`, `help`,
+//! `--version`.
 //! Progress goes to stderr; stdout carries only what was asked for (help,
 //! the version, `--json`). Usage errors exit with 2, failures with 1, and
 //! a command stopped by Ctrl-C with 130 (see `interrupt`).
@@ -18,6 +19,10 @@ mod help;
 mod martin;
 mod osm_layers;
 mod pbf_tools;
+#[cfg(feature = "raster")]
+mod raster;
+#[cfg(feature = "raster")]
+mod reproject;
 mod schema;
 mod search;
 mod serve;
@@ -90,6 +95,12 @@ enum Command {
     MartinConfig(martin::MartinArgs),
     OsmLayers(osm_layers::OsmLayersArgs),
     OsmTags(osm_layers::OsmTagsArgs),
+    #[cfg(feature = "raster")]
+    Dem(Box<raster::DemArgs>),
+    #[cfg(feature = "raster")]
+    Contours(Box<raster::ContourArgs>),
+    #[cfg(feature = "raster")]
+    Reproject(Box<reproject::ReprojectArgs>),
     Completions(String),
     Capabilities {
         json: bool,
@@ -161,6 +172,12 @@ pub fn main(args: Vec<OsString>) -> i32 {
         Command::MartinConfig(args) => martin::run(args),
         Command::OsmLayers(args) => osm_layers::osm_layers(args),
         Command::OsmTags(args) => osm_layers::osm_tags(args),
+        #[cfg(feature = "raster")]
+        Command::Dem(args) => raster::dem(*args),
+        #[cfg(feature = "raster")]
+        Command::Contours(args) => raster::contours(*args),
+        #[cfg(feature = "raster")]
+        Command::Reproject(args) => reproject::run(*args),
         Command::Keygen(path) => keygen(&path),
         Command::Sign { file, key, json } => sign(&file, &key, json),
         Command::VerifySignature {
@@ -227,6 +244,16 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         Some("martin-config") => martin::parse(rest),
         Some("osm-layers") => osm_layers::parse_osm_layers(rest),
         Some("osm-tags") => osm_layers::parse_osm_tags(rest),
+        #[cfg(feature = "raster")]
+        Some("dem") => raster::parse_dem(rest),
+        #[cfg(feature = "raster")]
+        Some("contours") => raster::parse_contours(rest),
+        #[cfg(feature = "raster")]
+        Some("reproject") => reproject::parse(rest),
+        #[cfg(not(feature = "raster"))]
+        Some("dem" | "contours" | "reproject") => {
+            Err("this build leaves out raster support (the `raster` feature)".into())
+        }
         Some("keygen") => parse_keygen(rest),
         Some(name @ ("sign" | "verify-signature")) => parse_signature_command(name, rest),
         Some("capabilities") => capabilities::parse(rest),

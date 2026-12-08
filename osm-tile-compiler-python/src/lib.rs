@@ -14,6 +14,8 @@ use osm_tile_compiler::{
     CompileBounds, CompileError, CompileProgress, LayerSelection, OutputFormat, ReadScope,
     Replication, SourcesPolicy, SupplementalDataset, UpdateEvent, UpdateRequest, ZoomRange,
 };
+mod raster;
+
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
@@ -177,6 +179,8 @@ struct Hooks {
     progress: Option<Py<PyAny>>,
     cancel: Cancel,
     raised: Mutex<Option<PyErr>>,
+    /// Whether `should_cancel` has answered yes.
+    stopped: AtomicBool,
 }
 
 impl Hooks {
@@ -192,6 +196,7 @@ impl Hooks {
             progress: progress.map(Bound::unbind),
             cancel: Cancel::from_arg(cancel)?,
             raised: Mutex::new(None),
+            stopped: AtomicBool::new(false),
         })
     }
 
@@ -227,6 +232,20 @@ impl Hooks {
     /// a signal handler raised (Ctrl-C's KeyboardInterrupt, on the main
     /// thread).
     fn should_cancel(&self) -> bool {
+        let stop = self.ask_cancel();
+        if stop {
+            self.stopped.store(true, Ordering::Relaxed);
+        }
+        stop
+    }
+
+    /// Whether a call was asked to stop: for errors the library does not
+    /// mark as cancellations itself.
+    fn cancel_requested(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed) || self.has_raised()
+    }
+
+    fn ask_cancel(&self) -> bool {
         if self.has_raised() {
             return true;
         }
@@ -842,5 +861,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(tools::write_martin_config, module)?)?;
     module.add_class::<tools::SearchIndex>()?;
     module.add_class::<tools::TileServer>()?;
+    module.add_function(wrap_pyfunction!(raster::dem, module)?)?;
+    module.add_function(wrap_pyfunction!(raster::contours, module)?)?;
+    module.add_function(wrap_pyfunction!(raster::warp_raster, module)?)?;
+    module.add_function(wrap_pyfunction!(raster::_reproject_xy, module)?)?;
+    module.add_function(wrap_pyfunction!(raster::point_to_tile, module)?)?;
     Ok(())
 }

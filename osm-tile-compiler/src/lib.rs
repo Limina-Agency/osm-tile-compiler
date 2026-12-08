@@ -180,8 +180,9 @@ pub use serve::{ServeRequest, ServedArchive, TileServer};
 pub use sources::{CachedInput, FetchEvent, FetchMode, SupplementalDataset, fetch_sources};
 pub use style::{StyleFormat, StyleReport, StyleRequest, StyleSchema, run_style};
 pub use style_pack::{
-    DEFAULT_GLYPHS_URL, DEFAULT_SPRITE_URL, STYLE_FONTSTACKS, StylePackEvent, StylePackReport,
-    StylePackRequest, maplibre_style, with_sar_layers, with_tile_format, write_style_pack,
+    DEFAULT_GLYPHS_URL, DEFAULT_SPRITE_URL, Relief, STYLE_FONTSTACKS, StylePackEvent,
+    StylePackReport, StylePackRequest, maplibre_style, with_relief, with_sar_layers,
+    with_tile_format, write_style_pack,
 };
 pub use tile_list::{CHANGED_TILE_BUFFER_PIXELS, TileAddress, read_tile_list};
 pub use tile_sizes::{TileSizeGridReport, TileSizeGridRequest, ZoomSizes, run_tile_size_grid};

@@ -291,6 +291,8 @@ pub fn write_archive_features(
                     },
                 )?;
             }
+            // Without geoparquet the spill is a stub whose result is ().
+            #[cfg_attr(not(feature = "geoparquet"), allow(clippy::let_unit_value))]
             let spilled = spill.finish()?;
             let report = write(export, vec![spilled], &|| control.check())?;
             control.check()?;

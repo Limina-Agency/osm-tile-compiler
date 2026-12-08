@@ -3,7 +3,9 @@
 Python bindings for [osm-tile-compiler](https://github.com/Limina-Agency/osm-tile-compiler):
 compile an OpenStreetMap `.osm.pbf` extract into an OpenMapTiles-schema
 basemap (one PMTiles or MBTiles archive), bring an extract up to date with
-change files, and cut, diff, patch, inspect and verify the archives.
+change files, and cut, diff, patch, inspect and verify the archives; make
+elevation tiles from GeoTIFF or COG rasters, and reproject points and rasters
+without GDAL or PROJ.
 
 The bindings are built with [PyO3](https://pyo3.rs) and
 [maturin](https://www.maturin.rs) as abi3 wheels: one wheel per platform
@@ -87,6 +89,10 @@ dicts, the same fields the command line prints with `--json`.
 | `write_style_pack(directory, archive_url, **options)` | Writes the style with its glyphs and sprite for offline use | yes | yes |
 | `write_martin_config(inputs, output, *, fonts, sprites)` | Writes a Martin tile server configuration | no | no |
 | `TileServer(archives, *, address, style_pack)` | Serves archives, TileJSON, styles and a map page on a background thread; a context manager | no | no |
+| `dem(sources, output, **options)` | Makes raster-dem elevation tiles from GeoTIFF or COG rasters | yes | yes |
+| `warp_raster(sources, output, **options)` | Warps rasters to a float32 Cloud Optimized GeoTIFF in another system | yes | yes |
+| `reproject_points(x, y, from_crs, to_crs)` | Transforms numbers, lists or numpy arrays of coordinates | no | no |
+| `point_to_tile(x, y, zoom, crs="EPSG:4326")` | The `(z, x, y)` of the XYZ tile holding a point | no | no |
 
 `compile`'s options mirror the Rust `BasemapRequest`: `extra_inputs`,
 `format` (`"pmtiles"`/`"mbtiles"`, default by extension), `sources_policy`
@@ -143,6 +149,30 @@ The table is written to GeoParquet in `temp_dir` for the compile and
 removed afterwards. With `features="out-features"`, `compile` writes every
 feature it renders as GeoParquet, one file per layer, whole and with the
 zooms it shows at; the repository's `docs/features.md` has the columns.
+
+The raster functions take the command line's options as keywords
+(`docs/raster.md` in the repository). `sources` is one path or URL, or a
+list of GeoTIFFs, COGs, directories, URLs or `.txt` lists.
+
+- `dem`: `encoding` (`"terrarium"` or `"mapbox"`), `format` (`"png"` or
+  `"webp"`), `precision` (`"auto"`, `"full"` or metres), `archive`,
+  `tile_size`, `min_zoom`, `max_zoom` (None for the data's own), `bounds`,
+  `resampling`, `nodata_height`, `band`, `source_crs`, `source_nodata`,
+  `cache_mib`, `threads`, `name`, `description` and `attribution`.
+- `warp_raster`: `to` (an EPSG code, default `"EPSG:3857"`), `align`
+  (`"pixels"` or `"web-mercator"`, which puts the COG on the XYZ tile grid
+  of `zoom`), `zoom`, `resolution`, `bounds`, `resampling`, `block_size`,
+  `overviews`, `band`, `source_crs`, `source_nodata`, `cache_mib` and
+  `threads`.
+- `reproject_points` returns what it was given: a pair of floats, of lists,
+  or of float64 numpy arrays (any shapes that broadcast). Points that do not
+  transform become NaN.
+
+```python
+otc.dem("glo30/", "terrain.pmtiles", attribution="© Copernicus")
+otc.warp_raster("utm34.tif", "dem-3857.tif", align="web-mercator")
+x, y = otc.reproject_points(easting, northing, "EPSG:32634", "EPSG:4326")
+```
 
 ## Progress and cancellation
 

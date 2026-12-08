@@ -10,6 +10,7 @@ import shutil
 # Runs qgis_process with an argument list.
 import subprocess  # nosec B404
 import sys
+from urllib.parse import unquote
 
 import pytest
 
@@ -120,7 +121,9 @@ def test_pmtiles_through_serve_and_archive_tools(real, provider, tmp_path):
     assert (tmp_path / "monaco-search.idx").is_file()
     layers = _vector_tile_layers()
     assert len(layers) == 1 and layers[0].isValid()
-    assert "xyz" in layers[0].source() and "/tiles/monaco/" in layers[0].source()
+    # QGIS 4.4 percent-encodes the url parameter of the layer source.
+    source = unquote(layers[0].source())
+    assert "xyz" in source and "/tiles/monaco/" in source
     assert render(layers[0], str(tmp_path / "pmtiles.png")) > 5
 
     report = json.loads(_run("osmtilecompiler:inspect_archive", {"INPUT": str(output)})["REPORT"])

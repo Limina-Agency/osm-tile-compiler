@@ -485,6 +485,37 @@ osm-tile-compiler compile monaco.osm.pbf --output monaco.pmtiles --sources omt-s
 duckdb -c "SELECT class, count(*) FROM 'monaco-features/poi.parquet' GROUP BY ALL"
 ```
 
+## Elevation tiles and reprojection
+
+`dem` turns elevation rasters (GeoTIFF or Cloud Optimized GeoTIFF, in any
+coordinate system, local or over HTTP) into raster-dem tiles for MapLibre
+hillshade and 3D terrain, in PMTiles or MBTiles:
+
+```sh
+osm-tile-compiler dem glo30/ -o terrain.pmtiles          # Terrarium PNG, zooms up to the data's
+osm-tile-compiler dem utm.tif -o terrain.mbtiles --encoding mapbox --max-zoom 13
+osm-tile-compiler serve terrain.pmtiles                  # hillshade over 3D terrain
+```
+
+`contours` traces contour lines from the same rasters into a vector layer,
+and `style` adds hillshade, 3D terrain and contours to the basemap's style:
+
+```sh
+osm-tile-compiler contours glo30/ -o contours.pmtiles     # z9–z14, intervals by zoom
+osm-tile-compiler style basemap.pmtiles --terrain terrain.pmtiles --contours contours.pmtiles > style.json
+```
+
+`reproject` moves coordinates, vector files and rasters between coordinate
+systems, for example a UTM DEM onto the Web Mercator tile grid as a COG:
+
+```sh
+osm-tile-compiler reproject 426857.988 5427937.523 --from EPSG:32634 --to EPSG:4326
+osm-tile-compiler reproject utm34.tif -o dem-3857.tif --align web-mercator
+```
+
+No GDAL or PROJ is needed. Options, sizes and the GDAL comparison are in
+[docs/raster.md](docs/raster.md).
+
 ## Checking archives
 
 ```sh
@@ -495,7 +526,7 @@ osm-tile-compiler verify monaco.pmtiles    # exits with 1 if anything is wrong
 Both read any PMTiles v3 archive. `verify` checks the layout (sections,
 directories, entry order, clustering, the header's counts) and decodes every
 tile, checking its MVT encoding and that its layers are declared in the
-metadata. Tiles over 1 MiB compressed produce a warning at compile time.
+metadata; for raster archives, each image's signature and size. Tiles over 1 MiB compressed produce a warning at compile time.
 
 To see where tiles are large, and which layers make them so,
 `tile-sizes` writes a GeoJSON grid of an archive's tiles. Each tile has its

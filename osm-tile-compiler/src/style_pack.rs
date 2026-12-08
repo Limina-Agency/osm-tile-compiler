@@ -18,7 +18,7 @@
 
 use crate::control::CANCELLED;
 use crate::{CompileError, OMT_LANGUAGES};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
@@ -101,6 +101,178 @@ pub fn with_tile_format(style: &str, format: crate::TileFormat) -> String {
     serde_json::to_string_pretty(&style).expect("a style serializes")
 }
 
+/// Relief to add to the style: hillshade, and optionally 3D terrain, from a
+/// raster-dem archive (as `dem` writes), and contour lines from a vector
+/// archive (as `contours` writes). See [`with_relief`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Relief {
+    /// The raster-dem archive: a PMTiles URL (`pmtiles://` is prepended
+    /// unless present), a TileJSON URL ending in `.json`, or a tile URL
+    /// template with `{z}`, `{x}` and `{y}`.
+    pub dem_url: Option<String>,
+    /// The archive's encoding: `terrarium` or `mapbox`.
+    pub encoding: String,
+    /// The archive's tile size in pixels.
+    pub tile_size: u32,
+    /// Also raise the map in 3D (the style's `terrain`), not only shade it.
+    pub terrain: bool,
+    /// The contour archive, given as `dem_url` is.
+    pub contours_url: Option<String>,
+    /// The contour archive's layer name.
+    pub contour_layer: String,
+}
+
+impl Default for Relief {
+    fn default() -> Self {
+        Self {
+            dem_url: None,
+            encoding: "terrarium".into(),
+            tile_size: 512,
+            terrain: false,
+            contours_url: None,
+            contour_layer: "contour".into(),
+        }
+    }
+}
+
+impl Relief {
+    /// Whether there is anything to add.
+    pub fn is_empty(&self) -> bool {
+        self.dem_url.is_none() && self.contours_url.is_none()
+    }
+}
+
+/// A style source's `url` or `tiles` for an archive URL, as [`Relief`]
+/// takes them.
+fn relief_source(kind: &str, url: &str) -> serde_json::Value {
+    let mut source = serde_json::json!({ "type": kind });
+    if url.contains("{z}") {
+        source["tiles"] = serde_json::json!([url]);
+    } else if url.starts_with("pmtiles://") || url.ends_with(".json") || url.contains(".json?") {
+        source["url"] = url.into();
+    } else {
+        source["url"] = format!("pmtiles://{url}").into();
+    }
+    source
+}
+
+/// `style` with relief: a hillshade layer above the land cover and below
+/// the water, roads and labels; contour lines at the same depth, their
+/// heights labelled along the major lines below the basemap's labels; and,
+/// with `terrain`, 3D terrain from a second source on the same archive (as
+/// MapLibre advises, so that hillshade keeps its resolution). The result is
+/// pretty-printed JSON.
+pub fn with_relief(style: &str, relief: &Relief) -> String {
+    use serde_json::json;
+    let mut style: serde_json::Value = serde_json::from_str(style).expect("the style is JSON");
+    let layers = style["layers"]
+        .as_array()
+        .expect("the style has layers")
+        .clone();
+    // Above land cover, land use and parks: before the first layer of
+    // anything else that has a source.
+    let ground = |layer: &serde_json::Value| {
+        layer.get("source").is_none()
+            || matches!(
+                layer["source-layer"].as_str(),
+                Some("landcover" | "landuse" | "park")
+            )
+    };
+    let below_water = layers
+        .iter()
+        .position(|l| !ground(l))
+        .unwrap_or(layers.len());
+    let first_label = layers
+        .iter()
+        .position(|l| l["type"] == "symbol")
+        .unwrap_or(layers.len());
+    let mut relief_layers = Vec::new();
+    let mut label_layers = Vec::new();
+    if let Some(url) = &relief.dem_url {
+        let mut source = relief_source("raster-dem", url);
+        source["encoding"] = relief.encoding.as_str().into();
+        source["tileSize"] = relief.tile_size.into();
+        style["sources"]["relief-dem"] = source.clone();
+        relief_layers.push(json!({
+            "id": "hillshade",
+            "type": "hillshade",
+            "source": "relief-dem",
+            "paint": {
+                "hillshade-exaggeration": ["interpolate", ["linear"], ["zoom"], 6, 0.5, 14, 0.3],
+                "hillshade-shadow-color": "#473b24",
+                "hillshade-highlight-color": "#ffffff",
+                "hillshade-accent-color": "#5a5a5a"
+            }
+        }));
+        if relief.terrain {
+            style["sources"]["relief-terrain"] = source;
+            style["terrain"] = json!({ "source": "relief-terrain", "exaggeration": 1.0 });
+        }
+    }
+    if let Some(url) = &relief.contours_url {
+        style["sources"]["relief-contours"] = relief_source("vector", url);
+        let layer = relief.contour_layer.as_str();
+        let line = |id: &str, level: i64, width: serde_json::Value, opacity: f64| {
+            json!({
+                "id": id,
+                "type": "line",
+                "source": "relief-contours",
+                "source-layer": layer,
+                "filter": ["==", ["get", "level"], level],
+                "layout": { "line-join": "round" },
+                "paint": { "line-color": "#9c7b5b", "line-width": width, "line-opacity": opacity }
+            })
+        };
+        relief_layers.push(line(
+            "contour-minor",
+            0,
+            json!(["interpolate", ["linear"], ["zoom"], 11, 0.4, 16, 0.9]),
+            0.4,
+        ));
+        relief_layers.push(line(
+            "contour-major",
+            1,
+            json!(["interpolate", ["linear"], ["zoom"], 11, 0.7, 16, 1.6]),
+            0.6,
+        ));
+        label_layers.push(json!({
+            "id": "contour-label",
+            "type": "symbol",
+            "source": "relief-contours",
+            "source-layer": layer,
+            "minzoom": 12,
+            "filter": ["==", ["get", "level"], 1],
+            "layout": {
+                "symbol-placement": "line",
+                "text-field": ["concat", ["to-string", ["get", "ele"]], " m"],
+                "text-font": [STYLE_FONTSTACKS[0]],
+                "text-size": 10,
+                "text-max-angle": 30,
+                "symbol-spacing": 350
+            },
+            "paint": {
+                "text-color": "#7b5d3f",
+                "text-halo-color": "rgba(255,255,255,0.8)",
+                "text-halo-width": 1.2
+            }
+        }));
+    }
+    let mut out = layers[..below_water].to_vec();
+    out.extend(relief_layers);
+    if first_label >= below_water {
+        out.extend_from_slice(&layers[below_water..first_label]);
+        out.extend(label_layers);
+        out.extend_from_slice(&layers[first_label..]);
+    } else {
+        out.extend_from_slice(&layers[below_water..]);
+        out.extend(label_layers);
+    }
+    style["layers"] = out.into();
+    serde_json::to_string_pretty(&style).expect("a style serializes")
+}
+
 /// What [`write_style_pack`] writes, and where it fetches from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -139,6 +311,8 @@ pub struct StylePackRequest {
     pub sar: bool,
     /// The encoding of the archive's tiles (see [`with_tile_format`]).
     pub tile_format: crate::TileFormat,
+    /// Hillshade, terrain and contour lines to add (see [`with_relief`]).
+    pub relief: Relief,
 }
 
 impl StylePackRequest {
@@ -155,6 +329,7 @@ impl StylePackRequest {
             base_url: None,
             sar: false,
             tile_format: crate::TileFormat::Mvt,
+            relief: Relief::default(),
         }
     }
 
@@ -424,6 +599,11 @@ fn write_pack(
         crate::TileFormat::Mvt => style,
         format => with_tile_format(&style, format),
     };
+    let style = if request.relief.is_empty() {
+        style
+    } else {
+        with_relief(&style, &request.relief)
+    };
     let license = license(request);
     for (name, contents) in [("style.json", &style), ("LICENSE.md", &license)] {
         fs::write(partial.join(name), contents)
@@ -639,6 +819,60 @@ mod tests {
 
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[test]
+    fn relief_goes_between_the_land_cover_and_the_water() {
+        let style = maplibre_style("region.pmtiles", None, None);
+        let relief = Relief {
+            dem_url: Some("terrain.pmtiles".into()),
+            terrain: true,
+            contours_url: Some("https://example.org/contours/{z}/{x}/{y}.pbf".into()),
+            ..Relief::default()
+        };
+        let with: serde_json::Value = serde_json::from_str(&with_relief(&style, &relief)).unwrap();
+        let ids: Vec<&str> = with["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].as_str().unwrap())
+            .collect();
+        let at = |id: &str| ids.iter().position(|i| *i == id).unwrap();
+        assert_eq!(at("hillshade"), at("landcover-grass-park") + 1);
+        assert_eq!(at("contour-minor"), at("hillshade") + 1);
+        assert_eq!(at("contour-major"), at("contour-minor") + 1);
+        assert_eq!(at("waterway_tunnel"), at("contour-major") + 1);
+        // The contour labels go under every label of the basemap.
+        let first_symbol = with["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|l| l["type"] == "symbol")
+            .unwrap();
+        assert_eq!(ids[first_symbol], "contour-label");
+        let sources = &with["sources"];
+        assert_eq!(sources["relief-dem"]["type"], "raster-dem");
+        assert_eq!(sources["relief-dem"]["url"], "pmtiles://terrain.pmtiles");
+        assert_eq!(sources["relief-dem"]["encoding"], "terrarium");
+        assert_eq!(sources["relief-dem"]["tileSize"], 512);
+        assert_eq!(sources["relief-terrain"], sources["relief-dem"]);
+        assert_eq!(with["terrain"]["source"], "relief-terrain");
+        assert_eq!(
+            sources["relief-contours"]["tiles"][0],
+            "https://example.org/contours/{z}/{x}/{y}.pbf"
+        );
+        // Without terrain, no second source and no 3D.
+        let flat = Relief {
+            dem_url: Some("https://example.org/terrain.json".into()),
+            ..Relief::default()
+        };
+        let with: serde_json::Value = serde_json::from_str(&with_relief(&style, &flat)).unwrap();
+        assert!(with.get("terrain").is_none());
+        assert!(with["sources"].get("relief-terrain").is_none());
+        assert_eq!(
+            with["sources"]["relief-dem"]["url"],
+            "https://example.org/terrain.json"
+        );
     }
 
     #[test]

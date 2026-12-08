@@ -4,7 +4,7 @@ use super::args::{list, option, value};
 use super::status::{Status, megabytes};
 use crate::interrupt;
 use osm_tile_compiler::{
-    FetchEvent, FetchMode, StyleFormat, StylePackEvent, StylePackRequest, StyleRequest,
+    FetchEvent, FetchMode, Relief, StyleFormat, StylePackEvent, StylePackRequest, StyleRequest,
     StyleSchema, SupplementalDataset, fetch_sources as fetch_datasets, kib, resolve_languages,
     run_style, write_style_pack,
 };
@@ -26,6 +26,7 @@ pub(super) struct StyleArgs {
     output: Option<PathBuf>,
     schema: Option<StyleSchema>,
     json: bool,
+    relief: Relief,
 }
 
 pub(super) fn parse_fetch_sources(args: &[OsString]) -> Result<Command, String> {
@@ -62,6 +63,7 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
     let mut output = None;
     let mut schema = None;
     let mut json = false;
+    let mut relief = Relief::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let Some(flag) = option(arg) else {
@@ -115,6 +117,35 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
                 })?);
             }
             "--json" => json = true,
+            "--hillshade" | "--terrain" => {
+                if relief.dem_url.is_some() {
+                    return Err("give one of --hillshade and --terrain".into());
+                }
+                relief.dem_url = Some(value(&mut args, &flag)?.to_string_lossy().into_owned());
+                relief.terrain = flag == "--terrain";
+            }
+            "--dem-encoding" => {
+                let encoding = value(&mut args, &flag)?.to_string_lossy().into_owned();
+                if !matches!(encoding.as_str(), "terrarium" | "mapbox") {
+                    return Err(format!(
+                        "--dem-encoding takes terrarium or mapbox, got '{encoding}'"
+                    ));
+                }
+                relief.encoding = encoding;
+            }
+            "--dem-tile-size" => {
+                let size: u32 = super::args::number(value(&mut args, &flag)?, &flag)?;
+                if !matches!(size, 256 | 512) {
+                    return Err("--dem-tile-size must be 256 or 512".into());
+                }
+                relief.tile_size = size;
+            }
+            "--contours" => {
+                relief.contours_url = Some(value(&mut args, &flag)?.to_string_lossy().into_owned());
+            }
+            "--contour-layer" => {
+                relief.contour_layer = value(&mut args, &flag)?.to_string_lossy().into_owned();
+            }
             _ => return Err(format!("unknown style option '{flag}'")),
         }
     }
@@ -143,6 +174,19 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
             }
         }
     }
+    if relief.dem_url.is_none() {
+        for (given, flag) in [
+            (relief.encoding != "terrarium", "--dem-encoding"),
+            (relief.tile_size != 512, "--dem-tile-size"),
+        ] {
+            if given {
+                return Err(format!("{flag} needs --hillshade or --terrain"));
+            }
+        }
+    }
+    if relief.contours_url.is_none() && relief.contour_layer != "contour" {
+        return Err("--contour-layer needs --contours".into());
+    }
     Ok(Command::Style(StyleArgs {
         archive: archive.ok_or("style needs an archive URL")?,
         glyphs,
@@ -157,6 +201,7 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
         output,
         schema,
         json,
+        relief,
     }))
 }
 
@@ -235,6 +280,7 @@ pub(super) fn style(args: StyleArgs) -> Result<(), String> {
         request.sar = args.sar;
         request.tile_format = args.tile_format;
         request.schema = args.schema;
+        request.relief = args.relief;
         let report = run_style(&request, &mut |_, _, _| {}, &|| false)
             .map_err(|e| e.message().to_string())?;
         if args.json {
@@ -296,6 +342,7 @@ pub(super) fn style(args: StyleArgs) -> Result<(), String> {
     request.base_url = args.base_url;
     request.sar = args.sar;
     request.tile_format = args.tile_format;
+    request.relief = args.relief;
     if let Some(glyphs) = args.glyphs {
         request.glyphs = glyphs;
     }

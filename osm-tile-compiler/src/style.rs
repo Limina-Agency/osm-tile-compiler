@@ -84,6 +84,10 @@ pub struct StyleRequest {
     /// only.
     #[serde(default)]
     pub schema: Option<StyleSchema>,
+    /// MapLibre: hillshade, 3D terrain and contours from raster-dem and
+    /// contour archives (`dem` and `contours` write them).
+    #[serde(default)]
+    pub relief: crate::Relief,
 }
 
 impl StyleRequest {
@@ -98,6 +102,7 @@ impl StyleRequest {
             sar: false,
             tile_format: crate::TileFormat::Mvt,
             schema: None,
+            relief: crate::Relief::default(),
         }
     }
 }
@@ -181,6 +186,11 @@ pub fn run_style(
                 crate::TileFormat::Mvt => style,
                 format => crate::with_tile_format(&style, format),
             };
+            let style = if request.relief.is_empty() {
+                style
+            } else {
+                crate::with_relief(&style, &request.relief)
+            };
             let layers = serde_json::from_str::<serde_json::Value>(&style)
                 .ok()
                 .and_then(|style| style["layers"].as_array().map(Vec::len))
@@ -188,6 +198,11 @@ pub fn run_style(
             (style, StyleSchema::Openmaptiles, request.sar, layers)
         }
         StyleFormat::Qml => {
+            if !request.relief.is_empty() {
+                return Err(invalid(
+                    "hillshade, terrain and contours are for the MapLibre style".into(),
+                ));
+            }
             let layers = local_archive(&request.archive)
                 .map(archive_layers)
                 .unwrap_or_default();
@@ -261,6 +276,34 @@ mod tests {
 
     fn run(request: &StyleRequest) -> Result<StyleReport, CompileError> {
         run_style(request, &mut |_, _, _| {}, &|| false)
+    }
+
+    #[test]
+    fn relief_from_the_request_reaches_the_maplibre_style_only() {
+        let request: StyleRequest = serde_json::from_value(serde_json::json!({
+            "archive": "https://example.com/a.pmtiles",
+            "relief": {
+                "demUrl": "https://example.com/terrain.pmtiles",
+                "terrain": true,
+                "contoursUrl": "https://example.com/contours.pmtiles",
+            },
+        }))
+        .unwrap();
+        assert!(request.relief.terrain);
+        let style: serde_json::Value =
+            serde_json::from_str(&run(&request).unwrap().style.unwrap()).unwrap();
+        let layers = style["layers"].as_array().unwrap();
+        assert!(layers.iter().any(|layer| layer["type"] == "hillshade"));
+        assert!(style.get("terrain").is_some());
+        let mut qml = request.clone();
+        qml.format = StyleFormat::Qml;
+        assert!(run(&qml).is_err());
+        assert!(
+            serde_json::from_value::<StyleRequest>(serde_json::json!({
+                "archive": "a.pmtiles", "relief": {"shade": true},
+            }))
+            .is_err()
+        );
     }
 
     #[test]
