@@ -74,6 +74,11 @@ Unknown envelope fields, an unknown `kind` and an `abiVersion` other than the
 library's are rejected. Requests reject unknown fields too, as the worker
 protocol does: a host and its library ship together.
 
+The envelope and its kinds live in the library's `osm_tile_compiler::jobs`
+module, which the binary's worker shares: `osm-tile-compiler --request
+req.json` takes the same envelope and runs the same kinds, reporting JSON
+lines on stdout instead of a polled job (`docs/formats.md`).
+
 ### Progress (from `otc_job_poll`)
 
 ```json
@@ -395,6 +400,25 @@ length. The result is `{"path", "bytes", "downloaded", "extract": {"id",
 "name", "parent", "isoCodes", "url"}}`. A name the index lacks, or one that
 matches several extracts, fails with `invalid_request`; the message of an
 ambiguous one lists the candidates.
+
+### `capabilities`
+
+Takes no request (leave `request` out, or pass `{}`) and returns what this
+build runs, as `osm-tile-compiler capabilities --json` prints it:
+
+```json
+{
+  "version": "0.6.0",
+  "protocolVersion": 1,
+  "abiVersion": 1,
+  "jobKinds": ["compile_basemap", "write_style_pack", "extract", "…", "capabilities"],
+  "tileFormats": ["mvt", "mlt"],
+  "schemas": ["openmaptiles", "shortbread"],
+  "outputFormats": ["pmtiles", "mbtiles"]
+}
+```
+
+A host shows only the tools whose kind `jobKinds` lists.
 
 ## Versioning
 

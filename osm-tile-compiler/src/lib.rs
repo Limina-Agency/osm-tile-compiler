@@ -67,7 +67,8 @@
 //! ([`archive`]), and writes the MapLibre style for an archive
 //! ([`maplibre_style`]) or an offline pack of it with its fonts and icons
 //! ([`write_style_pack`]), and serves archives and a pack over HTTP for a
-//! preview ([`TileServer`]).
+//! preview ([`TileServer`]). [`jobs`] runs each of these from a JSON request,
+//! for the C ABI and the binary's worker.
 
 /// The message a panic was raised with, for errors that report a caught
 /// panic. Shared with the binary.
@@ -93,6 +94,7 @@ mod extracts;
 #[doc(hidden)]
 pub mod fuzzing;
 mod generalization;
+pub mod jobs;
 pub mod martin;
 mod memory;
 mod mlt;
