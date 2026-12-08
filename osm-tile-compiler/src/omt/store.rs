@@ -646,6 +646,9 @@ pub(super) struct Sorter {
     /// usually do: then equal keys apart from the sequence sort by their
     /// place in `frames`, without reading the sequences back.
     in_order: bool,
+    /// Whether a buffered record's layer is outside the table, which the
+    /// sort then reads from its frame.
+    verbatim: bool,
     last_seq: Option<Seq>,
     /// The parts of the record being added, but for its attributes.
     scratch: Parts,
@@ -955,6 +958,7 @@ impl Sorter {
         for part in parts {
             self.frames.extend_from_slice(part);
         }
+        self.verbatim |= matches!(key.layer, Layer::Other(_));
         self.in_order &= self.last_seq.is_none_or(|last| last < key.seq);
         self.last_seq = Some(key.seq);
         self.entries.push(SortEntry {
@@ -977,8 +981,26 @@ impl Sorter {
         let profiled = crate::stage_profile::enabled().then(std::time::Instant::now);
         // Keys are unique (they end in the insertion sequence).
         let (frames, in_order) = (&self.frames, self.in_order);
-        self.entries
-            .sort_unstable_by(|a, b| a.cmp(b, frames, in_order));
+        if self.verbatim {
+            self.entries
+                .sort_unstable_by(|a, b| a.cmp(b, frames, in_order));
+        } else if in_order {
+            // Every layer is in the table, and the frames are in sequence
+            // order: the key is integers alone, with the offset for the
+            // sequence, which `SortEntry::cmp` orders the same way.
+            self.entries
+                .sort_unstable_by_key(|e| (e.tile_id, e.layer, e.sort_key, e.id, e.offset));
+        } else {
+            self.entries.sort_unstable_by(|a, b| {
+                (a.tile_id, a.layer, a.sort_key, a.id)
+                    .cmp(&(b.tile_id, b.layer, b.sort_key, b.id))
+                    .then_with(|| {
+                        let seq =
+                            |entry: &SortEntry| Frame::at(&frames[entry.offset as usize..]).seq;
+                        seq(a).cmp(&seq(b))
+                    })
+            });
+        }
         let path = self.directory.join(format!(
             "run-w{:03}-{:06}.bin",
             self.worker,
@@ -1005,6 +1027,7 @@ impl Sorter {
         self.entries.clear();
         self.frames.clear();
         self.in_order = true;
+        self.verbatim = false;
         self.last_seq = None;
         let budget = self.limits.after_spill(
             self.budget,
@@ -1248,6 +1271,7 @@ impl Store {
             frames: vec![],
             entries: vec![],
             in_order: true,
+            verbatim: false,
             last_seq: None,
             scratch: Parts::default(),
             last_layer: None,
