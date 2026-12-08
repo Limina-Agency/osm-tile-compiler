@@ -5979,7 +5979,8 @@ mod tests {
                         let deadline =
                             std::time::Instant::now() + std::time::Duration::from_secs(30);
                         while stream.pending.len() < index - 1 {
-                            let left = deadline.saturating_duration_since(std::time::Instant::now());
+                            let left =
+                                deadline.saturating_duration_since(std::time::Instant::now());
                             let done = stream.done.recv_timeout(left).expect("jobs stalled");
                             stream.accept(done)?;
                         }
