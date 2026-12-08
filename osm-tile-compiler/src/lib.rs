@@ -67,7 +67,10 @@
 //! ([`archive`]), and writes the MapLibre style for an archive
 //! ([`maplibre_style`]) or an offline pack of it with its fonts and icons
 //! ([`write_style_pack`]), and serves archives and a pack over HTTP for a
-//! preview ([`TileServer`]).
+//! preview ([`TileServer`]). For GIS applications it writes the objects of a
+//! PBF that match tag filters as GeoPackage or GeoJSON layers
+//! ([`run_osm_layers`], with the writer in [`vector_out`]) and counts its
+//! tags ([`run_osm_tag_census`]).
 
 /// The message a panic was raised with, for errors that report a caught
 /// panic. Shared with the binary.

@@ -24,6 +24,7 @@ they don't know. Note every bump in `CHANGELOG.md`.
 | Data layer configuration | The JSON form of `DataLayer` and `DataInput` that `--data-layers`, the C ABI's and worker's `dataLayers` and Python's `data_layers` take (`docs/data-layers.md`), and the `data_layers` list in the metadata of an archive that has data layers (`id`, `file`, `format`, `features`) | none yet: fields are only added, and unknown ones are refused | `DataLayer`, `DataInput` (`src/data_sources/mod.rs`) | `src/data_sources/tests.rs`, `tests/data_layers.rs` |
 | Delta archives (experimental) | The files `diff` writes and `apply` reads: the magic `OTCDELTA`, a `u32` version, a JSON manifest whose `format` is `osm-tile-compiler-delta`, then copy, literal and tile patch operations, then (version 2) a footer of ed25519 signatures ending in the magic `OTCSIGNS` (`src/archive/delta.rs`, `src/archive/tile_patch.rs`). Version 1 deltas, which have no footer, still apply, as unsigned deltas | 2 | `DELTA_FORMAT`, `DELTA_VERSION` | `tests/formats.rs` |
 | Signature files | `<FILE>.sig` beside a signed archive or other file: JSON whose `format` is `osm-tile-compiler-signature`, with the file's `bytes` and `sha256` and its ed25519 `signatures` (`src/archive/signing.rs`). Signing keys are 64 hex digits, a secret key's seed or a public key | 1 | `SIGNATURE_FORMAT`, `SIGNATURE_VERSION` | `tests/formats.rs` |
+| OSM layers | The GeoPackage or GeoJSON file `osm-layers` writes: layers `points`, `lines`, `polygons` and `routes`, each with `osm_id`, `osm_type`, the `--tags` columns and, with `--all-tags`, `tags` as a JSON object (`docs/osm-layers.md`) | none yet: layers and columns are only added | | `tests/osm_layers.rs` |
 | Tile lists | `update --changed-tiles` and `diff --changed-tiles`: one `z/x/y` per line, rows counted from the north, as osm2pgsql's expire lists are written (`src/tile_list.rs`) | none: the format is osm2pgsql's | | `src/tile_list.rs` |
 | Merge caches (experimental) | `<NAME>.merge-cache` beside an archive compiled with `--merge-cache`: the magic `OTCMRGC1` (its version), the build's code fingerprint, the gzip level, the archive's length and header, then a zstd stream of tile entries (`src/omt/merge_cache.rs`). An index from another build is ignored with a warning, so the fingerprint stands in for a version | `OTCMRGC1` | `MAGIC`, `FINGERPRINT` (`src/omt/merge_cache.rs`) | `tests/cli.rs` |
 | Supplemental caches | `<sources>/.extracted/<archive>/.complete` and `<database>.geometry-counts`, each led by a stamp `v<version> <size> <mtime-ns>` | 1 | `CACHE_VERSION` (`src/omt/supplements.rs`) | its unit test |
@@ -37,7 +38,7 @@ field therefore needs a worker that knows it, which holds when they ship
 together. The protocol version guards the stdout events and the meaning of
 existing fields.
 
-The command line's `--json` output (`compile`, `inspect`, `verify`) carries
+The command line's `--json` output (`compile`, `inspect`, `verify`, `osm-layers`, `osm-tags`) carries
 no version. It follows the crate's semantic versioning.
 
 Scratch directories (`.osm-tile-compiler-scratch`) are removed after every
@@ -55,6 +56,8 @@ These belong to other projects and follow them:
 | OSM replication | the extract's header | written as `osm_data_timestamp` (RFC 3339, UTC), `osm_replication_sequence` and `osm_replication_url` when the header gives them, in basemaps and building-level archives alike (and by other tools through `OsmDataInfo::of_extract` and `with_metadata`), so that archives compiled from one extract can be told to belong together |
 | Planetiler (comparison) | 0.10.2 | `benchmarks/compiler-parity/` |
 | PMTiles | specification v3 | the archive header; tile compression gzip (2), or none (1) with `--tile-compression none` (`tileCompression: "none"` in the worker request) |
+| GeoPackage | 1.3.0 | `application_id` 0x47504B47 and `user_version` 10300 of the files `osm-layers` (`vector_out`) writes, EPSG:4326, with the `gpkg_rtree_index` extension |
+| GeoJSON | RFC 7946 | `.geojson` outputs of `osm-layers` (`vector_out`): one feature collection, exterior rings counterclockwise |
 | MBTiles | specification 1.3 | `application_id` 0x4d504258 and the `metadata` table of `--format mbtiles` archives |
 | Mapbox Vector Tiles | specification 2.1 | every tile, unless the compile asks for MLT |
 | MapLibre Tiles | specification v1, frame tag `0x01` | every tile of a `--tile-format mlt` compile (`tileFormat: "mlt"` in the worker request and the C ABI, `tile_format="mlt"` in Python): PMTiles tile type 6, metadata `format` `mlt`. Written by our own encoder (`src/mlt/`) from each finished MVT layer, so the features are the MVT ones, in the plain encodings only. Checked against the specification's fixtures and, in CI, decoded by mlt-core, @maplibre/mlt and MapLibre Native's C++ decoder ([mlt.md](mlt.md)) |
