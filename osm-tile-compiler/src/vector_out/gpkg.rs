@@ -52,10 +52,6 @@ CREATE TABLE gpkg_geometry_columns (
   CONSTRAINT fk_gc_tn FOREIGN KEY (table_name) REFERENCES gpkg_contents(table_name),
   CONSTRAINT fk_gc_srs FOREIGN KEY (srs_id) REFERENCES gpkg_spatial_ref_sys (srs_id)
 );
-CREATE TABLE gpkg_ogr_contents (
-  table_name TEXT NOT NULL PRIMARY KEY,
-  feature_count INTEGER DEFAULT NULL
-);
 CREATE TABLE gpkg_extensions (
   table_name TEXT,
   column_name TEXT,
@@ -274,12 +270,6 @@ impl GpkgWriter {
                 rusqlite::params![layer.name, SRS_ID],
             )
             .map_err(|e| e.to_string())?;
-            // GDAL's feature count, left NULL (unknown) for GDAL to count.
-            db.execute(
-                "INSERT INTO gpkg_ogr_contents (table_name) VALUES (?1)",
-                rusqlite::params![layer.name],
-            )
-            .map_err(|e| e.to_string())?;
             db.execute(
                 "INSERT INTO gpkg_geometry_columns VALUES (?1, 'geom', ?2, ?3, 0, 0)",
                 rusqlite::params![layer.name, layer.geometry_type.gpkg_name(), SRS_ID],
@@ -349,23 +339,6 @@ impl GpkgWriter {
             "INSERT INTO {} ({names}) VALUES ({placeholders})",
             quote(name)
         ));
-        Ok(())
-    }
-
-    pub(super) fn register_table(&mut self, name: &str, description: &str) -> Result<(), String> {
-        self.db
-            .execute(
-                "INSERT INTO gpkg_contents (table_name, data_type, identifier, description) \
-                 VALUES (?1, 'attributes', ?1, ?2)",
-                rusqlite::params![name, description],
-            )
-            .map_err(|e| e.to_string())?;
-        self.db
-            .execute(
-                "INSERT INTO gpkg_ogr_contents (table_name) VALUES (?1)",
-                rusqlite::params![name],
-            )
-            .map_err(|e| e.to_string())?;
         Ok(())
     }
 

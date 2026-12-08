@@ -44,13 +44,11 @@ neither):
   node ids as a JSON list of lists, one per line or ring:
   `[[21912089,7265761724,1079750744]]`. Relations have NULL `node_refs`.
 
-`otc_original` is a plain table, not in `gpkg_contents`. `otc_source` is
-registered there as an attribute table: GDAL (and so QGIS) lists every table
-missing from `gpkg_contents` as a layer unless the file registers one
-attribute table, so registering `otc_source` keeps `otc_original` out of the
-lists. QGIS shows `otc_source` as a small table without geometry. Both tables
-are left alone by QGIS's edits, and should be: they are what the edits are
-compared with.
+Both are plain tables, not in `gpkg_contents`. GDAL lists such tables as
+layers without geometry, and QGIS's Browser and "Add layer" dialog show them
+too (QGIS asks GDAL for every table, so registering one as an attribute table
+would not hide the other); the QGIS field plugin leaves them out. Neither
+should be edited: they are what the edits are compared with.
 
 ## What counts as an edit
 

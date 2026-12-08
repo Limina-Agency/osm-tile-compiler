@@ -19,13 +19,10 @@
   skipped with the reason.
 - `osm-layers` GeoPackages hold two more tables for `osm-edits`:
   `otc_source` (what they were extracted from) and `otc_original` (each
-  feature's object as written, with way node ids). `otc_source` is
-  registered as an attribute table, which keeps GDAL and QGIS from listing
-  `otc_original` as a layer (`docs/osm-layers.md`, version 1 in
-  `docs/formats.md`). The layers, and GeoJSON output, are unchanged.
+  feature's object as written, with way node ids), plain tables outside
+  `gpkg_contents` (`docs/osm-layers.md`, version 1 in `docs/formats.md`). The layers, and GeoJSON output, are unchanged.
 - `vector_out::VectorWriter` writes plain attribute tables beside the
-  layers (`add_table`, `write_row`, `register_table`), blob values, and
-  GDAL's `gpkg_ogr_contents` table.
+  layers (`add_table`, `write_row`) and blob values.
 
 - The worker (`osm-tile-compiler [--parent-stdin] --request req.json`) runs
   every job kind of the C ABI: a request file holding the C ABI's envelope

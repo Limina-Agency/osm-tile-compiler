@@ -500,15 +500,11 @@ fn a_geopackage_records_its_source_and_originals_for_edits() {
     assert_eq!(source("bounds"), None);
     assert_eq!(source("otc_version").unwrap(), "1");
     assert!(source("written_at").unwrap().ends_with('Z'));
-    // otc_source is registered as an attribute table, otc_original not at
-    // all, so GDAL lists the layers and otc_source only.
+    // Both are plain tables, not in gpkg_contents. GDAL lists such tables
+    // anyway (QGIS too); the QGIS plugin leaves them out.
     assert_eq!(
-        count("SELECT count(*) FROM gpkg_contents WHERE table_name = 'otc_original'"),
+        count("SELECT count(*) FROM gpkg_contents WHERE table_name LIKE 'otc_%'"),
         0
-    );
-    assert_eq!(
-        count("SELECT count(*) FROM gpkg_contents WHERE data_type = 'attributes'"),
-        1
     );
     if let Some(ogrinfo) = ogrinfo() {
         let listing = std::process::Command::new(ogrinfo)
@@ -517,11 +513,7 @@ fn a_geopackage_records_its_source_and_originals_for_edits() {
             .output()
             .unwrap();
         let listing = String::from_utf8_lossy(&listing.stdout);
-        assert!(
-            listing.contains("lines") && listing.contains("otc_source"),
-            "{listing}"
-        );
-        assert!(!listing.contains("otc_original"), "{listing}");
+        assert!(listing.contains("lines"), "{listing}");
     }
     // GeoJSON has neither.
     let geojson = dir.path().join("monaco.geojson");

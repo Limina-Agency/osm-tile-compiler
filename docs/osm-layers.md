@@ -103,9 +103,9 @@ the version and time), and `otc_original`, each feature's object as it was
 written: its layer, `osm_type`, `osm_id`, every tag as JSON, its geometry as
 WKB and, for ways, its node ids. `osm-edits` compares the edited layers with
 them to apply the edits to the PBF ([osm-edits.md](osm-edits.md) describes
-both tables). `otc_original` is not in `gpkg_contents`; `otc_source` is
-registered there as an attribute table, which keeps GDAL and QGIS from
-listing `otc_original` as a layer. A GeoJSON file holds neither.
+both tables). They are plain tables, not in `gpkg_contents`; GDAL and QGIS
+still list them as tables without geometry, and the QGIS field plugin leaves
+them out. A GeoJSON file holds neither.
 
 ## Area
 

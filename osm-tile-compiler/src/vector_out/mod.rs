@@ -33,11 +33,8 @@
 //!
 //! A GeoPackage may also hold plain tables of attributes
 //! ([`VectorWriter::add_table`]) that are not layers: they are not in
-//! `gpkg_contents`, unless registered there as attribute tables
-//! ([`VectorWriter::register_table`]). GDAL, and so QGIS, lists the tables
-//! missing from `gpkg_contents` as layers too, unless an attribute table is
-//! registered: registering one hides the others. A GeoJSON file leaves them
-//! out.
+//! `gpkg_contents`. GDAL, and so QGIS, still lists them, as tables without
+//! geometry. A GeoJSON file leaves them out.
 mod geojson;
 mod gpkg;
 mod wkb;
@@ -371,7 +368,7 @@ impl VectorWriter {
 
     /// Adds a plain table of attributes, without geometry, that is not a
     /// layer, and returns its number for [`write_row`](Self::write_row).
-    /// GeoPackage readers don't list it; a GeoJSON file leaves it out. Its
+    /// It is not in `gpkg_contents`; a GeoJSON file leaves it out. Its
     /// name must differ from the layers' and the other tables' names and not
     /// start with `gpkg_` or `rtree_`; `primary_key`, if given, names one of
     /// its columns.
@@ -421,25 +418,6 @@ impl VectorWriter {
         }
         self.tables.push((name.to_string(), columns.len()));
         Ok(self.tables.len() - 1)
-    }
-
-    /// Registers plain table number `table` in `gpkg_contents` as an
-    /// attribute table, which GDAL and QGIS list; from then on they list no
-    /// table missing from `gpkg_contents`.
-    pub fn register_table(&mut self, table: usize, description: &str) -> Result<(), CompileError> {
-        let (name, _) = self
-            .tables
-            .get(table)
-            .ok_or_else(|| CompileError::other(format!("no table number {table}")))?;
-        if let Some(Backend::GeoPackage(writer)) = self.backend.as_mut() {
-            writer.register_table(name, description).map_err(|error| {
-                CompileError::other(format!(
-                    "Failed to write {}: {error}",
-                    self.output.display()
-                ))
-            })?;
-        }
-        Ok(())
     }
 
     /// Writes one row of plain table number `table`, one value per column.

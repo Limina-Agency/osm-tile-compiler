@@ -461,12 +461,6 @@ fn write_source(writer: &mut VectorWriter, request: &OsmLayersRequest) -> Result
         ],
         Some("key"),
     )?;
-    // Registered, it hides otc_original, and any other table not in
-    // gpkg_contents, from GDAL's and QGIS's lists of layers.
-    writer.register_table(
-        table,
-        "What osm-layers extracted these layers from; osm-edits reads it",
-    )?;
     let metadata = std::fs::metadata(&request.input).ok();
     let extract = std::fs::canonicalize(&request.input).unwrap_or_else(|_| request.input.clone());
     let seconds = |time: std::time::SystemTime| {
