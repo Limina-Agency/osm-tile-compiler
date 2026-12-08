@@ -3,7 +3,8 @@
 //! (`osm_pbf_ingest::extract`), as `osmium extract --strategy complete_ways`
 //! and `osmium tags-filter` write them.
 
-use super::{PendingOutput, ingest_error, parse_tag_filters, run_job};
+use super::{PendingOutput, ingest_error, run_job};
+use crate::TagFilters;
 use crate::{CompileArea, CompileError};
 use osm_pbf_ingest::blob_index::PbfHeaderBounds;
 use osm_pbf_ingest::extract::{ExtractOptions, References, Region, extract_pbf};
@@ -135,7 +136,7 @@ pub fn run_pbf_clip(
         }
         (None, None) => Region::All,
     };
-    let filter = parse_tag_filters(&request.filters).map_err(CompileError::InvalidRequest)?;
+    let filter = TagFilters::parse(&request.filters)?;
     let mut options = ExtractOptions::new()
         .region(region)
         .references(match request.references {

@@ -11,7 +11,6 @@
 
 mod changed_area;
 mod clip;
-mod filter;
 mod info;
 mod merge;
 
@@ -19,7 +18,6 @@ pub use changed_area::{
     ChangedAreaReport, ChangedAreaRequest, ChangedTilesSummary, run_changed_area,
 };
 pub use clip::{PbfClipReport, PbfClipRequest, PbfReferences, run_pbf_clip};
-pub(crate) use filter::parse_tag_filters;
 pub use info::{PbfInfoReport, PbfInfoRequest, run_pbf_info};
 pub use merge::{PbfMergeReport, PbfMergeRequest, run_pbf_merge};
 
