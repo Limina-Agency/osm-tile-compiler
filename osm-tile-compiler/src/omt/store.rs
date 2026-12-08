@@ -1671,7 +1671,7 @@ fn merge_groups(
 /// in memory while it waits, as the encode stream's byte budget counts it:
 /// at z14 a record's own fields can take more than its payload.
 fn job_weight(records: &[EncodedRecord], payload_bytes: usize) -> usize {
-    payload_bytes.saturating_add(records.len() * size_of::<EncodedRecord>())
+    payload_bytes.saturating_add(size_of_val(records))
 }
 
 // Tiles in flight (dispatched but not yet written) are capped at this many per
