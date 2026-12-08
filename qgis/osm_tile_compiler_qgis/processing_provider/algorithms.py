@@ -22,7 +22,7 @@ from qgis.core import (
 )
 
 from .. import settings
-from ..backend import jobs
+from ..backend import field_jobs, jobs
 from ..layers import archive_tile_format
 from .base import OtcAlgorithm, tr
 
@@ -636,7 +636,9 @@ class ExtractOsmLayers(_ExtractAlgorithm):
         self.addParameter(
             _advanced(
                 QgsProcessingParameterString(
-                    "TAGS", tr("Tags as columns of their own (empty: all tags in one column)"), optional=True
+                    "TAGS",
+                    tr("More tags as columns of their own (the field:* tags always are; all tags stay in 'tags')"),
+                    optional=True,
                 )
             )
         )
@@ -656,6 +658,7 @@ class ExtractOsmLayers(_ExtractAlgorithm):
     def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
         output = self.parameterAsFileOutput(parameters, "OUTPUT", context)
         _check_output_free(output)
+        extra_tags = jobs.split_list(self.parameterAsString(parameters, "TAGS", context)) or []
         request = jobs.osm_layers_request(
             self.parameterAsFile(parameters, "INPUT", context),
             output,
@@ -665,9 +668,12 @@ class ExtractOsmLayers(_ExtractAlgorithm):
             filters=jobs.split_filters(self.parameterAsString(parameters, "FILTERS", context)),
             area_bounds=self.bounds(parameters, "EXTENT", context),
             polygon=self.polygon_file(parameters, "POLYGON", context, feedback),
-            tags=jobs.split_list(self.parameterAsString(parameters, "TAGS", context)),
+            tags=list(field_jobs.FIELD_KEYS) + [key for key in extra_tags if key not in field_jobs.FIELD_KEYS],
             routes=jobs.split_list(self.parameterAsString(parameters, "ROUTES", context)),
         )
+        # Field tags get columns of their own so edits land in them; every
+        # other tag stays in the tags JSON.
+        request["allTags"] = True
         report = self.run_job("osm_layers", request, feedback)
         if self.parameterAsBool(parameters, "LOAD_OUTPUT", context):
             self.load_on_completion("vector", output, os.path.splitext(os.path.basename(output))[0])

@@ -142,6 +142,9 @@ def vector_layers(path, base_name=None):
     for detail in details:
         if detail.providerKey() != "ogr":
             continue
+        # The bookkeeping tables osm-layers adds are not layers to show.
+        if detail.name() in ("otc_source", "otc_original"):
+            continue
         name = base_name
         if len(details) > 1 and detail.name():
             name = f"{base_name} {detail.name()}"
