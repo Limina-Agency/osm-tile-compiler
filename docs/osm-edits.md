@@ -205,6 +205,9 @@ in parallel: once for each object's id, every node's position and the
 versions in its metadata (decoded directly, as osm-pbf-ingest reads no
 metadata), and once with osm-pbf-ingest's pass 2 for the tags of the nodes,
 the ways and the relations the edits touch, the ways that use those nodes
-and the relations they are members of. On the Berlin extract (100 MB) a
-handful of edits takes about 4 s, most of it those two reads and writing the
-edited extract.
+and the relations they are members of. Only the features whose tags,
+columns or geometry differ from `otc_original` are parsed; SQLite compares
+the rest. On the Berlin extract (100 MB), on 4 cores shared with other
+work, a 380 MiB GeoPackage of every highway (`--filter highway`) with 44 objects
+edited takes 4.4 to 5.2 s, writing the edited extract and both change files,
+and 3.9 s as a dry run; most of it is the two reads of the extract.
