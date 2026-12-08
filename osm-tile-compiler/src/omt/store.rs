@@ -294,14 +294,20 @@ fn merge_kind(a: Option<&'static str>, b: Option<&'static str>) -> Option<&'stat
     }
 }
 impl MetadataSummary {
+    /// Notes the record's layer at its zoom, as `observe` does, but not its
+    /// fields: for a record whose fields an earlier sequence already showed.
+    pub(super) fn observe_zoom(&mut self, record: &Record) {
+        if let Some((min, max)) = self.zooms.get_mut(&*record.layer) {
+            *min = (*min).min(record.zoom);
+            *max = (*max).max(record.zoom);
+        } else {
+            self.zooms
+                .insert(record.layer.clone(), (record.zoom, record.zoom));
+        }
+    }
+
     pub(super) fn observe(&mut self, record: &Record, seq: Seq) {
-        self.zooms
-            .entry(record.layer.clone())
-            .and_modify(|(min, max)| {
-                *min = (*min).min(record.zoom);
-                *max = (*max).max(record.zoom);
-            })
-            .or_insert((record.zoom, record.zoom));
+        self.observe_zoom(record);
         let fields = self.fields.entry(record.layer.clone()).or_default();
         for (key, value) in &record.attrs {
             if key.starts_with('_') {

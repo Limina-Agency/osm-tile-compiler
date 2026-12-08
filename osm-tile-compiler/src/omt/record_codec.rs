@@ -45,7 +45,30 @@ fn layer_names_are_the_sorted_schema_layers() {
 }
 
 pub(super) fn layer_id(name: &str) -> Option<u8> {
-    LAYER_NAMES.binary_search(&name).ok().map(|id| id as u8)
+    static INDEX: std::sync::LazyLock<rustc_hash::FxHashMap<&'static str, u8>> =
+        std::sync::LazyLock::new(|| {
+            LAYER_NAMES
+                .iter()
+                .enumerate()
+                .map(|(id, name)| (*name, id as u8))
+                .collect()
+        });
+    INDEX.get(name).copied()
+}
+
+/// The position of `key` in `ATTR_KEYS`, as `ATTR_KEYS.binary_search` finds
+/// it: one hash and one comparison instead of a search of comparisons, which
+/// every attribute of every record goes through.
+pub(super) fn attr_key_index(key: &str) -> Option<usize> {
+    static INDEX: std::sync::LazyLock<rustc_hash::FxHashMap<&'static str, u8>> =
+        std::sync::LazyLock::new(|| {
+            ATTR_KEYS
+                .iter()
+                .enumerate()
+                .map(|(index, key)| (*key, index as u8))
+                .collect()
+        });
+    INDEX.get(key).map(|&index| usize::from(index))
 }
 
 // Every attribute name the profile can produce, in byte order (at most 254).
@@ -591,9 +614,9 @@ fn put_attrs<S: Sink>(sink: &mut S, attrs: &AttrMap) {
     let mut strings = 0;
     for (key, value) in attrs {
         let keys = sink.part(ATTR_KEYS_STREAM);
-        match ATTR_KEYS.binary_search(&&**key) {
-            Ok(index) => keys.push(index as u8 + 1),
-            Err(_) => {
+        match attr_key_index(key) {
+            Some(index) => keys.push(index as u8 + 1),
+            None => {
                 keys.push(KEY_VERBATIM);
                 put_str(keys, key);
             }
@@ -1367,6 +1390,36 @@ mod codec_replay {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn key_and_layer_tables_find_what_a_search_finds() {
+        let mut names = ATTR_KEYS.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        names.extend(LAYER_NAMES.iter().map(|k| k.to_string()));
+        for extra in [
+            "", "_", "name:", "zz", "class ", "Class", "name_int", "rank2",
+        ] {
+            names.push(extra.to_string());
+        }
+        for name in ATTR_KEYS.iter().chain(&LAYER_NAMES) {
+            names.push(format!("{name}x"));
+            names.push(name[..name.len() - 1].to_string());
+        }
+        for name in &names {
+            assert_eq!(
+                attr_key_index(name),
+                ATTR_KEYS.binary_search(&name.as_str()).ok(),
+                "{name}"
+            );
+            assert_eq!(
+                layer_id(name),
+                LAYER_NAMES
+                    .binary_search(&name.as_str())
+                    .ok()
+                    .map(|i| i as u8),
+                "{name}"
+            );
+        }
+    }
 
     /// Random records that reach every corner of the encoding.
     pub(in crate::omt) struct Lcg(pub(in crate::omt) u64);
