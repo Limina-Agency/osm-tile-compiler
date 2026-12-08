@@ -1458,6 +1458,74 @@ fn style_points_at_the_archive() {
 }
 
 #[test]
+fn style_writes_a_qgis_style_with_format_qml() {
+    let temp = tempfile::tempdir().unwrap();
+    // A remote archive: OpenMapTiles unless told, the sar layer on request.
+    let output = run([
+        "style",
+        "https://example.com/region.pmtiles",
+        "--format",
+        "qml",
+        "--sar",
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let qml = text(&output.stdout);
+    assert!(qml.starts_with("<!DOCTYPE qgis"), "{qml}");
+    assert!(qml.contains("<renderer type=\"basic\">"));
+    assert!(qml.contains("layer=\"transportation\""));
+    assert!(qml.contains("layer=\"sar\""));
+
+    // A local archive's metadata names its schema and its layers.
+    let archive = temp.path().join("shortbread.mbtiles");
+    let db = rusqlite::Connection::open(&archive).unwrap();
+    db.execute_batch(
+        "CREATE TABLE metadata (name TEXT, value TEXT);
+         CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER,
+                             tile_data BLOB);
+         INSERT INTO metadata VALUES ('format', 'pbf'), ('json',
+           '{\"vector_layers\": [{\"id\": \"water_polygons\"}, {\"id\": \"streets\"}]}');",
+    )
+    .unwrap();
+    drop(db);
+    let style = temp.path().join("style.qml");
+    let output = run([
+        "style".as_ref(),
+        archive.as_os_str(),
+        "--format".as_ref(),
+        "qml".as_ref(),
+        "--output".as_ref(),
+        style.as_os_str(),
+        "--json".as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["format"], "qml");
+    assert_eq!(report["schema"], "shortbread");
+    assert_eq!(report["sar"], false);
+    let written = std::fs::read_to_string(&style).unwrap();
+    assert_eq!(report["bytes"], written.len());
+    assert!(written.contains("layer=\"streets\""));
+    assert!(!written.contains("layer=\"transportation\""));
+
+    for (args, expected) in [
+        (&["--format", "svg"][..], "--format must be maplibre or qml"),
+        (&["--schema", "shortbread"], "OpenMapTiles"),
+        (
+            &["--format", "qml", "--offline", "pack"],
+            "does not go with --offline",
+        ),
+    ] {
+        let output = run(["style", "a.pmtiles"].iter().chain(args));
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            text(&output.stderr).contains(expected),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn worker_mode_still_reports_bad_arguments_as_error_events() {
     let usage = serde_json::json!({
         "protocolVersion": 1,

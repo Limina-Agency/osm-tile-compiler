@@ -69,12 +69,14 @@
 //! [`run_changed_area`]), and writes the MapLibre style for an archive
 //! ([`maplibre_style`]) or an offline pack of it with its fonts and icons
 //! ([`write_style_pack`]), and serves archives and a pack over HTTP for a
-//! preview ([`TileServer`]). [`jobs`] runs each of these from a JSON request,
-//! for the C ABI and the binary's worker.
 //! preview ([`TileServer`]). For GIS applications it writes the objects of a
 //! PBF that match tag filters as GeoPackage or GeoJSON layers
 //! ([`run_osm_layers`], with the writer in [`vector_out`]) and counts its
-//! tags ([`run_osm_tag_census`]).
+//! tags ([`run_osm_tag_census`]). It also tiles data layers without an OSM
+//! extract ([`run_compile_data_layers`]), writes a QGIS style or the
+//! MapLibre one to a file ([`run_style`]) and a GeoJSON grid of an
+//! archive's tile sizes ([`run_tile_size_grid`]). [`jobs`] runs each of
+//! these from a JSON request, for the C ABI and the binary's worker.
 
 /// The message a panic was raised with, for errors that report a caught
 /// panic. Shared with the binary.
@@ -95,6 +97,7 @@ mod compile_bounds;
 mod control;
 mod coordinate_groups;
 mod data_sources;
+mod data_tiles;
 mod extracts;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -109,6 +112,7 @@ mod osm_layers;
 mod output;
 mod pbf_tools;
 mod profiling;
+mod qml_style;
 mod request;
 mod resources;
 mod resume;
@@ -116,9 +120,11 @@ mod search;
 mod serve;
 mod sources;
 pub mod stage_profile;
+mod style;
 mod style_pack;
 mod tile_geometry;
 mod tile_list;
+mod tile_sizes;
 mod tile_slicer;
 mod tile_stats;
 mod updates;
@@ -140,6 +146,7 @@ pub use data_sources::{
     CsvColumns, DataFormat, DataInput, DataLayer, DataLayerReport, DataReadReport, PropertyValue,
     SourceFeature,
 };
+pub use data_tiles::{CompileDataLayersReport, CompileDataLayersRequest, run_compile_data_layers};
 pub use extracts::{
     Extract, ExtractEvent, GEOFABRIK_INDEX_URL, fetch_extract, fetch_extract_from, find_extract,
     parse_index,
@@ -170,11 +177,13 @@ pub use search::{
 };
 pub use serve::{ServeRequest, ServedArchive, TileServer};
 pub use sources::{CachedInput, FetchEvent, FetchMode, SupplementalDataset, fetch_sources};
+pub use style::{StyleFormat, StyleReport, StyleRequest, StyleSchema, run_style};
 pub use style_pack::{
     DEFAULT_GLYPHS_URL, DEFAULT_SPRITE_URL, STYLE_FONTSTACKS, StylePackEvent, StylePackReport,
     StylePackRequest, maplibre_style, with_sar_layers, with_tile_format, write_style_pack,
 };
 pub use tile_list::{CHANGED_TILE_BUFFER_PIXELS, TileAddress, read_tile_list};
+pub use tile_sizes::{TileSizeGridReport, TileSizeGridRequest, ZoomSizes, run_tile_size_grid};
 pub use tile_stats::{LayerStats, TILE_WARNING_BYTES, TileSize, TileStats, ZoomStats};
 pub use updates::{
     ChangedTilesReport, ChangedTilesRequest, ClipTo, DEFAULT_MAX_DIFFS, PLANET_REPLICATION,

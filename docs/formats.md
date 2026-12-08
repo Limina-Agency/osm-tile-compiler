@@ -28,6 +28,9 @@ they don't know. Note every bump in `CHANGELOG.md`.
 | Changed-area boxes | `changed-area --output`: a GeoJSON FeatureCollection of WGS84 polygons with `id` and `point` or `line` properties (`docs/pbf-tools.md`) | none: fields are only added | | `tests/pbf_tools.rs` |
 | PBF tool requests | The JSON requests of `pbf_info`, `pbf_merge`, `pbf_clip` and `changed_area` (`docs/pbf-tools.md`) | none yet: fields are only added, and unknown ones are refused | `PbfInfoRequest`, `PbfMergeRequest`, `PbfClipRequest`, `ChangedAreaRequest` (`src/pbf_tools/`) | `tests/pbf_tools.rs` |
 | OSM layers | The GeoPackage or GeoJSON file `osm-layers` writes: layers `points`, `lines`, `polygons` and `routes`, each with `osm_id`, `osm_type`, the `--tags` columns and, with `--all-tags`, `tags` as a JSON object (`docs/osm-layers.md`) | none yet: layers and columns are only added | | `tests/osm_layers.rs` |
+| Data tile archives | The metadata of an archive `data-tiles` writes: `type` `overlay`, `vector_layers` with their fields typed, `data_layers` as above, and `generator` | none: the PMTiles and MBTiles metadata conventions | | `tests/data_tiles.rs` |
+| Tile size grids | `tile-sizes --output`: a GeoJSON FeatureCollection with one polygon per tile, in WGS84, and the properties `z`, `x`, `y`, `tile`, `bytes`, `raw_bytes`, `features`, `layers`, then `<LAYER>_features` and `<LAYER>_bytes` for each layer of the metadata, in that order (`src/tile_sizes.rs`) | none: GeoJSON (RFC 7946); columns are only added | | `tests/tile_sizes.rs` |
+| QGIS styles | `style --format qml`: a QGIS layer style (QML) with `styleCategories="Symbology\|Labeling"`, a basic vector tile renderer and labeling, for OpenMapTiles (with `sar`) or Shortbread (`src/qml_style.rs`, [qgis.md](qgis.md)) | none: QGIS's format, written as QGIS 3.40 does | | `src/qml_style.rs`, `tests/cli.rs` |
 | Merge caches (experimental) | `<NAME>.merge-cache` beside an archive compiled with `--merge-cache`: the magic `OTCMRGC1` (its version), the build's code fingerprint, the gzip level, the archive's length and header, then a zstd stream of tile entries (`src/omt/merge_cache.rs`). An index from another build is ignored with a warning, so the fingerprint stands in for a version | `OTCMRGC1` | `MAGIC`, `FINGERPRINT` (`src/omt/merge_cache.rs`) | `tests/cli.rs` |
 | Supplemental caches | `<sources>/.extracted/<archive>/.complete` and `<database>.geometry-counts`, each led by a stamp `v<version> <size> <mtime-ns>` | 1 | `CACHE_VERSION` (`src/omt/supplements.rs`) | its unit test |
 | Benchmark reports | `format_version` in the harness's JSON reports and manifests | 1 | in each script | none (internal tooling) |
@@ -76,9 +79,9 @@ returns the same:
 `{"version":"0.6.0","protocolVersion":1,"abiVersion":1,"jobKinds":[...],"tileFormats":["mvt","mlt"],"schemas":["openmaptiles","shortbread"],"outputFormats":["pmtiles","mbtiles"]}`.
 New kinds and formats are added to its lists without a version change.
 
-The command line's `--json` output (`compile`, `inspect`, `verify`) carries
-The command line's `--json` output (`compile`, `inspect`, `verify`, `osm-layers`, `osm-tags`) carries
-no version. It follows the crate's semantic versioning.
+The command line's `--json` output (`compile`, `inspect`, `verify`,
+`osm-layers`, `osm-tags`, `pbf-info`, `pbf-merge`, `pbf-clip`, `changed-area`,
+`data-tiles`, `tile-sizes`, `style`, `capabilities`) carries no version. It follows the crate's semantic versioning.
 
 Scratch directories (`.osm-tile-compiler-scratch`) are removed after every
 compile, so they carry no version.

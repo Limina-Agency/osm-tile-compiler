@@ -53,6 +53,9 @@ pub const KINDS: &[&str] = &[
     "pbf_merge",
     "pbf_clip",
     "changed_area",
+    "compile_data_layers",
+    "style",
+    "tile_size_grid",
 ];
 
 /// Parses an envelope and its request: the kind and the work to run.
@@ -121,6 +124,26 @@ pub fn parse(json: &str) -> Result<(&'static str, Work), JobError> {
         "changed_area" => Ok((
             "changed_area",
             super::convention_work("changed_area", envelope.request, crate::run_changed_area)?,
+        )),
+        "compile_data_layers" => Ok((
+            "compile_data_layers",
+            super::convention_work(
+                "compile_data_layers",
+                envelope.request,
+                crate::run_compile_data_layers,
+            )?,
+        )),
+        "style" => Ok((
+            "style",
+            super::convention_work("style", envelope.request, crate::run_style)?,
+        )),
+        "tile_size_grid" => Ok((
+            "tile_size_grid",
+            super::convention_work(
+                "tile_size_grid",
+                envelope.request,
+                crate::run_tile_size_grid,
+            )?,
         )),
         other => Err(JobError::invalid_request(format!(
             "Unknown request kind '{other}'; this library runs: {}",

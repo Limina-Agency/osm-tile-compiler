@@ -154,6 +154,38 @@ would and prints its format, coordinate system, feature count, geometry
 types, bounds in WGS84 and attributes with their types, for checking a file
 before compiling it.
 
+## Without a basemap: data-tiles
+
+`data-tiles` tiles data layers into an archive of their own, with no OSM
+extract and no supplemental datasets. The result is an overlay to draw
+over a basemap, for example as a second source in MapLibre or a second
+vector tile layer in QGIS ([qgis.md](qgis.md)):
+
+```sh
+osm-tile-compiler data-tiles --data "districts=bezirke.json,attributes=name" \
+  --data "stations=stations.csv" --output overlay.pmtiles --max-zoom 14
+```
+
+It takes the same `--data` and `--data-layers`, and writes PMTiles or
+MBTiles (by the extension), with MVT or MLT tiles (`--tile-format`). The
+options:
+
+- `--min-zoom` and `--max-zoom` set the zooms [default: 0 to 14]. Each
+  layer's own zooms narrow them.
+- `--bounds W S E N` keeps only the tiles within a box. The default is the
+  data's extent. The header declares those bounds.
+- `--name`, `--description` and `--attribution` set the metadata. The
+  attribution is the layers' own, with no OpenMapTiles or OpenStreetMap
+  credit added.
+
+Geometry is clipped to each tile with a 4-pixel buffer. Below the top zoom
+it is simplified to a tenth of a pixel, and features under a pixel are
+dropped. The metadata says `"type": "overlay"`. It lists the layers in
+`vector_layers`, with their fields typed `String`, `Number` or `Boolean`,
+and in `data_layers` as a compile does. A run that finds no features, or
+that is cancelled, leaves no archive. From Rust, the
+`run_compile_data_layers` job takes a `CompileDataLayersRequest`.
+
 ## Rust
 
 ```rust

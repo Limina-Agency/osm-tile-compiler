@@ -63,6 +63,23 @@
   envelope (falling back to the commands of 0.6), or the Python wheel, hides
   or disables tools whose kind `capabilities` lacks, and never downloads
   programs. `qgis/build_plugin.py` builds the plugin zip.
+- `data-tiles` tiles data layers (`--data`, `--data-layers`) into an archive
+  of their own, without an OSM extract. It writes PMTiles or MBTiles, with
+  MVT or MLT tiles, as an overlay for any basemap
+  ([docs/data-layers.md](docs/data-layers.md)). From Rust, use
+  `run_compile_data_layers`.
+- `serve --mlt-as-mvt` serves the tiles of MLT archives as MVT, decoded and
+  encoded again on the fly, for viewers that read only MVT, such as QGIS. The
+  `Serving` line prints each archive's tile URL template, for a QGIS Vector
+  Tiles connection ([docs/qgis.md](docs/qgis.md)).
+- `style --format qml` writes a native QGIS style for a vector tile layer:
+  OpenMapTiles (with the `sar` layer) or Shortbread, close to OSM Bright,
+  with zoom-dependent widths and labels, and no icons. The schema comes from
+  a local archive's metadata or `--schema`. `--output` and `--json` work for
+  the MapLibre style too. From Rust, use `run_style` with a `StyleRequest`.
+- `tile-sizes` writes a GeoJSON grid of an archive's tiles, with each tile's
+  bytes and each layer's features and bytes, for a GIS. From Rust, use
+  `run_tile_size_grid`.
 
 ## 0.6.0 (2026-12-02)
 
