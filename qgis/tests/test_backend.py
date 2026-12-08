@@ -478,6 +478,8 @@ def test_wheel_backend_mapping():
         backend.run("compile_basemap", request, cancelled=lambda: True)
     with pytest.raises(UnsupportedKind):
         backend.run("osm_layers", {})
+    with pytest.raises(JobError):
+        backend.run("compile_basemap", dict(request, inputPbf=None, geofabrikArea="monaco"))
 
 
 def test_composite_routes_by_kind(fake_backend):

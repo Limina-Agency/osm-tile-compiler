@@ -135,7 +135,12 @@ class WheelBackend:
         if not self.supports(kind):
             raise UnsupportedKind(kind, "Python module", self.capabilities().version)
         request = dict(request)
-        request.pop("geofabrikArea", None)
+        if request.pop("geofabrikArea", None) and not request.get("inputPbf"):
+            raise JobError(
+                "The Python module cannot download Geofabrik extracts; give a .osm.pbf",
+                kind=kind,
+                error_kind="invalid_request",
+            )
         request.pop("downloadDir", None)
         if self.threads and kind in ("compile_basemap", "update") and "threads" not in request:
             request["threads"] = int(self.threads)

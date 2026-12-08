@@ -383,6 +383,24 @@ def test_dock_builds_compile_request(fake, plugin, tmp_path):
     assert area == "monaco" and request["inputPbf"] is None
 
 
+def test_dock_compile_task_runs(fake, plugin, tmp_path):
+    from osm_tile_compiler_qgis import settings
+    from osm_tile_compiler_qgis.gui.dock import CompileTask
+
+    recorded = fake()
+    dock = plugin.dock
+    dock.pbf.setFilePath(MONACO)
+    dock.output.setFilePath(str(tmp_path / "task.mbtiles"))
+    request, area = dock.build_request()
+    task = CompileTask(settings.get_backend(), request, area)
+    messages = []
+    task.message.connect(messages.append)
+    assert task.run(), task.error
+    assert task.style and "qml" in task.style
+    assert "Stage read_osm" in messages
+    assert [envelope["kind"] for envelope in _envelopes(recorded)] == ["compile_basemap"]
+
+
 def test_dock_share_to_phones(fake, plugin, tmp_path):
     fake()
     archive = tmp_path / "monaco.pmtiles"
