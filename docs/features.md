@@ -87,7 +87,11 @@ feature as its tile holds it, buffer included. Join a feature's pieces by
 `id` (GeoPandas `dissolve(by="id")`, PostGIS `ST_Union ... GROUP BY id`).
 
 Polygons are rebuilt from the tile's rings by their winding, as the vector
-tile specification says: each exterior ring with the holes that follow it.
+tile specification says: each exterior ring with the holes that follow it. A
+few polygons may not be valid as GIS tools check it: the tiles' integer
+coordinates can make a small ring touch itself, and a concave polygon cut at
+a tile edge can run along that edge. `shapely.make_valid` (GeoPandas
+`make_valid()`, DuckDB `ST_MakeValid`) repairs them.
 `--layers` keeps only some layers and `--bounds` only the tiles that meet a
 box.
 

@@ -78,6 +78,7 @@ def compile(
     sort_memory: int | None = None,
     schema: str | None = None,
     data_layers: Sequence[Mapping[str, Any]] | None = None,
+    features: _Path | None = None,
     progress: Callable[[Progress], object] | None = None,
     cancel: _Cancel = None,
 ) -> _Report: ...
@@ -136,6 +137,27 @@ def write_building_levels(
     archive: _Path,
     output: _Path | None = None,
     *,
+    threads: int | None = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def read_features(
+    archive: _Path,
+    *,
+    zoom: int | None = None,
+    layers: Sequence[str] | None = None,
+    bounds: _Bounds | None = None,
+    clip: bool = True,
+    threads: int | None = None,
+    cancel: _Cancel = None,
+) -> Features: ...
+def write_archive_features(
+    archive: _Path,
+    output: _Path,
+    *,
+    zoom: int | None = None,
+    layers: Sequence[str] | None = None,
+    bounds: _Bounds | None = None,
+    clip: bool = True,
     threads: int | None = None,
     cancel: _Cancel = None,
 ) -> _Report: ...
@@ -204,3 +226,15 @@ class TileServer:
     def stop(self) -> None: ...
     def __enter__(self) -> TileServer: ...
     def __exit__(self, *args: object) -> bool: ...
+
+class Features:
+    @property
+    def zoom(self) -> int: ...
+    @property
+    def tiles(self) -> int: ...
+    @property
+    def columns(self) -> list[str]: ...
+    def __len__(self) -> int: ...
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object: ...
+    def to_geopandas(self) -> Any: ...
+    def to_pyarrow(self) -> Any: ...

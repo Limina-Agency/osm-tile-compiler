@@ -29,5 +29,12 @@ osm-tile-compiler = { path = "../osm-tile-compiler", default-features = false, f
 # PYO3_BUILD_EXTENSION_MODULE, so nothing links libpython.
 pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
 pythonize = "0.30.0"
+# Arrow tables handed to Python through the PyCapsule interface (`ffi`), so
+# the wheel needs no PyArrow.
+arrow-array = { version = "60.1", default-features = false, features = ["ffi"] }
+arrow-schema = { version = "60.1", default-features = false }
+# Writes Arrow data layer sources (GeoDataFrames, PyArrow, Polars, DuckDB) to
+# GeoParquet for the compile to read.
+parquet = { version = "60.2", default-features = false, features = ["arrow"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

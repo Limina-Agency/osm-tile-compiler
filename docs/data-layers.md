@@ -183,9 +183,19 @@ The `compile_basemap` job takes `dataLayers`, a list in the same JSON form
 `pathlib.Path` objects. Unknown keys are refused, so a typo fails the
 request rather than being ignored.
 
+In Python a `source` may also be a table in memory: a GeoDataFrame, whose
+`crs` is used, or any object with the Arrow PyCapsule interface
+(`__arrow_c_stream__`: PyArrow, Polars, DuckDB) whose geometry is WKB, in a
+column marked `geoarrow.wkb` or a binary column named `geometry`. Options
+for it go in a dict with the table as `data`:
+`{"layer": "sensors", "source": {"data": table, "crs": "EPSG:2180"}}`. The
+table is written to GeoParquet in the compile's temporary directory and
+read like any other GeoParquet file.
+
 ## Limits
 
-- Only GeoParquet's WKB encoding is read, not GeoArrow's native encodings.
+- Only GeoParquet's WKB encoding is read, not GeoArrow's native encodings;
+  the same holds for Arrow tables given in Python.
 - GeoJSON's legacy `crs` member is found only in the first or last 64 KiB.
 - Reprojection is 2D and has no grid shifts (NTv2, NADCON): datums that
   need one for sub-metre accuracy are a few metres off.
