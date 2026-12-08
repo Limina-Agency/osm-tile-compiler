@@ -66,8 +66,15 @@ pub(super) fn parse(args: &[OsString]) -> Result<Command, String> {
     request.name = name;
     request.description = description;
     request.attribution = attribution;
-    request.zoom().map_err(|e| e.message().replace("min zoom", "--min-zoom").replace("max zoom", "--max-zoom"))?;
-    Ok(Command::DataTiles(Box::new(DataTilesArgs { request, json })))
+    request.zoom().map_err(|e| {
+        e.message()
+            .replace("min zoom", "--min-zoom")
+            .replace("max zoom", "--max-zoom")
+    })?;
+    Ok(Command::DataTiles(Box::new(DataTilesArgs {
+        request,
+        json,
+    })))
 }
 
 pub(super) fn run(args: DataTilesArgs) -> Result<(), String> {

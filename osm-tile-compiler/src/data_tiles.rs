@@ -558,9 +558,8 @@ fn metadata(
 
 /// A geometry in world tile coordinates at zoom `z`.
 fn world_geometry(geometry: &Geometry<f64>, z: u8) -> Option<WorldGeometry> {
-    let point = |c: geo_types::Coord<f64>| {
-        lng_lat_to_world(c.x, c.y.clamp(-MAX_LATITUDE, MAX_LATITUDE), z)
-    };
+    let point =
+        |c: geo_types::Coord<f64>| lng_lat_to_world(c.x, c.y.clamp(-MAX_LATITUDE, MAX_LATITUDE), z);
     let line = |l: &geo_types::LineString<f64>| l.0.iter().map(|&c| point(c)).collect::<Vec<_>>();
     let ring = |l: &geo_types::LineString<f64>| {
         let mut ring = line(l);
@@ -581,9 +580,7 @@ fn world_geometry(geometry: &Geometry<f64>, z: u8) -> Option<WorldGeometry> {
             WorldGeometry::Point(points.0.iter().map(|p| point(p.0)).collect())
         }
         Geometry::LineString(l) => WorldGeometry::Line(vec![line(l)]),
-        Geometry::MultiLineString(lines) => {
-            WorldGeometry::Line(lines.0.iter().map(line).collect())
-        }
+        Geometry::MultiLineString(lines) => WorldGeometry::Line(lines.0.iter().map(line).collect()),
         Geometry::Polygon(p) => WorldGeometry::Polygon(vec![polygon(p)]),
         Geometry::MultiPolygon(polygons) => {
             WorldGeometry::Polygon(polygons.0.iter().map(polygon).collect())
@@ -666,7 +663,9 @@ fn tile_feature(
     let points: Box<dyn Iterator<Item = WorldPoint> + '_> = match &world {
         WorldGeometry::Point(points) => Box::new(points.iter().copied()),
         WorldGeometry::Line(lines) => Box::new(lines.iter().flatten().copied()),
-        WorldGeometry::Polygon(groups) => Box::new(groups.iter().flat_map(|g| g.exterior.iter().copied())),
+        WorldGeometry::Polygon(groups) => {
+            Box::new(groups.iter().flat_map(|g| g.exterior.iter().copied()))
+        }
     };
     let Some((left, top_y, right, bottom)) = bounds_of(points) else {
         return out;
@@ -785,9 +784,10 @@ fn tile_feature(
                 let stripe = prepare_polygon_groups(&stripe);
                 for y in min_y..=max_y {
                     let rect = rect(x, y, buffer);
-                    if stripe_bounds.iter().all(|b| {
-                        b.is_none_or(|(_, y0, _, y1)| y1 < rect.min_y || y0 > rect.max_y)
-                    }) {
+                    if stripe_bounds
+                        .iter()
+                        .all(|b| b.is_none_or(|(_, y0, _, y1)| y1 < rect.min_y || y0 > rect.max_y))
+                    {
                         continue;
                     }
                     let groups = clip_prepared_polygon_groups_to_rect(&stripe, rect)
@@ -911,13 +911,21 @@ mod tests {
                 (c.x(), c.y())
             })
             .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(tiles, [(0, 0), (1, 1), (0, 1), (1, 0)].into_iter().collect());
+        assert_eq!(
+            tiles,
+            [(0, 0), (1, 1), (0, 1), (1, 0)].into_iter().collect()
+        );
     }
 
     #[test]
     fn polygons_are_wound_and_clipped_with_a_buffer() {
         let square = Geometry::Polygon(geo_types::Polygon::new(
-            geo_types::LineString::from(vec![(40.0, 40.0), (41.0, 40.0), (41.0, 41.0), (40.0, 41.0)]),
+            geo_types::LineString::from(vec![
+                (40.0, 40.0),
+                (41.0, 40.0),
+                (41.0, 41.0),
+                (40.0, 41.0),
+            ]),
             vec![],
         ));
         let pieces = tile_feature(&square, 2, false, None);
@@ -935,10 +943,7 @@ mod tests {
     #[test]
     fn small_features_are_dropped_below_the_top_zoom() {
         // About a quarter of a pixel at zoom 3.
-        let tiny = Geometry::LineString(geo_types::LineString::from(vec![
-            (0.0, 0.0),
-            (0.05, 0.0),
-        ]));
+        let tiny = Geometry::LineString(geo_types::LineString::from(vec![(0.0, 0.0), (0.05, 0.0)]));
         assert!(tile_feature(&tiny, 3, false, None).is_empty());
         assert!(!tile_feature(&tiny, 3, true, None).is_empty());
     }

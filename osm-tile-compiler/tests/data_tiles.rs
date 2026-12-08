@@ -74,7 +74,9 @@ fn layers(dir: &Path) -> Vec<DataLayer> {
     districts.exclude_attributes = vec!["secret".into()];
     districts.attribution = Some("© Monaco districts".into());
     let mut stops = DataLayer::new("stops", DataInput::new(&stops)).zooms(12, 14);
-    stops.rename_attributes.insert("lines".into(), "routes".into());
+    stops
+        .rename_attributes
+        .insert("lines".into(), "routes".into());
     stops.attribution = Some("© Bus company".into());
     vec![districts, stops]
 }
@@ -137,8 +139,11 @@ fn read_mbtiles(path: &Path, format: TileFormat) -> (Tiles, BTreeMap<String, Str
         .unwrap();
     let mut rows = statement.query([]).unwrap();
     while let Some(row) = rows.next().unwrap() {
-        let (z, x, row_number): (u8, u32, u32) =
-            (row.get(0).unwrap(), row.get(1).unwrap(), row.get(2).unwrap());
+        let (z, x, row_number): (u8, u32, u32) = (
+            row.get(0).unwrap(),
+            row.get(1).unwrap(),
+            row.get(2).unwrap(),
+        );
         let data: Vec<u8> = row.get(3).unwrap();
         let y = (1u32 << z) - 1 - row_number;
         tiles.insert((z, x, y), decode_tile(&data, format));
@@ -192,8 +197,7 @@ fn data_layers_tile_into_a_pmtiles_archive_of_their_own() {
     assert_eq!(inspected.zooms, [10, 14]);
     let metadata = &inspected.metadata;
     assert_eq!(
-        metadata["attribution"],
-        "© Monaco districts © Bus company",
+        metadata["attribution"], "© Monaco districts © Bus company",
         "only the layers' credits"
     );
     assert_eq!(metadata["type"], "overlay");
@@ -218,10 +222,7 @@ fn data_layers_tile_into_a_pmtiles_archive_of_their_own() {
     let tiles = read_pmtiles(&output, TileFormat::Mvt);
     for z in 10..=14 {
         let districts = layer_at(&tiles, "districts", z);
-        assert!(
-            districts.iter().any(|f| f.contains("Monte-Carlo")),
-            "z{z}"
-        );
+        assert!(districts.iter().any(|f| f.contains("Monte-Carlo")), "z{z}");
         assert!(districts.iter().any(|f| f.contains("Boulevard")), "z{z}");
         assert!(districts.iter().all(|f| !f.contains("secret")), "z{z}");
         let stops = layer_at(&tiles, "stops", z);
@@ -272,7 +273,11 @@ fn data_layers_tile_into_mbtiles_and_mlt() {
     // Under a pixel at zoom 0, the districts start at zoom 9 or so.
     assert!(layer_at(&tiles, "districts", 0).is_empty());
     assert_eq!(layer_at(&tiles, "districts", 10).len(), 2);
-    assert!(layer_at(&tiles, "stops", 13).iter().any(|f| f.contains("Casino")));
+    assert!(
+        layer_at(&tiles, "stops", 13)
+            .iter()
+            .any(|f| f.contains("Casino"))
+    );
     assert_eq!(report.tiles, tiles.len() as u64);
 
     // PMTiles of MLT pass verify, which decodes every tile.
@@ -329,8 +334,10 @@ fn data_tiles_refuse_bad_requests_and_leave_nothing_when_cancelled() {
     .unwrap();
     assert_eq!(request.tile_format, TileFormat::Mlt);
     assert_eq!(request.data_layers[0].min_zoom, Some(3));
-    assert!(serde_json::from_value::<CompileDataLayersRequest>(serde_json::json!({
-        "dataLayers": [], "output": "x.pmtiles", "unknown": 1
-    }))
-    .is_err());
+    assert!(
+        serde_json::from_value::<CompileDataLayersRequest>(serde_json::json!({
+            "dataLayers": [], "output": "x.pmtiles", "unknown": 1
+        }))
+        .is_err()
+    );
 }

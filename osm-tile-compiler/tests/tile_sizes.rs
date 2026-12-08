@@ -3,8 +3,8 @@
 //! its stored bytes and each layer's features.
 
 use osm_tile_compiler::{
-    CompileDataLayersRequest, CompileError, DataInput, DataLayer, TileFormat,
-    TileSizeGridRequest, run_compile_data_layers, run_tile_size_grid,
+    CompileDataLayersRequest, CompileError, DataInput, DataLayer, TileFormat, TileSizeGridRequest,
+    run_compile_data_layers, run_tile_size_grid,
 };
 use std::path::{Path, PathBuf};
 
@@ -20,8 +20,11 @@ fn archive(dir: &Path, file: &str, format: TileFormat) -> PathBuf {
         .collect::<Vec<_>>()
         .join(",");
     let path = dir.join("points.geojson");
-    std::fs::write(&path, format!(r#"{{"type":"FeatureCollection","features":[{points}]}}"#))
-        .unwrap();
+    std::fs::write(
+        &path,
+        format!(r#"{{"type":"FeatureCollection","features":[{points}]}}"#),
+    )
+    .unwrap();
     let output = dir.join(file);
     let mut request = CompileDataLayersRequest::new(
         vec![
@@ -36,7 +39,9 @@ fn archive(dir: &Path, file: &str, format: TileFormat) -> PathBuf {
     output
 }
 
-fn grid(request: &TileSizeGridRequest) -> (osm_tile_compiler::TileSizeGridReport, serde_json::Value) {
+fn grid(
+    request: &TileSizeGridRequest,
+) -> (osm_tile_compiler::TileSizeGridReport, serde_json::Value) {
     let report = run_tile_size_grid(request, &mut |_, _, _| {}, &|| false).unwrap();
     let text = std::fs::read_to_string(&request.output).unwrap();
     (report, serde_json::from_str(&text).unwrap())
@@ -123,7 +128,13 @@ fn tile_sizes_take_zooms_and_stop_when_cancelled() {
     assert!(matches!(cancelled, Err(CompileError::Cancelled)));
     let left = std::fs::read_dir(dir.path())
         .unwrap()
-        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("grid"))
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("grid")
+        })
         .count();
     assert_eq!(left, 0, "no grid, no partial file");
 

@@ -188,10 +188,7 @@ fn search_index_and_building_levels_read_mlt_basemaps() {
 
 /// One GET from a local server on its own connection: the status, the
 /// headers (names in lower case) and the body.
-fn http_get(
-    address: std::net::SocketAddr,
-    path: &str,
-) -> (u16, BTreeMap<String, String>, Vec<u8>) {
+fn http_get(address: std::net::SocketAddr, path: &str) -> (u16, BTreeMap<String, String>, Vec<u8>) {
     use std::io::{BufRead, BufReader, Write};
     let mut stream = std::net::TcpStream::connect(address).unwrap();
     write!(
@@ -287,9 +284,13 @@ fn serve_hands_out_mlt_archives_as_mvt() {
     let mut features = 0;
     for (id, mvt_tile) in &mvt_tiles {
         let (z, x, y) = zxy(*id);
-        let (status, headers, body) = http_get(address, &format!("/tiles/monaco-mlt/{z}/{x}/{y}.mvt"));
+        let (status, headers, body) =
+            http_get(address, &format!("/tiles/monaco-mlt/{z}/{x}/{y}.mvt"));
         assert_eq!(status, 200, "{z}/{x}/{y}");
-        assert_eq!(headers["content-type"], "application/vnd.mapbox-vector-tile");
+        assert_eq!(
+            headers["content-type"],
+            "application/vnd.mapbox-vector-tile"
+        );
         assert_eq!(headers["content-encoding"], "gzip");
         let mut served = Vec::new();
         flate2::read::GzDecoder::new(&body[..])
