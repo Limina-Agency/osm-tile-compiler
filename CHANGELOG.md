@@ -80,6 +80,25 @@
 - `tile-sizes` writes a GeoJSON grid of an archive's tiles, with each tile's
   bytes and each layer's features and bytes, for a GIS. From Rust, use
   `run_tile_size_grid`.
+- `dem`, `contours` and `reproject` merge sources with more control
+  (`docs/raster.md`). A source argument can carry keys, as `compile --data`
+  values do: `vertical=ellipsoid` moves heights above the WGS84 ellipsoid
+  (GNSS-referenced drone and LiDAR surveys) onto the geoid, `offset=<M>`
+  adds metres, and `priority=<N>` puts a source above those listed before
+  it. The geoid is a bundled 15-minute EGM2008 grid (GLO-30's geoid; 0.07 m
+  RMS from the full grid), or `--geoid egm96` or a GeoTIFF of undulations;
+  both bundled grids are public domain NGA data (`osm-raster/data/NOTICE`).
+  `--blend <M>` feathers seams: where a source ends (its edge or its
+  nodata) over another, the two are mixed over that many metres, so
+  hillshade shows no steps. Without it, output is unchanged. Reports list
+  each source with its system, size, resolution, datum, offset and
+  priority.
+- Raster jobs for hosts such as the QGIS plugin: `run_dem`, `run_contours`
+  and `run_raster_mosaic` (sources mosaicked into one float32 COG, the raster
+  form of `reproject`) follow the `run_foo(request, progress, cancelled)`
+  convention, with requests that mirror the commands' options in camelCase
+  and source entries as paths or `{"path", "verticalDatum",
+  "verticalOffset", "priority"}` objects.
 
 ## 0.6.0 (2026-12-02)
 
