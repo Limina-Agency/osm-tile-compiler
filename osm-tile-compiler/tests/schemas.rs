@@ -272,3 +272,248 @@ fn schema_files_report_their_mistakes() {
     let missing = TileSchema::from_name_or_path("/no/such/schema.yml").unwrap_err();
     assert!(missing.contains("could not read"), "{missing}");
 }
+
+/// A field team's GeoPackage: search segments (polygons) in `segments` and
+/// posts (points) in `posts`, in WGS84.
+fn write_field_geopackage(path: &Path) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE gpkg_spatial_ref_sys (srs_name TEXT, srs_id INTEGER PRIMARY KEY, \
+         organization TEXT, organization_coordsys_id INTEGER, definition TEXT, description TEXT);
+         INSERT INTO gpkg_spatial_ref_sys VALUES ('WGS 84', 4326, 'EPSG', 4326, 'GEOGCS[\"WGS 84\"]', NULL);
+         CREATE TABLE gpkg_contents (table_name TEXT PRIMARY KEY, data_type TEXT, identifier TEXT);
+         CREATE TABLE gpkg_geometry_columns (table_name TEXT, column_name TEXT, \
+         geometry_type_name TEXT, srs_id INTEGER, z INTEGER, m INTEGER);
+         INSERT INTO gpkg_contents VALUES ('segments', 'features', 'segments');
+         INSERT INTO gpkg_contents VALUES ('posts', 'features', 'posts');
+         INSERT INTO gpkg_geometry_columns VALUES ('segments', 'geom', 'POLYGON', 4326, 0, 0);
+         INSERT INTO gpkg_geometry_columns VALUES ('posts', 'geom', 'POINT', 4326, 0, 0);
+         CREATE TABLE segments (fid INTEGER PRIMARY KEY, geom BLOB, name TEXT, status TEXT, team TEXT);
+         CREATE TABLE posts (fid INTEGER PRIMARY KEY, geom BLOB, name TEXT);
+         CREATE TABLE otc_source (key TEXT PRIMARY KEY, value TEXT);",
+    )
+    .unwrap();
+    let header = || {
+        let mut blob = vec![b'G', b'P', 0, 0b0000_0001];
+        blob.extend(4326i32.to_le_bytes());
+        blob
+    };
+    for (fid, (west, south, east, north), name, status, team) in [
+        (1, (7.415, 43.730, 7.420, 43.735), "S1", "assigned", "Alpha"),
+        (2, (7.420, 43.735, 7.425, 43.740), "S2", "active", "Bravo"),
+        (3, (7.425, 43.740, 7.430, 43.745), "S3", "closed", "Bravo"),
+    ] {
+        let mut blob = header();
+        blob.push(1);
+        blob.extend(3u32.to_le_bytes());
+        blob.extend(1u32.to_le_bytes());
+        blob.extend(5u32.to_le_bytes());
+        for (x, y) in [
+            (west, south),
+            (east, south),
+            (east, north),
+            (west, north),
+            (west, south),
+        ] {
+            blob.extend(f64::to_le_bytes(x));
+            blob.extend(f64::to_le_bytes(y));
+        }
+        db.execute(
+            "INSERT INTO segments VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![fid, blob, name, status, team],
+        )
+        .unwrap();
+    }
+    let mut blob = header();
+    blob.push(1);
+    blob.extend(1u32.to_le_bytes());
+    blob.extend(f64::to_le_bytes(7.4246));
+    blob.extend(f64::to_le_bytes(43.7384));
+    db.execute(
+        "INSERT INTO posts VALUES (1, ?1, 'Command post')",
+        rusqlite::params![blob],
+    )
+    .unwrap();
+}
+
+/// A schema that reads a team's GeoPackage and a GeoJSON file beside the
+/// OSM extract, with style blocks.
+const FIELD: &str = r##"
+schema_name: Field
+sources:
+  osm: {type: osm}
+  team: {type: geopackage, local_path: data/field.gpkg}
+  notes: {type: geojson, local_path: data/notes.geojson}
+layers:
+  - id: segments
+    features:
+      - source: team
+        geometry: polygon
+        include_when: {status: [assigned, active]}
+        min_zoom: 11
+        attributes:
+          - key: status
+          - key: team
+          - key: table
+            value: "${ feature.source_layer }"
+    style:
+      - when: {status: active}
+        fill: {color: "#ff000040", outline: "#ff0000"}
+      - fill: {color: {match: status, values: {assigned: "#ffaa0040"}, else: "#88888840"}}
+        label: {text: "{team}", size: 12}
+  - id: posts
+    features:
+      - source: team
+        geometry: point
+        attributes:
+          - key: name
+    style:
+      circle: {color: "#0000ff", radius: 5, stroke: "#ffffff"}
+      label: {text: "{name}", minzoom: 12}
+  - id: notes
+    features:
+      - source: notes
+        geometry: line
+        min_size: 0
+        attributes:
+          - key: note
+          - key: width
+            type: integer
+    style:
+      line: {color: {steps: width, stops: [[0, "#00aa00"], [3, "#aa0000"]]}, width: 2, dash: [2, 1]}
+  - id: roads
+    features:
+      - source: osm
+        geometry: line
+        include_when: {highway: primary}
+        attributes: [{key: highway}]
+examples:
+  - name: an active segment
+    input:
+      source: team
+      source_layer: segments
+      geometry: polygon
+      tags: {status: active, team: Bravo}
+    output:
+      layer: segments
+      tags: {status: active, team: Bravo, table: segments}
+  - name: a closed segment is left out
+    input:
+      source: team
+      geometry: polygon
+      tags: {status: closed}
+    output: []
+"##;
+
+const NOTES: &str = r#"{"type": "FeatureCollection", "features": [
+  {"type": "Feature", "properties": {"note": "Steep path", "width": 2},
+   "geometry": {"type": "LineString", "coordinates": [[7.418, 43.731], [7.428, 43.741]]}},
+  {"type": "Feature", "properties": {"note": "Far away"},
+   "geometry": {"type": "LineString", "coordinates": [[2.3, 48.8], [2.4, 48.9]]}}
+]}"#;
+
+fn write_field_schema(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    write_field_geopackage(&dir.join("data/field.gpkg"));
+    std::fs::write(dir.join("data/notes.geojson"), NOTES).unwrap();
+    let path = dir.join("field.yml");
+    std::fs::write(&path, FIELD).unwrap();
+    path
+}
+
+#[test]
+fn file_sources_go_through_the_feature_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_field_schema(dir.path());
+    let schema = Arc::new(Schema::from_file(&path).unwrap());
+    assert_eq!(
+        schema.data_files(),
+        [
+            dir.path().join("data/field.gpkg"),
+            dir.path().join("data/notes.geojson")
+        ]
+    );
+    // The examples run against the file sources too.
+    let results = schema.verify();
+    assert!(results.iter().all(|r| r.issues.is_empty()), "{results:?}");
+    let mut request = request(dir.path(), "field.pmtiles", TileSchema::Custom(schema));
+    assert!(request.used_sources().is_empty());
+    request.sources = dir.path().join("no-sources");
+    request.zoom = osm_tile_compiler::ZoomRange::new(10, 13).unwrap();
+    let output = compile_basemap(&request, |_| {}, || false).unwrap();
+    assert!(
+        output
+            .result
+            .warnings
+            .iter()
+            .all(|w| !w.contains("schema source")),
+        "{:?}",
+        output.result.warnings
+    );
+    let archive = output.archive;
+    let meta = metadata(&archive);
+    let ids = meta["vector_layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["id"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["segments", "posts", "notes", "roads"]);
+
+    let features = features(&archive);
+    let of = |z: u8, layer: &str| {
+        features
+            .get(&z)
+            .map(|all| {
+                all.iter()
+                    .filter(|(l, _)| l == layer)
+                    .map(|(_, f)| f.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    assert!(of(10, "segments").is_empty(), "segments start at 11");
+    let segments = of(13, "segments");
+    assert!(
+        segments.iter().any(|f| f.contains("status=\"assigned\"")
+            && f.contains("team=\"Alpha\"")
+            && f.contains("table=\"segments\"")),
+        "{segments:?}"
+    );
+    assert!(segments.iter().any(|f| f.contains("status=\"active\"")));
+    assert!(
+        segments.iter().all(|f| !f.contains("closed")),
+        "exclude_when: {segments:?}"
+    );
+    // Only the posts table has points.
+    let posts = of(13, "posts");
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert!(posts[0].contains("name=\"Command post\""));
+    let notes = of(13, "notes");
+    assert!(!notes.is_empty());
+    assert!(
+        notes
+            .iter()
+            .all(|f| f.contains("note=\"Steep path\"") && f.contains("width=2")),
+        "Paris is outside: {notes:?}"
+    );
+    assert!(!of(13, "roads").is_empty());
+}
+
+#[test]
+fn file_sources_that_cannot_be_read_fail_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_field_schema(dir.path());
+    std::fs::remove_file(dir.path().join("data/notes.geojson")).unwrap();
+    // The schema still loads, so that a style can be made from it.
+    let schema = Arc::new(Schema::from_file(&path).unwrap());
+    let request = request(dir.path(), "field.pmtiles", TileSchema::Custom(schema));
+    match request.validate() {
+        Err(CompileError::InvalidRequest(message)) => {
+            assert!(message.contains("sources.notes"), "{message}");
+            assert!(message.contains("notes.geojson"), "{message}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(!dir.path().join("field.pmtiles").exists());
+}

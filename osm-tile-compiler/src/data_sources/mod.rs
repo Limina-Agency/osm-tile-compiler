@@ -24,7 +24,7 @@ mod fgb;
 mod geojson_reader;
 #[cfg(feature = "geoparquet")]
 mod geoparquet;
-mod gpkg;
+pub(crate) mod gpkg;
 mod shp;
 mod wkb;
 

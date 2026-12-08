@@ -11,6 +11,7 @@
 //! lost on the way. Widths follow the map's zoom through `@vector_tile_zoom`,
 //! which QGIS counts as MapLibre does, so the stops are OSM Bright's.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 /// The schemas the QML style is written for.
@@ -32,25 +33,29 @@ enum Geom {
 /// does with the line's base (see [`base_for`]); one stop is a fixed width.
 type Stops = &'static [(f64, f64)];
 
+/// A colour as `#rrggbb` or `#rrggbbaa`.
+type Color = Cow<'static, str>;
+
 enum Symbol {
     Fill {
-        color: &'static str,
-        outline: Option<(&'static str, f64)>,
+        /// `None` draws no fill: only the outline.
+        color: Option<Color>,
+        outline: Option<(Color, f64)>,
     },
     Line {
-        color: &'static str,
-        width: Stops,
+        color: Color,
+        width: Cow<'static, [(f64, f64)]>,
         /// The base of the exponential interpolation between the stops; 1
         /// is linear.
         base: f64,
         /// Dash and gap lengths in pixels, `;`-separated.
-        dash: Option<&'static str>,
+        dash: Option<Cow<'static, str>>,
         cap: &'static str,
     },
     Marker {
-        color: &'static str,
-        size: Stops,
-        stroke: Option<(&'static str, f64)>,
+        color: Color,
+        size: Cow<'static, [(f64, f64)]>,
+        stroke: Option<(Color, f64)>,
     },
 }
 
@@ -58,35 +63,58 @@ enum Symbol {
 /// `filter`, drawn with `symbol` from `min` zoom up to `max` (-1 for none).
 struct Rule {
     name: String,
-    layer: &'static str,
+    layer: Cow<'static, str>,
     filter: String,
     min: i32,
     max: i32,
     symbol: Symbol,
+    /// The symbol's opacity, 0 to 1.
+    opacity: f64,
+    /// Data-defined properties of the symbol layer: (QGIS property key,
+    /// expression).
+    properties: Vec<(&'static str, String)>,
+    /// A line symbol that draws the outlines of polygons.
+    outlines: bool,
 }
 
 impl Rule {
     fn geom(&self) -> Geom {
         match self.symbol {
             Symbol::Fill { .. } => Geom::Polygon,
+            Symbol::Line { .. } if self.outlines => Geom::Polygon,
             Symbol::Line { .. } => Geom::Line,
             Symbol::Marker { .. } => Geom::Point,
+        }
+    }
+
+    /// A rule of the built-in styles: opaque, with nothing data-defined
+    /// but its widths.
+    fn plain(name: String, layer: &'static str, filter: String, min: i32, symbol: Symbol) -> Self {
+        Self {
+            name,
+            layer: layer.into(),
+            filter,
+            min,
+            max: -1,
+            symbol,
+            opacity: 1.0,
+            properties: Vec::new(),
+            outlines: false,
         }
     }
 }
 
 fn fill(name: &str, layer: &'static str, filter: &str, min: i32, color: &'static str) -> Rule {
-    Rule {
-        name: name.into(),
+    Rule::plain(
+        name.into(),
         layer,
-        filter: filter.into(),
+        filter.into(),
         min,
-        max: -1,
-        symbol: Symbol::Fill {
-            color,
+        Symbol::Fill {
+            color: Some(color.into()),
             outline: None,
         },
-    }
+    )
 }
 
 fn line(
@@ -97,20 +125,19 @@ fn line(
     color: &'static str,
     width: Stops,
 ) -> Rule {
-    Rule {
-        name: name.into(),
+    Rule::plain(
+        name.into(),
         layer,
-        filter: filter.into(),
+        filter.into(),
         min,
-        max: -1,
-        symbol: Symbol::Line {
-            color,
-            width,
+        Symbol::Line {
+            color: color.into(),
+            width: Cow::Borrowed(width),
             base: base_for(name),
             dash: None,
             cap: "round",
         },
-    }
+    )
 }
 
 /// The interpolation base OSM Bright gives the widths of the line style
@@ -138,7 +165,7 @@ fn base_for(name: &str) -> f64 {
 impl Rule {
     fn dashed(mut self, pattern: &'static str) -> Self {
         if let Symbol::Line { dash, cap, .. } = &mut self.symbol {
-            *dash = Some(pattern);
+            *dash = Some(pattern.into());
             *cap = "flat";
         }
         self
@@ -146,7 +173,7 @@ impl Rule {
 
     fn outlined(mut self, color: &'static str, width: f64) -> Self {
         if let Symbol::Fill { outline, .. } = &mut self.symbol {
-            *outline = Some((color, width));
+            *outline = Some((color.into(), width));
         }
         self
     }
@@ -167,12 +194,14 @@ enum Placement {
     AroundPoint,
     /// Along the line, following its curves.
     Curved,
+    /// Horizontal, over a line.
+    Horizontal,
 }
 
 /// One style of the labeling.
 struct Label {
     name: String,
-    layer: &'static str,
+    layer: Cow<'static, str>,
     geom: Geom,
     filter: String,
     min: i32,
@@ -180,13 +209,15 @@ struct Label {
     /// A QGIS expression for the text.
     text: String,
     size: f64,
-    color: &'static str,
-    halo: (&'static str, f64),
+    color: Color,
+    halo: (Color, f64),
     font: Font,
     uppercase: bool,
     placement: Placement,
     /// 0 to 10: labels of higher priority are placed first.
     priority: u8,
+    /// Data-defined label properties: (QGIS property key, expression).
+    properties: Vec<(&'static str, String)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -202,15 +233,15 @@ fn label(
 ) -> Label {
     Label {
         name: name.into(),
-        layer,
+        layer: layer.into(),
         geom,
         filter: filter.into(),
         min,
         max: -1,
         text: text.into(),
         size,
-        color,
-        halo: ("#ffffffcc", 1.2),
+        color: color.into(),
+        halo: ("#ffffffcc".into(), 1.2),
         font: Font::Regular,
         uppercase: false,
         placement: match geom {
@@ -218,6 +249,7 @@ fn label(
             _ => Placement::OverPoint,
         },
         priority: 5,
+        properties: Vec::new(),
     }
 }
 
@@ -235,7 +267,7 @@ impl Label {
         self
     }
     fn halo(mut self, color: &'static str, width: f64) -> Self {
-        self.halo = (color, width);
+        self.halo = (color.into(), width);
         self
     }
     fn around(mut self) -> Self {
@@ -250,28 +282,50 @@ impl Label {
 
 /// The QML document for `schema`, with the `sar` layer's styles when `sar`
 /// (OpenMapTiles only).
-pub(crate) fn qml_style(schema: QmlSchema, sar: bool) -> String {
-    let (mut rules, mut labels) = match schema {
-        QmlSchema::OpenMapTiles => (omt_rules(), omt_labels()),
-        QmlSchema::Shortbread => (shortbread_rules(), shortbread_labels()),
+#[cfg(test)]
+fn qml_style(schema: QmlSchema, sar: bool) -> String {
+    qml_document(Some((schema, sar)), &[]).0
+}
+
+/// The QML document: the basemap's styles for `base` (none for an archive
+/// of a schema of its own), then those each set of style blocks gives, in
+/// order. Returns the document and its number of styles.
+pub(crate) fn qml_document(
+    base: Option<(QmlSchema, bool)>,
+    blocks: &[&[crate::style_blocks::LayerStyle]],
+) -> (String, usize) {
+    let (mut rules, mut labels) = match base {
+        Some((QmlSchema::OpenMapTiles, _)) => (omt_rules(), omt_labels()),
+        Some((QmlSchema::Shortbread, _)) => (shortbread_rules(), shortbread_labels()),
+        None => (Vec::new(), Vec::new()),
     };
-    if sar && schema == QmlSchema::OpenMapTiles {
+    if let Some((QmlSchema::OpenMapTiles, true)) = base {
         rules.extend(sar_rules());
         labels.extend(sar_labels());
+    }
+    for styles in blocks {
+        let (block_rules, block_labels) = block_styles(styles);
+        rules.extend(block_rules);
+        labels.extend(block_labels);
     }
     let mut out = String::new();
     out.push_str("<!DOCTYPE qgis PUBLIC 'http://mrcc.com/qgis.dtd' 'SYSTEM'>\n");
     out.push_str("<qgis version=\"3.40.0-Bratislava\" styleCategories=\"Symbology|Labeling\">\n");
     let _ = writeln!(
         out,
-        "  <!-- {} for QGIS vector tile layers, written by {}. Set the project's background \
-         colour to #f8f4f0 for OSM Bright's land. -->",
-        match schema {
-            QmlSchema::OpenMapTiles if sar => "OpenMapTiles with the sar layer",
-            QmlSchema::OpenMapTiles => "OpenMapTiles",
-            QmlSchema::Shortbread => "Shortbread",
+        "  <!-- {} for QGIS vector tile layers, written by {}.{} -->",
+        match base {
+            Some((QmlSchema::OpenMapTiles, true)) => "OpenMapTiles with the sar layer",
+            Some((QmlSchema::OpenMapTiles, false)) => "OpenMapTiles",
+            Some((QmlSchema::Shortbread, _)) => "Shortbread",
+            None => "Style blocks",
         },
-        crate::omt::GENERATOR
+        crate::omt::GENERATOR,
+        if base.is_some() {
+            " Set the project's background colour to #f8f4f0 for OSM Bright's land."
+        } else {
+            ""
+        }
     );
     out.push_str("  <renderer type=\"basic\">\n    <styles>\n");
     for rule in &rules {
@@ -284,7 +338,170 @@ pub(crate) fn qml_style(schema: QmlSchema, sar: bool) -> String {
     }
     out.push_str("    </styles>\n  </labeling>\n");
     out.push_str("  <blendMode>0</blendMode>\n  <layerOpacity>1</layerOpacity>\n</qgis>\n");
-    out
+    (out, rules.len() + labels.len())
+}
+
+/// `a AND b`, either of which may be empty.
+fn and(a: &str, b: &str) -> String {
+    match (a.is_empty(), b.is_empty()) {
+        (true, _) => b.to_owned(),
+        (_, true) => a.to_owned(),
+        _ => format!("({a}) AND ({b})"),
+    }
+}
+
+/// The renderer and labeling styles of style blocks. A rule's colour by
+/// category or range becomes one style per class, as QGIS's categorized
+/// and graduated renderers list them, with the rule's `when` as each
+/// style's filter; colours that vary besides it (an outline, a stroke, a
+/// label's) are data-defined.
+fn block_styles(styles: &[crate::style_blocks::LayerStyle]) -> (Vec<Rule>, Vec<Label>) {
+    use crate::style_blocks::{Color as BlockColor, qgis_text, qgis_when};
+    let mut rules = Vec::new();
+    let mut labels = Vec::new();
+    let varying = |color: &BlockColor| {
+        (!matches!(color, BlockColor::Fixed(_))).then(|| color.qgis_expression())
+    };
+    for style in styles {
+        let layer: Cow<'static, str> = style.layer.clone().into();
+        for (index, block) in style.rules.iter().enumerate() {
+            let when = qgis_when(block);
+            let min = block.minzoom.map_or(-1, i32::from);
+            // MapLibre's maxzoom is the first zoom not drawn; QGIS's the
+            // last drawn.
+            let max = block.maxzoom.map_or(-1, |z| i32::from(z) - 1);
+            let name = |kind: &str, class: &str| {
+                let name = format!("{} {index} {kind}", style.layer);
+                if class.is_empty() {
+                    name
+                } else {
+                    format!("{name}: {class}")
+                }
+            };
+            let rule = |name: String, filter: String, symbol: Symbol, opacity: f64| Rule {
+                name,
+                layer: layer.clone(),
+                filter,
+                min,
+                max,
+                symbol,
+                opacity,
+                properties: Vec::new(),
+                outlines: false,
+            };
+            if let Some(fill) = &block.fill {
+                for (class, filter, color) in fill.color.qgis_classes() {
+                    let mut out = rule(
+                        name("fill", &class),
+                        and(&when, &filter),
+                        Symbol::Fill {
+                            color: Some(color.hex().into()),
+                            outline: fill.outline.as_ref().map(|c| (c.first().hex().into(), 1.0)),
+                        },
+                        fill.opacity,
+                    );
+                    if let Some(expression) = fill.outline.as_ref().and_then(varying) {
+                        out.properties.push(("outlineColor", expression));
+                    }
+                    rules.push(out);
+                }
+            }
+            if let Some(line) = &block.line {
+                for (class, filter, color) in line.color.qgis_classes() {
+                    let symbol = || Symbol::Line {
+                        color: color.hex().into(),
+                        width: Cow::Owned(vec![(0.0, line.width)]),
+                        base: 1.0,
+                        // MapLibre counts dashes in line widths, QGIS here
+                        // in pixels.
+                        dash: line.dash.as_ref().map(|dash| {
+                            dash.iter()
+                                .map(|d| number((d * line.width).max(0.01)))
+                                .collect::<Vec<_>>()
+                                .join(";")
+                                .into()
+                        }),
+                        cap: if line.dash.is_some() { "flat" } else { "round" },
+                    };
+                    rules.push(rule(
+                        name("line", &class),
+                        and(&when, &filter),
+                        symbol(),
+                        line.opacity,
+                    ));
+                    if block.fill.is_none() {
+                        let mut outline = rule(
+                            name("outline", &class),
+                            and(&when, &filter),
+                            symbol(),
+                            line.opacity,
+                        );
+                        outline.outlines = true;
+                        rules.push(outline);
+                    }
+                }
+            }
+            if let Some(circle) = &block.circle {
+                for (class, filter, color) in circle.color.qgis_classes() {
+                    let mut out = rule(
+                        name("circle", &class),
+                        and(&when, &filter),
+                        Symbol::Marker {
+                            color: color.hex().into(),
+                            size: Cow::Owned(vec![(0.0, circle.radius * 2.0)]),
+                            stroke: circle
+                                .stroke
+                                .as_ref()
+                                .map(|c| (c.first().hex().into(), circle.stroke_width)),
+                        },
+                        circle.opacity,
+                    );
+                    if let Some(expression) = circle.stroke.as_ref().and_then(varying) {
+                        out.properties.push(("outlineColor", expression));
+                    }
+                    rules.push(out);
+                }
+            }
+            if let Some(label) = &block.label {
+                let geoms: &[(Geom, Placement)] = if label.along_lines {
+                    &[(Geom::Line, Placement::Curved)]
+                } else {
+                    &[
+                        (Geom::Point, Placement::OverPoint),
+                        (Geom::Polygon, Placement::OverPoint),
+                        (Geom::Line, Placement::Horizontal),
+                    ]
+                };
+                let mut properties = Vec::new();
+                if let Some(expression) = varying(&label.color) {
+                    properties.push(("Color", expression));
+                }
+                if let Some(expression) = varying(&label.halo) {
+                    properties.push(("BufferColor", expression));
+                }
+                for (geom, placement) in geoms {
+                    labels.push(Label {
+                        name: name("label", ""),
+                        layer: layer.clone(),
+                        geom: *geom,
+                        filter: when.clone(),
+                        min: min.max(label.minzoom.map_or(-1, i32::from)),
+                        max,
+                        text: qgis_text(&label.text),
+                        size: label.size,
+                        color: label.color.first().hex().into(),
+                        halo: (label.halo.first().hex().into(), 1.2),
+                        font: Font::Regular,
+                        uppercase: false,
+                        placement: *placement,
+                        priority: 5,
+                        properties: properties.clone(),
+                    });
+                }
+            }
+        }
+    }
+    (rules, labels)
 }
 
 /// The number of renderer and labeling styles [`qml_style`] writes.
@@ -346,7 +563,7 @@ fn progress(zoom: f64, z0: f64, z1: f64, base: f64) -> f64 {
 }
 
 /// The width at `zoom`, interpolated between the stops.
-fn width_at(stops: Stops, base: f64, zoom: f64) -> f64 {
+fn width_at(stops: &[(f64, f64)], base: f64, zoom: f64) -> f64 {
     let (first, last) = (stops[0], stops[stops.len() - 1]);
     if zoom <= first.0 {
         return first.1;
@@ -363,7 +580,7 @@ fn width_at(stops: Stops, base: f64, zoom: f64) -> f64 {
 /// A QGIS expression for the stops over `@vector_tile_zoom`, or `None` for
 /// a fixed width. Widths stay above zero: QGIS draws a zero width as a
 /// hairline, MapLibre not at all.
-fn zoom_expression(stops: Stops, base: f64) -> Option<String> {
+fn zoom_expression(stops: &[(f64, f64)], base: f64) -> Option<String> {
     if stops.len() < 2 {
         return None;
     }
@@ -406,7 +623,7 @@ fn zoom_expression(stops: Stops, base: f64) -> Option<String> {
 }
 
 /// The zoom from which the stops give a width above zero.
-fn visible_from(stops: Stops) -> i32 {
+fn visible_from(stops: &[(f64, f64)]) -> i32 {
     match stops.iter().position(|&(_, w)| w > 0.0) {
         Some(0) | None => 0,
         Some(i) => {
@@ -474,22 +691,26 @@ fn write_rule(out: &mut String, rule: &Rule) {
         "      <style name=\"{}\" layer=\"{}\" geometry=\"{}\" enabled=\"1\" expression=\"{}\" \
          min-zoom=\"{}\" max-zoom=\"{}\">",
         xml(&rule.name),
-        xml(rule.layer),
+        xml(&rule.layer),
         rule.geom() as u8,
         xml(&rule.filter),
         if min <= 0 { -1 } else { min },
         rule.max
     );
     out.push_str("        <symbols>\n");
+    // A line that outlines polygons is a line symbol layer in a fill
+    // symbol.
     let (kind, class) = match rule.symbol {
         Symbol::Fill { .. } => ("fill", "SimpleFill"),
+        Symbol::Line { .. } if rule.outlines => ("fill", "SimpleLine"),
         Symbol::Line { .. } => ("line", "SimpleLine"),
         Symbol::Marker { .. } => ("marker", "SimpleMarker"),
     };
     let _ = writeln!(
         out,
-        "          <symbol type=\"{kind}\" name=\"0\" alpha=\"1\" clip_to_extent=\"1\" \
-         force_rhr=\"0\">"
+        "          <symbol type=\"{kind}\" name=\"0\" alpha=\"{}\" clip_to_extent=\"1\" \
+         force_rhr=\"0\">",
+        number(rule.opacity)
     );
     let _ = writeln!(
         out,
@@ -500,8 +721,16 @@ fn write_rule(out: &mut String, rule: &Rule) {
     let mut properties = Vec::new();
     match &rule.symbol {
         Symbol::Fill { color, outline } => {
-            option(out, indent, "color", &rgba(color));
-            option(out, indent, "style", "solid");
+            match color {
+                Some(color) => {
+                    option(out, indent, "color", &rgba(color));
+                    option(out, indent, "style", "solid");
+                }
+                None => {
+                    option(out, indent, "color", "0,0,0,0");
+                    option(out, indent, "style", "no");
+                }
+            }
             match outline {
                 Some((color, width)) => {
                     option(out, indent, "outline_style", "solid");
@@ -563,6 +792,7 @@ fn write_rule(out: &mut String, rule: &Rule) {
         }
     }
     out.push_str("              </Option>\n");
+    properties.extend(rule.properties.iter().cloned());
     data_defined(
         out,
         "              ",
@@ -578,7 +808,7 @@ fn write_label(out: &mut String, label: &Label) {
         "      <style name=\"{}\" layer=\"{}\" geometry=\"{}\" enabled=\"1\" expression=\"{}\" \
          min-zoom=\"{}\" max-zoom=\"{}\">",
         xml(&label.name),
-        xml(label.layer),
+        xml(&label.layer),
         label.geom as u8,
         xml(&label.filter),
         if label.min <= 0 { -1 } else { label.min },
@@ -598,7 +828,7 @@ fn write_label(out: &mut String, label: &Label) {
          fontLetterSpacing=\"0\" fontWordSpacing=\"0\" multilineHeight=\"1\" fontKerning=\"1\">",
         xml(&label.text),
         number(label.size),
-        rgba(label.color),
+        rgba(&label.color),
         u8::from(label.uppercase),
     );
     let _ = writeln!(
@@ -606,7 +836,7 @@ fn write_label(out: &mut String, label: &Label) {
         "            <text-buffer bufferDraw=\"1\" bufferSize=\"{}\" bufferSizeUnits=\"Pixel\" \
          bufferColor=\"{}\" bufferOpacity=\"1\" bufferNoFill=\"1\" bufferJoinStyle=\"128\"/>",
         number(label.halo.1),
-        rgba(label.halo.0)
+        rgba(&label.halo.0)
     );
     out.push_str("          </text-style>\n");
     out.push_str(
@@ -617,6 +847,7 @@ fn write_label(out: &mut String, label: &Label) {
         Placement::OverPoint => (1, 10, 0.0, 0.0),
         Placement::AroundPoint => (0, 10, 2.0, 0.0),
         Placement::Curved => (3, 9, 0.0, 250.0),
+        Placement::Horizontal => (4, 10, 0.0, 250.0),
     };
     let _ = writeln!(
         out,
@@ -638,7 +869,7 @@ fn write_label(out: &mut String, label: &Label) {
          maxNumLabels=\"2000\" zIndex=\"0\" unplacedVisibility=\"0\"/>",
         u8::from(label.geom == Geom::Line)
     );
-    data_defined(out, "          ", "dd_properties", &[]);
+    data_defined(out, "          ", "dd_properties", &label.properties);
     out.push_str("        </settings>\n      </style>\n");
 }
 
@@ -1147,26 +1378,32 @@ fn omt_rules() -> Vec<Rule> {
         ),
         Rule {
             name: "poi".into(),
-            layer: "poi",
+            layer: "poi".into(),
             filter: "\"rank\" <= 14 AND \"name\" IS NOT NULL".into(),
             min: 14,
             max: -1,
+            opacity: 1.0,
+            properties: Vec::new(),
+            outlines: false,
             symbol: Symbol::Marker {
-                color: "#8c8279",
-                size: &[(14.0, 4.0), (18.0, 6.0)],
-                stroke: Some(("#ffffff", 1.0)),
+                color: "#8c8279".into(),
+                size: Cow::Borrowed(&[(14.0, 4.0), (18.0, 6.0)]),
+                stroke: Some(("#ffffff".into(), 1.0)),
             },
         },
         Rule {
             name: "poi-minor".into(),
-            layer: "poi",
+            layer: "poi".into(),
             filter: "\"rank\" > 14 AND \"name\" IS NOT NULL".into(),
             min: 16,
             max: -1,
+            opacity: 1.0,
+            properties: Vec::new(),
+            outlines: false,
             symbol: Symbol::Marker {
-                color: "#a69e96",
-                size: &[(16.0, 3.0), (18.0, 5.0)],
-                stroke: Some(("#ffffff", 1.0)),
+                color: "#a69e96".into(),
+                size: Cow::Borrowed(&[(16.0, 3.0), (18.0, 5.0)]),
+                stroke: Some(("#ffffff".into(), 1.0)),
             },
         },
     ]);
@@ -1444,14 +1681,17 @@ fn sar_rules() -> Vec<Rule> {
     };
     let point = |name: &str, filter: &str, color: &'static str| Rule {
         name: name.into(),
-        layer: "sar",
+        layer: "sar".into(),
         filter: filter.into(),
         min: 10,
         max: -1,
+        opacity: 1.0,
+        properties: Vec::new(),
+        outlines: false,
         symbol: Symbol::Marker {
-            color,
-            size: &[(10.0, 6.0), (14.0, 12.0)],
-            stroke: Some(("#ffffff", 1.5)),
+            color: color.into(),
+            size: Cow::Borrowed(&[(10.0, 6.0), (14.0, 12.0)]),
+            stroke: Some(("#ffffff".into(), 1.5)),
         },
     };
     vec![
@@ -1736,26 +1976,32 @@ fn shortbread_rules() -> Vec<Rule> {
         ),
         Rule {
             name: "public-transport".into(),
-            layer: "public_transport",
+            layer: "public_transport".into(),
             filter: String::new(),
             min: 14,
             max: -1,
+            opacity: 1.0,
+            properties: Vec::new(),
+            outlines: false,
             symbol: Symbol::Marker {
-                color: "#7a8ca8",
-                size: &[(14.0, 4.0), (18.0, 6.0)],
-                stroke: Some(("#ffffff", 1.0)),
+                color: "#7a8ca8".into(),
+                size: Cow::Borrowed(&[(14.0, 4.0), (18.0, 6.0)]),
+                stroke: Some(("#ffffff".into(), 1.0)),
             },
         },
         Rule {
             name: "pois".into(),
-            layer: "pois",
+            layer: "pois".into(),
             filter: "\"name\" IS NOT NULL".into(),
             min: 15,
             max: -1,
+            opacity: 1.0,
+            properties: Vec::new(),
+            outlines: false,
             symbol: Symbol::Marker {
-                color: "#8c8279",
-                size: &[(15.0, 4.0), (18.0, 6.0)],
-                stroke: Some(("#ffffff", 1.0)),
+                color: "#8c8279".into(),
+                size: Cow::Borrowed(&[(15.0, 4.0), (18.0, 6.0)]),
+                stroke: Some(("#ffffff".into(), 1.0)),
             },
         },
     ]);

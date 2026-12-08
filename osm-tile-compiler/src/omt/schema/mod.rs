@@ -13,6 +13,7 @@
 //! command line) with no interpreter to bundle. The `${ ... }` scripts it
 //! may hold are a small, terminating expression language ([`expr`]).
 pub(crate) mod expr;
+pub(crate) mod files;
 pub(crate) mod matcher;
 pub(crate) mod profile;
 pub(crate) mod value;
@@ -50,6 +51,10 @@ pub struct Schema {
     pub(crate) warnings: Vec<String>,
     /// A hash of the schema's text, which the archive's metadata records.
     pub(crate) digest: String,
+    /// The features of the file sources, read ahead of a compile by
+    /// [`Schema::load_files`] and taken by the profile once the OSM data
+    /// is read.
+    pub(crate) loaded: std::sync::Mutex<Option<Vec<files::LoadedSource>>>,
 }
 
 // Its name and digest identify it, as in resume fingerprints, which print
@@ -68,6 +73,8 @@ impl std::fmt::Debug for Schema {
 pub(crate) struct SourceDef {
     pub id: String,
     pub input: SourceInput,
+    /// The file a [`SourceInput::File`] source reads.
+    pub file: Option<crate::DataInput>,
 }
 
 /// What a schema source reads.
@@ -78,11 +85,16 @@ pub(crate) enum SourceInput {
     /// The water polygons supplemental dataset
     /// (`water-polygons-split-3857.zip`).
     WaterPolygons,
+    /// A file of the caller's (GeoJSON, GeoPackage, Shapefile, FlatGeobuf,
+    /// GeoParquet or CSV), read with the data layer readers.
+    File,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct LayerDef {
     pub id: String,
+    /// The layer's `style` blocks, drawn by the `style` job.
+    pub style: Vec<crate::style_blocks::StyleRule>,
 }
 
 /// How a feature's geometry is made from its source's.
@@ -206,7 +218,7 @@ impl TileSchema {
 pub fn shortbread() -> Arc<Schema> {
     static SCHEMA: std::sync::LazyLock<Arc<Schema>> = std::sync::LazyLock::new(|| {
         Arc::new(
-            Schema::parse(SHORTBREAD_YAML, &mut |path| {
+            Schema::parse(SHORTBREAD_YAML, Path::new(""), &mut |path| {
                 (path == "shortbread.spec.yml")
                     .then(|| SHORTBREAD_SPEC_YAML.to_string())
                     .ok_or_else(|| format!("no file {path}"))
@@ -231,14 +243,15 @@ impl Schema {
         };
         let text = read(path)?;
         let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        Self::parse(&text, &mut |name| read(&base.join(name)))
+        Self::parse(&text, &base, &mut |name| read(&base.join(name)))
             .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Reads a schema from its YAML or JSON text. `examples` that name a
-    /// file are left out.
+    /// file are left out, and the `local_path` of a file source is taken
+    /// from the working directory.
     pub fn from_yaml(text: &str) -> Result<Self, String> {
-        Self::parse(text, &mut |_| Ok("[]".into()))
+        Self::parse(text, Path::new(""), &mut |_| Ok("[]".into()))
     }
 
     /// The schema's name (`schema_name`).
@@ -263,8 +276,41 @@ impl Schema {
             .any(|s| s.input == SourceInput::WaterPolygons)
     }
 
+    /// The files the schema's file sources read, as their `local_path`
+    /// resolves (a GeoPackage once, whatever its tables).
+    pub fn data_files(&self) -> Vec<&Path> {
+        let mut files: Vec<&Path> = Vec::new();
+        for source in &self.sources {
+            if let Some(file) = &source.file
+                && !files.contains(&file.path.as_path())
+            {
+                files.push(&file.path);
+            }
+        }
+        files
+    }
+
+    /// Whether any layer has `style` blocks.
+    pub fn has_style_blocks(&self) -> bool {
+        self.layers.iter().any(|l| !l.style.is_empty())
+    }
+
+    /// The `style` blocks of the layers that have them, in the schema's
+    /// order.
+    pub(crate) fn style_blocks(&self) -> Vec<crate::style_blocks::LayerStyle> {
+        self.layers
+            .iter()
+            .filter(|l| !l.style.is_empty())
+            .map(|l| crate::style_blocks::LayerStyle {
+                layer: l.id.clone(),
+                rules: l.style.clone(),
+            })
+            .collect()
+    }
+
     fn parse(
         text: &str,
+        base: &Path,
         read_file: &mut dyn FnMut(&str) -> Result<String, String>,
     ) -> Result<Self, String> {
         use sha2::Digest;
@@ -299,7 +345,7 @@ impl Schema {
             return Err("tag_mappings is not supported yet".into());
         }
         let args = parse_args(root.get("args"))?;
-        let sources = parse_sources(root.get("sources"))?;
+        let sources = parse_sources(root.get("sources"), base)?;
         let Some(Node::List(layer_nodes)) = root.get("layers") else {
             return Err("the schema needs a list of layers".into());
         };
@@ -313,7 +359,7 @@ impl Schema {
             check_keys(
                 node,
                 &at,
-                &["id", "buffer", "features", "tile_post_process"],
+                &["id", "buffer", "features", "tile_post_process", "style"],
             )?;
             let id = node
                 .get("id")
@@ -339,8 +385,17 @@ impl Schema {
                      unmerged"
                 ));
             }
+            let style = match node.get("style") {
+                None | Some(Node::Null) => Vec::new(),
+                Some(style) => {
+                    crate::style_blocks::parse_style(style, &format!("layers[{index}].style"))?
+                }
+            };
             let layer = layers.len();
-            layers.push(LayerDef { id: id.clone() });
+            layers.push(LayerDef {
+                id: id.clone(),
+                style,
+            });
             let feature_nodes = match node.get("features") {
                 Some(Node::List(items)) => items.as_slice(),
                 None | Some(Node::Null) => &[],
@@ -380,6 +435,7 @@ impl Schema {
             examples,
             warnings,
             digest: hex::encode(&sha2::Sha256::digest(text.as_bytes())[..8]),
+            loaded: std::sync::Mutex::new(None),
         })
     }
 }
@@ -433,36 +489,46 @@ fn parse_args(node: Option<&Node>) -> Result<BTreeMap<String, Val>, String> {
     Ok(args)
 }
 
-fn parse_sources(node: Option<&Node>) -> Result<Vec<SourceDef>, String> {
+fn parse_sources(node: Option<&Node>, base: &Path) -> Result<Vec<SourceDef>, String> {
     let Some(Node::Map(entries)) = node else {
         return Err("the schema needs its sources, such as `osm: {type: osm}`".into());
     };
     let mut sources = Vec::new();
     for (id, definition) in entries {
         let at = format!("sources.{id}");
-        check_keys(
-            definition,
-            &at,
-            &["type", "url", "local_path", "projection"],
-        )?;
         let kind = definition.get("type").map(Node::text).unwrap_or_default();
-        let url = definition
-            .get("url")
-            .or(definition.get("local_path"))
-            .map(Node::text)
-            .unwrap_or_default();
-        let input = match kind.as_str() {
-            "osm" => SourceInput::Osm,
-            "shapefile" | "geopackage" if url.contains("water-polygons-split") => {
-                SourceInput::WaterPolygons
+        let water = ["url", "local_path"].iter().any(|key| {
+            definition
+                .get(key)
+                .is_some_and(|n| n.text().contains("water-polygons-split"))
+        });
+        let (input, file) = match kind.as_str() {
+            "osm" => {
+                check_keys(
+                    definition,
+                    &at,
+                    &["type", "url", "local_path", "projection"],
+                )?;
+                (SourceInput::Osm, None)
             }
-            "shapefile" | "geopackage" | "geojson" | "flatgeobuf" | "geoparquet" | "csv" => {
+            "shapefile" | "geopackage" if water => {
+                check_keys(
+                    definition,
+                    &at,
+                    &["type", "url", "local_path", "projection"],
+                )?;
+                (SourceInput::WaterPolygons, None)
+            }
+            "shapefile" | "geopackage" | "geojson" | "flatgeobuf" | "geoparquet" | "csv" => (
+                SourceInput::File,
+                Some(files::parse_file_source(definition, &kind, base, &at)?),
+            ),
+            other => {
                 return Err(format!(
-                    "{at}: {kind} sources are not supported yet, other than the OSM water \
-                     polygons (water-polygons-split-3857.zip)"
+                    "{at}: unknown source type '{other}'; the types are osm, geojson, \
+                     geopackage, shapefile, flatgeobuf, geoparquet and csv"
                 ));
             }
-            other => return Err(format!("{at}: unknown source type '{other}'")),
         };
         if input == SourceInput::Osm
             && sources
@@ -474,6 +540,7 @@ fn parse_sources(node: Option<&Node>) -> Result<Vec<SourceDef>, String> {
         sources.push(SourceDef {
             id: id.clone(),
             input,
+            file,
         });
     }
     if sources.is_empty() {
@@ -709,8 +776,16 @@ mod tests {
             .contains("reserved")
         );
         assert!(
-            error("sources: {o: {type: geopackage, url: x.gpkg}}\nlayers: [{id: a}]")
-                .contains("not supported yet")
+            error("sources: {o: {type: geopackage, url: 'https://x/a.gpkg'}}\nlayers: [{id: a}]")
+                .contains("local_path")
+        );
+        assert!(
+            error("sources: {o: {type: geojson, local_path: a.geojson, colour: red}}\nlayers: [{id: a}]")
+                .contains("sources.o: unknown key 'colour'")
+        );
+        assert!(
+            error("sources: {o: {type: kml, local_path: a.kml}}\nlayers: [{id: a}]")
+                .contains("unknown source type 'kml'")
         );
     }
 }

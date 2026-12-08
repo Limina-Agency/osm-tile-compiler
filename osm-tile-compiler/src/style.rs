@@ -1,9 +1,12 @@
 //! A style for an archive ([`run_style`], the CLI's `style` without
 //! `--offline`): the MapLibre style (OSM Bright, JSON) or a native QGIS
-//! style (`.qml`, [`crate::qml_style`]) for a vector tile layer.
+//! style (`.qml`, [`crate::qml_style`]) for a vector tile layer, with the
+//! style blocks of a custom schema's layers and of a layer styles file
+//! ([`crate::style_blocks`]) drawn after the basemap.
 
 use crate::CompileError;
-use crate::qml_style::{QmlSchema, qml_style, style_count};
+use crate::qml_style::{QmlSchema, qml_document, style_count};
+use crate::style_blocks::LayerStyle;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -89,6 +92,18 @@ pub struct StyleRequest {
     /// "terrain", "contoursUrl", "contourLayer"}`.
     #[serde(default)]
     pub relief: crate::Relief,
+    /// The archive's YAML schema (as compile's `--schema` reads it): the
+    /// `style` blocks of its layers are drawn after the basemap. When none
+    /// of its layers is one the basemap style draws (OpenMapTiles' for
+    /// MapLibre; OpenMapTiles' or Shortbread's for QML), the style holds
+    /// only these.
+    #[serde(default)]
+    pub custom_schema: Option<PathBuf>,
+    /// A layer styles file (`layers:`, each an `id` and a `style`): style
+    /// blocks for data layers and overlays of the same archive, drawn after
+    /// everything else.
+    #[serde(default)]
+    pub layer_styles: Option<PathBuf>,
 }
 
 impl StyleRequest {
@@ -104,6 +119,8 @@ impl StyleRequest {
             tile_format: crate::TileFormat::Mvt,
             schema: None,
             relief: crate::Relief::default(),
+            custom_schema: None,
+            layer_styles: None,
         }
     }
 }
@@ -123,6 +140,12 @@ pub struct StyleReport {
     pub bytes: u64,
     /// MapLibre layers, or QGIS renderer and labeling styles.
     pub styles: usize,
+    /// Whether the basemap's styles are drawn: false for a custom schema
+    /// that shares no layer with them.
+    pub basemap: bool,
+    /// The styles of those that the style blocks of `customSchema` and
+    /// `layerStyles` gave.
+    pub block_styles: usize,
     /// The style itself, when the request named no output.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
@@ -163,12 +186,57 @@ pub fn run_style(
             "the glyph URL must contain {{fontstack}} and {{range}}, got '{glyphs}'"
         )));
     }
-    let (style, schema, sar, styles) = match request.format {
+    let mut blocks: Vec<Vec<LayerStyle>> = Vec::new();
+    let mut custom_layers = None;
+    if let Some(path) = &request.custom_schema {
+        progress(
+            "style",
+            &format!("Reading the schema {}", path.display()),
+            None,
+        );
+        let schema = crate::Schema::from_file(path).map_err(invalid)?;
+        blocks.push(schema.style_blocks());
+        custom_layers = Some(
+            schema
+                .layers()
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+        );
+    }
+    let mut overlays = Vec::new();
+    if let Some(path) = &request.layer_styles {
+        progress(
+            "style",
+            &format!("Reading the layer styles {}", path.display()),
+            None,
+        );
+        overlays = crate::style_blocks::read_layer_styles(path).map_err(invalid)?;
+    }
+    // How many of `names` a schema of the caller's shares.
+    let shared = |names: &[&str]| {
+        custom_layers.as_ref().map_or(usize::MAX, |layers| {
+            layers
+                .iter()
+                .filter(|layer| names.contains(&layer.as_str()))
+                .count()
+        })
+    };
+    let (style, schema, sar, styles, basemap, block_count) = match request.format {
         StyleFormat::Maplibre => {
             if request.schema == Some(StyleSchema::Shortbread) {
                 return Err(invalid(
                     "the MapLibre style is for OpenMapTiles archives; the QML style \
                      (format qml) has one for Shortbread"
+                        .into(),
+                ));
+            }
+            let basemap = request.schema == Some(StyleSchema::Openmaptiles)
+                || shared(&crate::omt::LAYERS) > 0;
+            if request.sar && !basemap {
+                return Err(invalid(
+                    "the sar layer is drawn with the OpenMapTiles basemap, which the custom \
+                     schema has no layer of"
                         .into(),
                 ));
             }
@@ -178,6 +246,7 @@ pub fn run_style(
                 request.glyphs.as_deref(),
                 request.sprite.as_deref(),
             );
+            let style = if basemap { style } else { blocks_only(&style) };
             let style = if request.sar {
                 crate::with_sar_layers(&style)
             } else {
@@ -192,11 +261,19 @@ pub fn run_style(
             } else {
                 crate::with_relief(&style, &request.relief)
             };
+            let (style, block_count) = with_blocks(&style, &blocks, &overlays);
             let layers = serde_json::from_str::<serde_json::Value>(&style)
                 .ok()
                 .and_then(|style| style["layers"].as_array().map(Vec::len))
                 .unwrap_or(0);
-            (style, StyleSchema::Openmaptiles, request.sar, layers)
+            (
+                style,
+                StyleSchema::Openmaptiles,
+                request.sar,
+                layers,
+                basemap,
+                block_count,
+            )
         }
         StyleFormat::Qml => {
             if !request.relief.is_empty() {
@@ -208,13 +285,26 @@ pub fn run_style(
                 .map(archive_layers)
                 .unwrap_or_default();
             let has = |name: &str| layers.iter().any(|layer| layer == name);
-            let schema = request.schema.unwrap_or(
-                if has("streets") && has("water_polygons") && !has("transportation") {
+            let shortbread_layers = crate::shortbread()
+                .layers()
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            let shortbread_names = shortbread_layers
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let (omt_shared, shortbread_shared) =
+                (shared(&crate::omt::LAYERS), shared(&shortbread_names));
+            let schema = request.schema.unwrap_or(match custom_layers {
+                Some(_) if shortbread_shared > omt_shared => StyleSchema::Shortbread,
+                Some(_) => StyleSchema::Openmaptiles,
+                None if has("streets") && has("water_polygons") && !has("transportation") => {
                     StyleSchema::Shortbread
-                } else {
-                    StyleSchema::Openmaptiles
-                },
-            );
+                }
+                None => StyleSchema::Openmaptiles,
+            });
+            let basemap = request.schema.is_some() || omt_shared.max(shortbread_shared) > 0;
             let qml_schema = match schema {
                 StyleSchema::Openmaptiles => QmlSchema::OpenMapTiles,
                 StyleSchema::Shortbread => QmlSchema::Shortbread,
@@ -224,13 +314,30 @@ pub fn run_style(
                     "the sar layer is an OpenMapTiles layer; Shortbread has none".into(),
                 ));
             }
+            if request.sar && !basemap {
+                return Err(invalid(
+                    "the sar layer is drawn with the OpenMapTiles basemap, which the custom \
+                     schema has no layer of"
+                        .into(),
+                ));
+            }
             let sar = request.sar || (schema == StyleSchema::Openmaptiles && has("sar"));
             progress("style", "Writing the QGIS style", None);
+            let base_count = if basemap {
+                style_count(qml_schema, sar)
+            } else {
+                0
+            };
+            let mut sets: Vec<&[LayerStyle]> = blocks.iter().map(Vec::as_slice).collect();
+            sets.push(&overlays);
+            let (style, count) = qml_document(basemap.then_some((qml_schema, sar)), &sets);
             (
-                qml_style(qml_schema, sar),
+                style,
                 schema,
-                sar,
-                style_count(qml_schema, sar),
+                sar && basemap,
+                count,
+                basemap,
+                count - base_count,
             )
         }
     };
@@ -246,6 +353,8 @@ pub fn run_style(
             output: None,
             bytes,
             styles,
+            basemap,
+            block_styles: block_count,
             style: Some(style),
         });
     };
@@ -267,8 +376,57 @@ pub fn run_style(
         output: Some(output.clone()),
         bytes,
         styles,
+        basemap,
+        block_styles: block_count,
         style: None,
     })
+}
+
+/// The MapLibre style without the basemap's layers: its source, glyphs
+/// and sprite only, for the style blocks.
+fn blocks_only(style: &str) -> String {
+    let mut style: serde_json::Value = serde_json::from_str(style).expect("the style is JSON");
+    style["name"] = "Style blocks".into();
+    style["layers"] = serde_json::json!([]);
+    if let Some(metadata) = style.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+        metadata.retain(|key, _| !key.starts_with("mapbox:") && !key.starts_with("openmaptiles:"));
+    }
+    serde_json::to_string_pretty(&style).expect("a style serializes")
+}
+
+/// `style` with the MapLibre layers of the schema's style blocks, then the
+/// layer styles', after all of its own; and how many there are.
+fn with_blocks(
+    style: &str,
+    blocks: &[Vec<LayerStyle>],
+    overlays: &[LayerStyle],
+) -> (String, usize) {
+    if blocks.iter().all(Vec::is_empty) && overlays.is_empty() {
+        return (style.to_owned(), 0);
+    }
+    let mut style: serde_json::Value = serde_json::from_str(style).expect("the style is JSON");
+    let mut added = Vec::new();
+    for set in blocks {
+        added.extend(crate::style_blocks::maplibre_layers(
+            set,
+            "openmaptiles",
+            "",
+        ));
+    }
+    added.extend(crate::style_blocks::maplibre_layers(
+        overlays,
+        "openmaptiles",
+        "styles-",
+    ));
+    let count = added.len();
+    style["layers"]
+        .as_array_mut()
+        .expect("the style has layers")
+        .extend(added);
+    (
+        serde_json::to_string_pretty(&style).expect("a style serializes"),
+        count,
+    )
 }
 
 #[cfg(test)]

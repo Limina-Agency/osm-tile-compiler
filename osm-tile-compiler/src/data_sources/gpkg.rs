@@ -99,6 +99,16 @@ fn list_or_none(tables: &[String]) -> String {
     }
 }
 
+/// The feature tables of the GeoPackage at `path`, by name.
+pub(crate) fn tables(path: &Path) -> Result<Vec<String>, String> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    feature_tables(&db).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn feature_tables(db: &Connection) -> Result<Vec<String>, String> {
     let mut statement = db
         .prepare(

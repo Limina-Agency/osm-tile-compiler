@@ -121,6 +121,7 @@ mod serve;
 mod sources;
 pub mod stage_profile;
 mod style;
+mod style_blocks;
 mod style_pack;
 mod tile_geometry;
 mod tile_list;
