@@ -34,15 +34,18 @@ pub(super) struct Record {
 }
 
 /// The feature's attributes as records hold them, in key order, each with
-/// the zoom it starts at; `attrs` picks those of one zoom.
-fn feature_attrs(feature: &Feature) -> Vec<(u8, AttrKey, AttrValue)> {
-    feature
-        .attrs
-        .iter()
+/// the zoom it starts at; `attrs` picks those of one zoom. Takes the
+/// feature's attributes, so their strings move rather than copy.
+fn feature_attrs(
+    attrs: std::collections::BTreeMap<String, serde_json::Value>,
+    attr_minzoom: &std::collections::BTreeMap<String, u8>,
+) -> Vec<(u8, AttrKey, AttrValue)> {
+    attrs
+        .into_iter()
         .filter_map(|(k, v)| {
             let value = match v {
-                serde_json::Value::String(v) => AttrValue::String(v.clone()),
-                serde_json::Value::Bool(v) => AttrValue::Bool(*v),
+                serde_json::Value::String(v) => AttrValue::String(v),
+                serde_json::Value::Bool(v) => AttrValue::Bool(v),
                 serde_json::Value::Number(v) => {
                     if let Some(i) = v.as_i64() {
                         AttrValue::Int(i)
@@ -54,11 +57,15 @@ fn feature_attrs(feature: &Feature) -> Vec<(u8, AttrKey, AttrValue)> {
                 }
                 _ => return None,
             };
-            let min_zoom = feature.attr_minzoom.get(k).copied().unwrap_or(0);
+            let min_zoom = if attr_minzoom.is_empty() {
+                0
+            } else {
+                attr_minzoom.get(&k).copied().unwrap_or(0)
+            };
             // A known name is shared rather than copied for every record.
-            let key = match super::record_codec::ATTR_KEYS.binary_search(&k.as_str()) {
-                Ok(index) => Cow::Borrowed(super::record_codec::ATTR_KEYS[index]),
-                Err(_) => Cow::Owned(k.clone()),
+            let key = match super::record_codec::attr_key_index(&k) {
+                Some(index) => Cow::Borrowed(super::record_codec::ATTR_KEYS[index]),
+                None => Cow::Owned(k),
             };
             Some((min_zoom, key, value))
         })
@@ -1026,20 +1033,23 @@ pub(super) fn emit_with_record_sink(
     maxzoom: u8,
     sink: &mut impl FnMut(Record) -> Result<(), String>,
 ) -> Result<(), String> {
-    emit_records(feature, region, minzoom, maxzoom, &mut |record| {
+    emit_records(feature, region, minzoom, maxzoom, &mut |record, _| {
         sink(record.clone())
     })
 }
 
 /// Renders `feature` into one record per tile and zoom, handed to `sink` in
 /// order. The records of one zoom differ only in their tile and geometry:
-/// they share the layer, attributes and every other field.
+/// they share the layer, attributes and every other field. `sink` also gets
+/// the version of the record's attributes: records of one feature with the
+/// same version have the same attributes, so what depends only on them need
+/// be worked out once per version.
 pub(super) fn emit_records(
-    feature: Feature,
+    mut feature: Feature,
     region: &Region,
     minzoom: u8,
     maxzoom: u8,
-    sink: &mut impl FnMut(&Record) -> Result<(), String>,
+    sink: &mut impl FnMut(&Record, u32) -> Result<(), String>,
 ) -> Result<(), String> {
     let unit_geometry = std::cell::OnceCell::new();
     let unit_source = std::cell::OnceCell::new();
@@ -1048,6 +1058,14 @@ pub(super) fn emit_records(
     // looked up only then.
     let university_min_size = feature.min_size_source_geometry.is_some()
         && feature.attrs.contains_key("__university_min_size");
+    // Nothing below reads the attributes but `feature_attrs`, which takes them.
+    let mut source_attrs = Some(std::mem::take(&mut feature.attrs));
+    // A zoom whose attributes are those of the zoom before keeps its map: the
+    // attributes of a zoom are those starting at or below it, so the same
+    // count means the same ones. `_numpoints` differs by zoom, so a feature
+    // with it builds every zoom's map anew.
+    let mut previous_attrs: Option<(usize, AttrMap)> = None;
+    let mut attrs_version = 0u32;
     for z in feature.min_zoom.max(minzoom)..=feature.max_zoom.min(maxzoom) {
         let size = if z == maxzoom {
             feature.min_size_at_max_zoom
@@ -1188,10 +1206,25 @@ pub(super) fn emit_records(
         let maxy = ((bottom + slice_buffer).floor() as i32)
             .min(south_row)
             .min(max);
-        let mut attributes = attrs(all_attrs.get_or_init(|| feature_attrs(&feature)), z);
-        if attributes.contains_key("_numpoints") {
-            attributes.insert("_numpoints".into(), AttrValue::Int(num_points as i64));
-        }
+        let all = all_attrs.get_or_init(|| {
+            let attrs = source_attrs.take().unwrap_or_default();
+            let all = feature_attrs(attrs, &feature.attr_minzoom);
+            let numpoints = all.iter().any(|(_, key, _)| *key == "_numpoints");
+            (all, numpoints)
+        });
+        let (all, numpoints) = (&all.0, all.1);
+        let included = all.iter().filter(|(min_zoom, ..)| z >= *min_zoom).count();
+        let attributes = match previous_attrs.take() {
+            Some((count, attributes)) if !numpoints && count == included => attributes,
+            _ => {
+                attrs_version += 1;
+                let mut attributes = attrs(all, z);
+                if attributes.contains_key("_numpoints") {
+                    attributes.insert("_numpoints".into(), AttrValue::Int(num_points as i64));
+                }
+                attributes
+            }
+        };
         let grid_size = feature.grid_size;
         let grid_limit = feature
             .grid_limits_by_zoom
@@ -1332,10 +1365,11 @@ pub(super) fn emit_records(
                     let coord = TileCoord::new(z, x as u32, y as u32).map_err(|e| e.to_string())?;
                     record.tile_id = TileId::from(coord).value();
                     record.geometry = geometry;
-                    sink(&record)?;
+                    sink(&record, attrs_version)?;
                 }
             }
         }
+        previous_attrs = Some((included, std::mem::take(&mut record.attrs)));
     }
     Ok(())
 }

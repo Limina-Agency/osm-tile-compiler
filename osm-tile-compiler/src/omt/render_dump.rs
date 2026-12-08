@@ -405,11 +405,17 @@ mod render_replay {
         let mut h = Fnv(0xcbf2_9ce4_8422_2325);
         let mut records = 0u64;
         for (d, region) in dumped.iter().zip(&regions) {
-            render::emit_records(d.feature.clone(), region, d.minzoom, d.maxzoom, &mut |r| {
-                records += 1;
-                hash_record(&mut h, r);
-                Ok(())
-            })
+            render::emit_records(
+                d.feature.clone(),
+                region,
+                d.minzoom,
+                d.maxzoom,
+                &mut |r, _| {
+                    records += 1;
+                    hash_record(&mut h, r);
+                    Ok(())
+                },
+            )
             .unwrap();
         }
         println!(
@@ -423,7 +429,7 @@ mod render_replay {
             let mut sum = 0u64;
             let start = std::time::Instant::now();
             for ((d, region), feature) in dumped.iter().zip(&regions).zip(features) {
-                render::emit_records(feature, region, d.minzoom, d.maxzoom, &mut |r| {
+                render::emit_records(feature, region, d.minzoom, d.maxzoom, &mut |r, _| {
                     sum = sum.wrapping_add(r.tile_id);
                     Ok(())
                 })
