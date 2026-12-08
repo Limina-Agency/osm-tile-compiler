@@ -220,6 +220,23 @@ serves the archives as they are; `martin-config` writes its config and a style
 for each archive, and `apply --in-place` updates an archive while Martin
 serves it (experimental, see [docs/martin.md](docs/martin.md)).
 
+### QGIS
+
+QGIS opens an MBTiles archive as a vector tile layer. It reads a PMTiles
+archive from `serve`, through a Vector Tiles connection with the tile URL
+`serve` prints, `http://127.0.0.1:8080/tiles/<NAME>/{z}/{x}/{y}.mvt`, and
+the style URL `http://127.0.0.1:8080/styles/<NAME>.json`.
+`serve --mlt-as-mvt` serves MLT archives as MVT, which QGIS can read. For a
+style made for QGIS rather than imported from MapLibre, write a QML file and
+load it in the layer's Symbology:
+
+```sh
+osm-tile-compiler style berlin.mbtiles --format qml --output berlin.qml
+```
+
+See [docs/qgis.md](docs/qgis.md) for the steps, and for what QGIS's import
+of the MapLibre style leaves out.
+
 ### Shell completions
 
 ```sh
@@ -338,6 +355,13 @@ readers are pure Rust, so apps get them through the library, the C ABI
 (`dataLayers`) and Python (`data_layers`) too. See
 [docs/data-layers.md](docs/data-layers.md).
 
+`data-tiles` tiles the same layers into an archive of their own, without an
+OSM extract, as an overlay for any basemap:
+
+```sh
+osm-tile-compiler data-tiles --data "districts=bezirke.json,zoom=8-14" --output districts.pmtiles
+```
+
 ### Without the supplemental datasets
 
 `--omit-sources water_polygons,natural_earth,lake_centerlines` (or `all`)
@@ -435,6 +459,15 @@ Both read any PMTiles v3 archive. `verify` checks the layout (sections,
 directories, entry order, clustering, the header's counts) and decodes every
 tile, checking its MVT encoding and that its layers are declared in the
 metadata. Tiles over 1 MiB compressed produce a warning at compile time.
+
+To see where tiles are large, and which layers make them so,
+`tile-sizes` writes a GeoJSON grid of an archive's tiles. Each tile has its
+bytes, and each layer's features and bytes, so it can be drawn over the map
+in QGIS:
+
+```sh
+osm-tile-compiler tile-sizes berlin.pmtiles --output berlin-tiles.geojson --zoom 14
+```
 
 ## Cutting an area out of an archive
 

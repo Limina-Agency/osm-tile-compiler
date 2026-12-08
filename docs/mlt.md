@@ -50,6 +50,7 @@ tiles as MVT and fails.
 | MapLibre Native, iOS | 6.28.0 | reads MLT from 6.2, with the decoder issues below |
 | MapLibre Native, Node (`@maplibre/maplibre-gl-native`) | none yet | 6.4.1 draws the same map, with polygon edges 1 to 3 levels off (see below) |
 | Martin | 1.3 | serves MLT archives as they are |
+| QGIS | none yet | `serve --mlt-as-mvt` decodes each tile and serves it as MVT ([qgis.md](qgis.md)) |
 
 MapLibre Native bundles the C++ decoder of maplibre-tile-spec. Before
 maplibre-tile-spec#816 (February 2026) that decoder left polygon rings

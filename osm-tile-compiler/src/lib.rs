@@ -67,7 +67,10 @@
 //! ([`archive`]), and writes the MapLibre style for an archive
 //! ([`maplibre_style`]) or an offline pack of it with its fonts and icons
 //! ([`write_style_pack`]), and serves archives and a pack over HTTP for a
-//! preview ([`TileServer`]).
+//! preview ([`TileServer`]). It also tiles data layers without an OSM
+//! extract ([`run_compile_data_layers`]), writes a QGIS style or the
+//! MapLibre one to a file ([`run_style`]) and a GeoJSON grid of an
+//! archive's tile sizes ([`run_tile_size_grid`]).
 
 /// The message a panic was raised with, for errors that report a caught
 /// panic. Shared with the binary.

@@ -24,6 +24,9 @@ they don't know. Note every bump in `CHANGELOG.md`.
 | Data layer configuration | The JSON form of `DataLayer` and `DataInput` that `--data-layers`, the C ABI's and worker's `dataLayers` and Python's `data_layers` take (`docs/data-layers.md`), and the `data_layers` list in the metadata of an archive that has data layers (`id`, `file`, `format`, `features`) | none yet: fields are only added, and unknown ones are refused | `DataLayer`, `DataInput` (`src/data_sources/mod.rs`) | `src/data_sources/tests.rs`, `tests/data_layers.rs` |
 | Delta archives (experimental) | The files `diff` writes and `apply` reads: the magic `OTCDELTA`, a `u32` version, a JSON manifest whose `format` is `osm-tile-compiler-delta`, then copy, literal and tile patch operations, then (version 2) a footer of ed25519 signatures ending in the magic `OTCSIGNS` (`src/archive/delta.rs`, `src/archive/tile_patch.rs`). Version 1 deltas, which have no footer, still apply, as unsigned deltas | 2 | `DELTA_FORMAT`, `DELTA_VERSION` | `tests/formats.rs` |
 | Signature files | `<FILE>.sig` beside a signed archive or other file: JSON whose `format` is `osm-tile-compiler-signature`, with the file's `bytes` and `sha256` and its ed25519 `signatures` (`src/archive/signing.rs`). Signing keys are 64 hex digits, a secret key's seed or a public key | 1 | `SIGNATURE_FORMAT`, `SIGNATURE_VERSION` | `tests/formats.rs` |
+| Data tile archives | The metadata of an archive `data-tiles` writes: `type` `overlay`, `vector_layers` with their fields typed, `data_layers` as above, and `generator` | none: the PMTiles and MBTiles metadata conventions | | `tests/data_tiles.rs` |
+| Tile size grids | `tile-sizes --output`: a GeoJSON FeatureCollection with one polygon per tile, in WGS84, and the properties `z`, `x`, `y`, `tile`, `bytes`, `raw_bytes`, `features`, `layers`, then `<LAYER>_features` and `<LAYER>_bytes` for each layer of the metadata, in that order (`src/tile_sizes.rs`) | none: GeoJSON (RFC 7946); columns are only added | | `tests/tile_sizes.rs` |
+| QGIS styles | `style --format qml`: a QGIS layer style (QML) with `styleCategories="Symbology\|Labeling"`, a basic vector tile renderer and labeling, for OpenMapTiles (with `sar`) or Shortbread (`src/qml_style.rs`, [qgis.md](qgis.md)) | none: QGIS's format, written as QGIS 3.40 does | | `src/qml_style.rs`, `tests/cli.rs` |
 | Tile lists | `update --changed-tiles` and `diff --changed-tiles`: one `z/x/y` per line, rows counted from the north, as osm2pgsql's expire lists are written (`src/tile_list.rs`) | none: the format is osm2pgsql's | | `src/tile_list.rs` |
 | Merge caches (experimental) | `<NAME>.merge-cache` beside an archive compiled with `--merge-cache`: the magic `OTCMRGC1` (its version), the build's code fingerprint, the gzip level, the archive's length and header, then a zstd stream of tile entries (`src/omt/merge_cache.rs`). An index from another build is ignored with a warning, so the fingerprint stands in for a version | `OTCMRGC1` | `MAGIC`, `FINGERPRINT` (`src/omt/merge_cache.rs`) | `tests/cli.rs` |
 | Supplemental caches | `<sources>/.extracted/<archive>/.complete` and `<database>.geometry-counts`, each led by a stamp `v<version> <size> <mtime-ns>` | 1 | `CACHE_VERSION` (`src/omt/supplements.rs`) | its unit test |
@@ -37,8 +40,8 @@ field therefore needs a worker that knows it, which holds when they ship
 together. The protocol version guards the stdout events and the meaning of
 existing fields.
 
-The command line's `--json` output (`compile`, `inspect`, `verify`) carries
-no version. It follows the crate's semantic versioning.
+The command line's `--json` output (`compile`, `inspect`, `verify`,
+`data-tiles`, `tile-sizes`, `style`) carries no version. It follows the crate's semantic versioning.
 
 Scratch directories (`.osm-tile-compiler-scratch`) are removed after every
 compile, so they carry no version.
