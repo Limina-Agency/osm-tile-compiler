@@ -39,7 +39,16 @@ use std::sync::{Arc, Mutex};
 const CHUNK_BYTES: usize = 64 * 1024 * 1024;
 pub(super) const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TILE_BYTES: usize = 256 * 1024 * 1024;
-pub(super) const MERGE_FAN_IN: usize = 128;
+/// The most runs one merge reads at once: the final merge, or a group of an
+/// intermediate pass. Each run holds `BLOCKS_AHEAD` decoded blocks and the
+/// one being merged, about 0.2 MiB, so 256 runs take about 50 MiB. More
+/// runs than this cost an intermediate pass on one thread per group, which
+/// rewrites the smallest runs first (37 s on Europe in 64 shards).
+pub(super) const MERGE_FAN_IN: usize = 256;
+/// The run count the sort buffers are sized for (`SortBudget`): half the
+/// merge's fan-in, so that a compile whose spill exceeds its estimate (a
+/// sharded compile sizes from one shard) still ends within one merge.
+const PLANNED_RUNS: usize = 128;
 /// Blocks of each run the final merge's decoders keep decoded ahead of the
 /// merge, counting one being decoded.
 const BLOCKS_AHEAD: usize = 2;
@@ -660,15 +669,15 @@ const MAX_FRAME_BUDGET: usize = 2 << 30;
 // buffers until they have spilled this many runs between them. Below it the
 // final merge takes every run in one pass, so larger buffers would only add
 // memory; above it the compile is headed for more runs than one merge takes.
-const GROW_AFTER_RUNS: usize = MERGE_FAN_IN / 2;
+const GROW_AFTER_RUNS: usize = PLANNED_RUNS / 2;
 // With an estimate, the workers aim for this many runs in all, leaving the
 // rest of the final merge's fan-in for each worker's last, partial run and for
 // an estimate that falls short.
-const TARGET_RUNS: usize = MERGE_FAN_IN * 3 / 4;
+const TARGET_RUNS: usize = PLANNED_RUNS * 3 / 4;
 // With an estimate, buffers keep the floor until this many runs, so that a
 // compile whose estimate is far too large (a small area of a large extract)
 // spills a few runs before any buffer grows.
-const PLAN_AFTER_RUNS: usize = MERGE_FAN_IN / 8;
+const PLAN_AFTER_RUNS: usize = PLANNED_RUNS / 8;
 
 /// How large the workers' sort buffers may grow.
 ///
@@ -1387,14 +1396,19 @@ impl Store {
             threads,
             threads.saturating_mul(TILE_WINDOW_PER_THREAD),
             CHUNK_BYTES,
+            PENDING_OUTPUT_BYTES,
+            &|(_, tile, _): &(u64, Option<EncodedTile>, Option<TileEntry>)| {
+                tile.as_ref().map_or(0, |tile| tile.bytes.len())
+            },
             || {
                 (
                     EncodeTimings::new(),
                     crate::profiling::Accumulator::new("omt_encode_tile_inclusive"),
                     None::<File>,
+                    EncoderScratch::default(),
                 )
             },
-            |(timings, inclusive, old_file), job: TileJob| {
+            |(timings, inclusive, old_file, scratch), job: TileJob| {
                 let id = job.id;
                 let reuse = old_archive.as_deref().map(|path| (path, old_file));
                 crate::stage_profile::time(crate::stage_profile::Counter::EncodeTile, || {
@@ -1405,6 +1419,7 @@ impl Store {
                             reuse,
                             counters,
                             timings,
+                            scratch,
                             // Unzipped again as written: store, don't compress.
                             match options.tile_compression {
                                 crate::TileCompression::None => 0,
@@ -1622,7 +1637,14 @@ fn merge_groups(
 
 // Tiles in flight (dispatched but not yet written) are capped at this many per
 // encoder thread, so a slow tile blocks writing but not dispatch of later ones.
-const TILE_WINDOW_PER_THREAD: usize = 8;
+// On a coast, a heavy tile among thousands of cheap sea tiles used to stop
+// dispatch within milliseconds at 8 per thread, leaving the other encoders
+// idle: an area of the Baltic and its coasts spent 27% less time in the stage
+// at 256 than at 8, with the encoders 3.6 rather than 2.8 of 4 cores busy.
+const TILE_WINDOW_PER_THREAD: usize = 256;
+// Encoded tiles waiting for an earlier one before they are written are held
+// to this many bytes, whatever the window allows.
+const PENDING_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 
 // The byte budget counts serialized input bytes, not heap/RSS. A single
 // oversized tile still runs, alone: the merge loop holds at most one more tile
@@ -1659,20 +1681,25 @@ struct Stream<'a, J, R, W> {
     done: crossbeam_channel::Receiver<Done<R>>,
     failed: &'a AtomicBool,
     write: W,
-    pending: BTreeMap<usize, Result<R, String>>,
+    pending: BTreeMap<usize, (Result<R, String>, usize)>,
     sent: usize,
     written: usize,
     queued_bytes: usize,
     window: usize,
     byte_budget: usize,
+    /// The weight `weigh` gives the results in `pending`, and their limit.
+    pending_bytes: usize,
+    output_budget: usize,
+    weigh: &'a dyn Fn(&R) -> usize,
 }
 impl<J, R, W: FnMut(R) -> Result<(), String>> Stream<'_, J, R, W> {
     /// Queues a job of `bytes` input bytes, first writing finished tiles while
-    /// the window or byte budget is full. A job larger than the budget is
-    /// queued only when nothing else is.
+    /// the window, the byte budget or the output budget is full. A job larger
+    /// than the budget is queued only when nothing else is.
     fn send(&mut self, job: J, bytes: usize) -> Result<(), String> {
         while self.sent - self.written >= self.window
             || (self.queued_bytes > 0 && self.queued_bytes.saturating_add(bytes) > self.byte_budget)
+            || self.pending_bytes > self.output_budget
         {
             self.receive()?;
         }
@@ -1702,8 +1729,11 @@ impl<J, R, W: FnMut(R) -> Result<(), String>> Stream<'_, J, R, W> {
     }
     fn accept(&mut self, (index, bytes, result): Done<R>) -> Result<(), String> {
         self.queued_bytes -= bytes;
-        self.pending.insert(index, result);
-        while let Some(result) = self.pending.remove(&self.written) {
+        let weight = result.as_ref().map_or(0, self.weigh);
+        self.pending_bytes += weight;
+        self.pending.insert(index, (result, weight));
+        while let Some((result, weight)) = self.pending.remove(&self.written) {
+            self.pending_bytes -= weight;
             if let Err(error) = result.and_then(&mut self.write) {
                 return Err(self.stop(error));
             }
@@ -1719,15 +1749,20 @@ impl<J, R, W: FnMut(R) -> Result<(), String>> Stream<'_, J, R, W> {
 
 /// Runs `produce` on this thread to feed jobs to `threads` encoder threads and
 /// passes each result to `write` strictly in the order the jobs were sent. At
-/// most `window` jobs are in flight and, unless one job alone exceeds it,
-/// `byte_budget` input bytes are queued. Each encoder owns the state `init`
+/// most `window` jobs are in flight; unless one job alone exceeds it,
+/// `byte_budget` input bytes are queued; and dispatch waits while finished
+/// results waiting on an earlier one weigh more than `output_budget` by
+/// `weigh`. Each encoder owns the state `init`
 /// builds. `produce` must return any error `Stream::send` gives it. The first
 /// error in job order wins, with `produce`'s own error after all queued jobs.
 /// A panicking encoder counts as a failed job, so nothing waits forever.
+#[allow(clippy::too_many_arguments)]
 fn encode_ordered<J: Send, R: Send, S, W: FnMut(R) -> Result<(), String>>(
     threads: usize,
     window: usize,
     byte_budget: usize,
+    output_budget: usize,
+    weigh: &dyn Fn(&R) -> usize,
     init: impl Fn() -> S + Sync,
     encode: impl Fn(&mut S, J) -> Result<R, String> + Sync,
     write: W,
@@ -1772,6 +1807,9 @@ fn encode_ordered<J: Send, R: Send, S, W: FnMut(R) -> Result<(), String>>(
             queued_bytes: 0,
             window: window.max(1),
             byte_budget,
+            pending_bytes: 0,
+            output_budget,
+            weigh,
         };
         let produced = produce(&mut stream);
         if failed.load(AtomicOrdering::Relaxed) {
@@ -2237,14 +2275,14 @@ fn finish_tile(
     tile: Vec<u8>,
     sizes: Vec<(String, u64)>,
     timings: &mut EncodeTimings,
-    gzip_level: u32,
+    gzip: &mut TileGzip,
 ) -> Result<Option<EncodedTile>, String> {
     if sizes.is_empty() {
         return Ok(None);
     }
     let bytes = timings
         .protobuf_gzip
-        .measure(|| gzip(&tile, gzip_level))
+        .measure(|| gzip.gzip(&tile))
         .map_err(|e| format!("Failed to gzip a tile: {e}"))?;
     Ok(Some(EncodedTile {
         bytes,
@@ -2262,6 +2300,7 @@ fn encode_job(
     reuse: Option<(&Path, &mut Option<File>)>,
     counters: Option<&merge_cache::Counters>,
     timings: &mut EncodeTimings,
+    scratch: &mut EncoderScratch,
     gzip_level: u32,
     tile_format: TileFormat,
     omt_rules: bool,
@@ -2269,6 +2308,23 @@ fn encode_job(
     control: &Control,
 ) -> Result<(Option<EncodedTile>, Option<TileEntry>), String> {
     let id = job.id;
+    // A small tile whose records match one this thread encoded recently, but
+    // for the tile id, gets that tile's bytes: nothing the encoding reads
+    // depends on the tile id (zoom is part of each record's payload). Open
+    // sea and land far from any feature repeat the same few tiles millions
+    // of times on a continent. Not with a merge cache, whose entries need
+    // the per-layer work.
+    let memo_key = (!hashing
+        && reuse.is_none()
+        && job.old.is_none()
+        && job.records.iter().all(|record| record.key.tile_id == id))
+    .then(|| TileMemo::key(&job.records))
+    .flatten();
+    if let Some(key) = &memo_key
+        && let Some(tile) = scratch.memo.get(key)
+    {
+        return Ok((tile, None));
+    }
     // Records arrive sorted by layer, so each layer is one run of them.
     let mut groups: Vec<(Layer, Vec<EncodedRecord>)> = Vec::new();
     for record in job.records {
@@ -2395,7 +2451,10 @@ fn encode_job(
             sizes.push((name.to_string(), size as u64));
         }
     }
-    let tile = finish_tile(tile, sizes, timings, gzip_level)?;
+    let tile = finish_tile(tile, sizes, timings, scratch.gzip(gzip_level))?;
+    if let Some(key) = memo_key {
+        scratch.memo.insert(key, &tile);
+    }
     let entry = hashing.then(|| TileEntry {
         tile_id: id,
         stored: tile.as_ref().map_or(0, |tile| tile.bytes.len() as u32),
@@ -2425,6 +2484,7 @@ fn encode_layer(name: &str, records: &[Record]) -> fast_mvt::MvtResult<MvtLayerB
     Ok(layer)
 }
 
+#[cfg(test)]
 fn gzip(bytes: &[u8], level: u32) -> std::io::Result<Vec<u8>> {
     let mut encoder = flate2::write::GzEncoder::new(
         Vec::with_capacity(bytes.len() / 2),
@@ -2432,6 +2492,147 @@ fn gzip(bytes: &[u8], level: u32) -> std::io::Result<Vec<u8>> {
     );
     encoder.write_all(bytes)?;
     encoder.finish()
+}
+
+/// An encoder thread's state that outlives a tile: its gzip compressor and
+/// its recently encoded small tiles.
+#[derive(Default)]
+struct EncoderScratch {
+    gzip: Option<TileGzip>,
+    memo: TileMemo,
+}
+impl EncoderScratch {
+    fn gzip(&mut self, level: u32) -> &mut TileGzip {
+        if self.gzip.as_ref().is_none_or(|gzip| gzip.level != level) {
+            self.gzip = Some(TileGzip::new(level));
+        }
+        self.gzip.as_mut().expect("set above")
+    }
+}
+
+/// Gzips tiles byte for byte as a new `flate2::write::GzEncoder` per tile
+/// would, but with one deflate state, reset between tiles, instead of
+/// allocating and clearing a new one (about 300 KiB) for each: that is half
+/// the cost of a small tile's gzip. The deflate stream gets its input in the
+/// same calls as `GzEncoder` gives it, and the header and trailer are the
+/// ones `GzEncoder` writes.
+struct TileGzip {
+    level: u32,
+    header: Vec<u8>,
+    /// Holds an empty vector between tiles.
+    deflate: flate2::write::DeflateEncoder<Vec<u8>>,
+}
+impl TileGzip {
+    const HEADER_BYTES: usize = 10;
+
+    fn new(level: u32) -> Self {
+        let compression = flate2::Compression::new(level);
+        // The header of an empty stream, as `GzEncoder` writes it.
+        let mut empty = flate2::write::GzEncoder::new(Vec::new(), compression)
+            .finish()
+            .unwrap_or_default();
+        empty.truncate(Self::HEADER_BYTES);
+        Self {
+            level,
+            header: empty,
+            deflate: flate2::write::DeflateEncoder::new(Vec::new(), compression),
+        }
+    }
+
+    fn gzip(&mut self, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+        if self.header.len() != Self::HEADER_BYTES {
+            return Err(std::io::Error::other("gzip header unavailable"));
+        }
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        out.extend_from_slice(&self.header);
+        *self.deflate.get_mut() = out;
+        // `reset` finishes the stream into `out`, then resets the state.
+        let deflated = self
+            .deflate
+            .write_all(bytes)
+            .and_then(|()| self.deflate.reset(Vec::new()));
+        let mut out = match deflated {
+            Ok(out) => out,
+            Err(error) => {
+                // The state is unknown after a failure: start a new one.
+                *self = Self::new(self.level);
+                return Err(error);
+            }
+        };
+        let mut crc = flate2::Crc::new();
+        crc.update(bytes);
+        out.extend_from_slice(&crc.sum().to_le_bytes());
+        out.extend_from_slice(&crc.amount().to_le_bytes());
+        Ok(out)
+    }
+}
+
+/// An encoder thread's recently encoded small tiles, by their records but
+/// for the tile id and insertion sequence (see `encode_job`). Keys are the
+/// records' bytes themselves, compared whole, so a hit can't be a
+/// collision.
+#[derive(Default)]
+struct TileMemo {
+    tiles: FxHashMap<Box<[u8]>, Option<MemoTile>>,
+}
+#[derive(Clone)]
+struct MemoTile {
+    bytes: Arc<[u8]>,
+    layers: Arc<[(String, u64)]>,
+}
+impl TileMemo {
+    /// Tiles whose records take more payload bytes than this aren't kept:
+    /// repeated tiles are the near-empty ones, and a larger key costs more
+    /// to build and compare than it is likely to save.
+    const MAX_PAYLOAD_BYTES: usize = 1024;
+    /// At most this many tiles are kept; the memo starts over when full.
+    const MAX_TILES: usize = 4096;
+
+    /// The memo key of a tile's records, or `None` when they are too large.
+    fn key(records: &[EncodedRecord]) -> Option<Box<[u8]>> {
+        let mut payload = 0usize;
+        for record in records {
+            payload += record.payload.len();
+            if payload > Self::MAX_PAYLOAD_BYTES {
+                return None;
+            }
+        }
+        let mut key = Vec::with_capacity(payload + records.len() * 48);
+        for record in records {
+            let name = record.key.layer.name();
+            key.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            key.extend_from_slice(name.as_bytes());
+            key.extend_from_slice(&record.key.sort_key.to_le_bytes());
+            key.extend_from_slice(&record.key.id.to_le_bytes());
+            for part in record.payload.parts() {
+                key.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                key.extend_from_slice(part);
+            }
+        }
+        Some(key.into_boxed_slice())
+    }
+
+    /// The tile encoded from records with this key, if kept; `Some(None)`
+    /// for one that encoded to no tile.
+    fn get(&self, key: &[u8]) -> Option<Option<EncodedTile>> {
+        self.tiles.get(key).map(|tile| {
+            tile.as_ref().map(|tile| EncodedTile {
+                bytes: tile.bytes.to_vec(),
+                layers: tile.layers.to_vec(),
+            })
+        })
+    }
+
+    fn insert(&mut self, key: Box<[u8]>, tile: &Option<EncodedTile>) {
+        if self.tiles.len() >= Self::MAX_TILES {
+            self.tiles.clear();
+        }
+        let tile = tile.as_ref().map(|tile| MemoTile {
+            bytes: tile.bytes.as_slice().into(),
+            layers: tile.layers.as_slice().into(),
+        });
+        self.tiles.insert(key, tile);
+    }
 }
 
 fn point_density(records: Vec<Record>) -> Vec<Record> {
@@ -5563,6 +5764,8 @@ mod tests {
             threads,
             window,
             byte_budget,
+            usize::MAX,
+            &|_| 0,
             || (),
             run_job,
             |index| {
@@ -5597,6 +5800,8 @@ mod tests {
             4,
             3,
             usize::MAX,
+            usize::MAX,
+            &|_| 0,
             || (),
             |_, index: usize| {
                 started.fetch_add(1, AtomicOrdering::SeqCst);
@@ -5616,6 +5821,42 @@ mod tests {
         assert_eq!(started.load(AtomicOrdering::SeqCst), 8);
     }
     #[test]
+    fn encoder_holds_dispatch_while_waiting_results_exceed_the_output_budget() {
+        use std::sync::atomic::AtomicUsize;
+        let started = AtomicUsize::new(0);
+        let started_when_straggler_ends = AtomicUsize::new(0);
+        encode_ordered(
+            4,
+            100,
+            usize::MAX,
+            10,
+            &|weight: &usize| *weight,
+            || (),
+            |_, index: usize| {
+                started.fetch_add(1, AtomicOrdering::SeqCst);
+                if index == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    started_when_straggler_ends
+                        .store(started.load(AtomicOrdering::SeqCst), AtomicOrdering::SeqCst);
+                }
+                Ok(4)
+            },
+            |_| Ok(()),
+            |stream| {
+                (0..8).try_for_each(|index| {
+                    // Each job's result is in before the next is sent.
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    stream.send(index, 1)
+                })
+            },
+        )
+        .unwrap();
+        // Jobs 1 to 4 finished behind job 0, 16 bytes waiting: past the
+        // budget of 10, job 5 waited for job 0, though the window had room.
+        assert_eq!(started_when_straggler_ends.load(AtomicOrdering::SeqCst), 5);
+        assert_eq!(started.load(AtomicOrdering::SeqCst), 8);
+    }
+    #[test]
     fn encoder_runs_an_oversized_job_alone_but_overlaps_small_ones() {
         let events = Mutex::new(vec![]);
         let run = |first_bytes: usize| {
@@ -5624,6 +5865,8 @@ mod tests {
                 2,
                 8,
                 10,
+                usize::MAX,
+                &|_| 0,
                 || (),
                 |_, index: usize| {
                     events.lock().unwrap().push(format!("start {index}"));
@@ -5791,6 +6034,90 @@ mod tests {
             feature: 0,
             record: 0,
         }
+    }
+    #[test]
+    fn tile_gzip_matches_a_new_gzip_encoder_per_tile() {
+        let mut state = 7u64;
+        let mut noise = |len: usize| {
+            (0..len)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (state >> 59) as u8
+                })
+                .collect::<Vec<u8>>()
+        };
+        // Sizes on both sides of flate2's 32 KiB write buffer.
+        let inputs = [
+            vec![1u8],
+            b"layer".repeat(30),
+            noise(40_000),
+            noise(300_000),
+            (0..100_000u32)
+                .flat_map(|i| (i % 300).to_le_bytes())
+                .collect(),
+        ];
+        for level in [0, 1, 6, 9] {
+            let mut gzip_state = TileGzip::new(level);
+            // Twice through, so that every input also follows a reset.
+            for bytes in inputs.iter().chain(&inputs) {
+                assert_eq!(gzip_state.gzip(bytes).unwrap(), gzip(bytes, level).unwrap());
+            }
+        }
+    }
+    #[test]
+    fn repeated_tiles_but_for_their_id_are_encoded_once_with_the_same_bytes() {
+        let encoded = |tile_id: u64, source: u64, x: i32| {
+            let mut r = polygon_record("water", 14, 0, x);
+            r.tile_id = tile_id;
+            let mut other = polygon_record("landcover", 14, 3, x + 1);
+            other.tile_id = tile_id;
+            vec![
+                EncodedRecord::encode(&other, seq(source)).unwrap(),
+                EncodedRecord::encode(&r, seq(source + 1)).unwrap(),
+            ]
+        };
+        let key = |records: &[EncodedRecord]| TileMemo::key(records).unwrap();
+        // Tile ids and insertion sequences don't count; contents do.
+        assert_eq!(key(&encoded(5, 1, 0)), key(&encoded(900, 40, 0)));
+        assert_ne!(key(&encoded(5, 1, 0)), key(&encoded(5, 1, 2)));
+        // Large tiles aren't kept.
+        let mut big = polygon_record("water", 14, 0, 0);
+        if let TileGeometry::Polygon(groups) = &mut big.geometry {
+            groups[0].exterior = (0..600).map(|i| TilePoint::new(i, i * i % 4096)).collect();
+        }
+        assert!(TileMemo::key(&[EncodedRecord::encode(&big, seq(0)).unwrap()]).is_none());
+        let encode = |scratch: &mut EncoderScratch, tile_id: u64| {
+            let job = TileJob {
+                id: tile_id,
+                records: encoded(tile_id, tile_id, 0),
+                old: None,
+            };
+            let (tile, _) = encode_job(
+                job,
+                false,
+                None,
+                None,
+                &mut EncodeTimings::new(),
+                scratch,
+                6,
+                TileFormat::Mvt,
+                true,
+                14,
+                &Control::detached(),
+            )
+            .unwrap();
+            let tile = tile.unwrap();
+            (tile.bytes, tile.layers)
+        };
+        let fresh = encode(&mut EncoderScratch::default(), 77);
+        let mut scratch = EncoderScratch::default();
+        assert_eq!(encode(&mut scratch, 5), fresh);
+        assert_eq!(scratch.memo.tiles.len(), 1);
+        // The second tile comes from the memo, byte for byte.
+        assert_eq!(encode(&mut scratch, 6), fresh);
+        assert_eq!(scratch.memo.tiles.len(), 1);
     }
     /// Sorts records into one run owned by `store`; the position in `records`
     /// plus `first` is the insertion sequence.
