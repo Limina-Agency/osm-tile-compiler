@@ -745,6 +745,15 @@ result = otc.compile(pbf, output, sources_dir, temp_dir, max_zoom=12,
 otc.verify(result["archive"])
 ```
 
+### From QGIS
+
+[`qgis/`](qgis/README.md) holds a QGIS plugin (QGIS 3.40 to 4.x, pure Python,
+GPL 2.0 or later): Processing tools for every job kind, a dock panel that
+compiles an area and opens the basemap styled, shares archives with phones
+and shows PMTiles through `serve`, and an offline place search in the
+locator bar. It drives the command line tool you install, through the
+worker envelope, or the Python wheel, and never downloads programs.
+
 ## Performance
 
 Times depend on the setup. The comparison above is the benchmark harness on

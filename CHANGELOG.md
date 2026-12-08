@@ -52,6 +52,17 @@
   (`run_osm_tag_census`).
 - `vector_out` writes vector layers as a GeoPackage or GeoJSON file, with
   no partial file left on an error or a cancel.
+- A QGIS plugin in `qgis/` (QGIS 3.40 to 4.x, pure Python, GPL-2.0-or-later):
+  an "OSM Tile Compiler" Processing provider with a tool per job kind
+  (compile a basemap, with project layers as data layers; download datasets;
+  inspect, verify, cut and tile-size archives; export for devices; extract
+  OSM layers, tag census, update, what changed, merge, clip and describe
+  extracts), a dock panel to compile an area and open it, share archives with
+  phones and show PMTiles through `serve`, and an offline place search in the
+  locator bar. It runs the installed command line tool through the worker
+  envelope (falling back to the commands of 0.6), or the Python wheel, hides
+  or disables tools whose kind `capabilities` lacks, and never downloads
+  programs. `qgis/build_plugin.py` builds the plugin zip.
 
 ## 0.6.0 (2026-12-02)
 
