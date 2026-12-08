@@ -104,12 +104,16 @@ fn a_compile_is_polled_to_its_result() {
             assert_eq!(poll["overall"], 1.0);
             break;
         }
+        // The job can end between the poll and this call; then the result
+        // is there, and the next poll shows the end.
         let mut out = null_mut();
-        assert_eq!(
-            unsafe { otc_job_result(job, &mut out) },
-            OTC_ERROR_NOT_FINISHED
-        );
-        assert!(out.is_null());
+        match unsafe { otc_job_result(job, &mut out) } {
+            OTC_OK => assert_eq!(take(out)["ok"], true),
+            status => {
+                assert_eq!(status, OTC_ERROR_NOT_FINISHED);
+                assert!(out.is_null());
+            }
+        }
         unsafe { otc_job_wait(job, 5) };
     }
     assert_eq!(unsafe { otc_job_state(job) }, 1);
