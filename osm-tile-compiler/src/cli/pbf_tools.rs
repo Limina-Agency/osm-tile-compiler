@@ -117,8 +117,7 @@ pub(super) fn parse_pbf_clip(args: &[OsString]) -> Result<Command, String> {
             "--help" | "-h" => return Ok(Command::Help),
             "--output" | "-o" => output = Some(PathBuf::from(value(&mut args, &flag)?)),
             "--bounds" => {
-                let b = parse_bounds(&mut args, &flag)?;
-                bounds = Some([b.west, b.south, b.east, b.north]);
+                bounds = Some(parse_bounds(&mut args, &flag)?);
             }
             "--polygon" => polygon = Some(PathBuf::from(value(&mut args, &flag)?)),
             "--filter" => filters.push(value(&mut args, &flag)?.to_string_lossy().into_owned()),
@@ -182,8 +181,7 @@ pub(super) fn parse_changed_area(args: &[OsString]) -> Result<Command, String> {
             "--until" => request.until = Some(number(value(&mut args, &flag)?, &flag)?),
             "--max-diffs" => request.max_diffs = Some(number(value(&mut args, &flag)?, &flag)?),
             "--bounds" => {
-                let b = parse_bounds(&mut args, &flag)?;
-                request.bounds = Some([b.west, b.south, b.east, b.north]);
+                request.bounds = Some(parse_bounds(&mut args, &flag)?);
             }
             "--no-clip" => request.no_clip = true,
             "--tiles" => request.tiles = Some(PathBuf::from(value(&mut args, &flag)?)),

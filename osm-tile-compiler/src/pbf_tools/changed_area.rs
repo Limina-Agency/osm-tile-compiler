@@ -40,10 +40,10 @@ pub struct ChangedAreaRequest {
     /// [default: 2000]
     #[serde(default)]
     pub max_diffs: Option<u64>,
-    /// Keep the changes in this box, west, south, east, north in degrees
-    /// [default: the input's header box].
+    /// Keep the changes in this box (`{"north", "south", "east", "west"}`,
+    /// degrees) [default: the input's header box].
     #[serde(default)]
-    pub bounds: Option<[f64; 4]>,
+    pub bounds: Option<CompileBounds>,
     /// Keep every change: for diffs already cut to the input's region.
     #[serde(default)]
     pub no_clip: bool,
@@ -181,7 +181,15 @@ pub fn run_changed_area(
                 "bounds and noClip cannot be combined".into(),
             ));
         }
-        (Some([west, south, east, north]), false) => {
+        (
+            Some(CompileBounds {
+                north,
+                south,
+                east,
+                west,
+            }),
+            false,
+        ) => {
             if !(south < north && west != east) {
                 return Err(CompileError::InvalidRequest(format!(
                     "bounds {west} {south} {east} {north} are not west, south, east, north"

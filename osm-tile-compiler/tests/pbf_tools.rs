@@ -31,7 +31,7 @@ fn never() -> bool {
 fn clip(dir: &Path, name: &str, bounds: [f64; 4], filters: &[&str]) -> PathBuf {
     let output = dir.join(name);
     let mut request = PbfClipRequest::new(monaco_pbf(), &output);
-    request.bounds = Some(bounds);
+    request.bounds = Some(wsen(bounds));
     request.filters = filters.iter().map(|f| f.to_string()).collect();
     request.threads = Some(2);
     run_pbf_clip(&request, &mut quiet, &never).unwrap();
@@ -241,7 +241,7 @@ fn a_cancelled_clip_leaves_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let output = dir.path().join("cancelled.osm.pbf");
     let mut request = PbfClipRequest::new(monaco_pbf(), &output);
-    request.bounds = Some(BOTH);
+    request.bounds = Some(wsen(BOTH));
     let error = run_pbf_clip(&request, &mut quiet, &|| true).unwrap_err();
     assert_eq!(error, CompileError::Cancelled);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -253,7 +253,7 @@ fn outputs_are_replaced_only_when_asked() {
     let output = dir.path().join("out.osm.pbf");
     std::fs::write(&output, b"old").unwrap();
     let mut request = PbfClipRequest::new(monaco_pbf(), &output);
-    request.bounds = Some(WEST);
+    request.bounds = Some(wsen(WEST));
     let error = run_pbf_clip(&request, &mut quiet, &never).unwrap_err();
     assert_eq!(error.kind(), "invalid_request");
     assert_eq!(std::fs::read(&output).unwrap(), b"old");
@@ -424,4 +424,9 @@ fn requests_read_from_json() {
         serde_json::from_value::<PbfInfoRequest>(serde_json::json!({"input": "a", "bogus": 1}))
             .is_err()
     );
+}
+
+/// A west, south, east, north box as the requests take it.
+fn wsen([west, south, east, north]: [f64; 4]) -> osm_tile_compiler::CompileBounds {
+    osm_tile_compiler::CompileBounds::new(north, south, east, west)
 }

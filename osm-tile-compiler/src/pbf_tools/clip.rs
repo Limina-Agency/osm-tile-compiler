@@ -4,8 +4,7 @@
 //! and `osmium tags-filter` write them.
 
 use super::{PendingOutput, ingest_error, run_job};
-use crate::TagFilters;
-use crate::{CompileArea, CompileError};
+use crate::{CompileArea, CompileBounds, CompileError, TagFilters};
 use osm_pbf_ingest::blob_index::PbfHeaderBounds;
 use osm_pbf_ingest::extract::{ExtractOptions, References, Region, extract_pbf};
 use serde::{Deserialize, Serialize};
@@ -45,10 +44,11 @@ impl PbfReferences {
 pub struct PbfClipRequest {
     pub input: PathBuf,
     pub output: PathBuf,
-    /// West, south, east, north in degrees; `west > east` crosses the
-    /// antimeridian.
+    /// The box to keep, as the C ABI's other requests give it
+    /// (`{"north", "south", "east", "west"}`, degrees); `west > east`
+    /// crosses the antimeridian.
     #[serde(default)]
-    pub bounds: Option<[f64; 4]>,
+    pub bounds: Option<CompileBounds>,
     /// A GeoJSON or Osmosis `.poly` polygon, as `compile --polygon` reads.
     #[serde(default)]
     pub polygon: Option<PathBuf>,
@@ -127,7 +127,7 @@ pub fn run_pbf_clip(
                 "give bounds or a polygon, not both".into(),
             ));
         }
-        (Some(bounds), None) => Region::Bounds(check_bounds(bounds)?),
+        (Some(b), None) => Region::Bounds(check_bounds([b.west, b.south, b.east, b.north])?),
         (None, Some(path)) => Region::Polygon(rings(&CompileArea::read(path)?)),
         (None, None) if request.filters.is_empty() => {
             return Err(CompileError::InvalidRequest(

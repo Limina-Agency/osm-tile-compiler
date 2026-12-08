@@ -294,26 +294,26 @@ def pbf_merge_request(inputs, output):
 
 
 def pbf_clip_request(input_pbf, output, area_bounds=None, polygon=None, filters=None):
-    """``pbf_clip``. Its box is ``[west, south, east, north]``."""
-    box = None
-    if area_bounds:
-        box = [area_bounds[key] for key in ("west", "south", "east", "north")]
+    """``pbf_clip``. Its box is the C ABI's ``{north, south, east, west}``."""
     return {
         "input": str(input_pbf),
         "output": str(output),
-        "bounds": box,
+        "bounds": None if polygon else area_bounds,
         "polygon": str(polygon) if polygon else None,
         "filters": list(filters) if filters else None,
     }
 
 
-def changed_area_request(input_pbf, changes, output, min_zoom=None, max_zoom=None):
+def changed_area_request(input_pbf, changes, output, tiles=None, zoom=None, min_zoom=None):
+    """``changed_area``: GeoJSON boxes, and with ``tiles`` the z/x/y list
+    from ``min_zoom`` (default ``zoom``) to ``zoom`` (default 14)."""
     return {
         "input": str(input_pbf),
         "changes": [str(path) for path in changes],
         "output": str(output),
-        "minZoom": min_zoom,
-        "maxZoom": max_zoom,
+        "tiles": str(tiles) if tiles else None,
+        "zoom": int(zoom) if tiles and zoom is not None else None,
+        "minZoom": int(min_zoom) if tiles and min_zoom is not None else None,
     }
 
 

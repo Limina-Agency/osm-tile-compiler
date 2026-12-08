@@ -126,9 +126,9 @@ extract (3.3 million changes, 4,852 kept) takes 11 s on 4 threads and writes
 17,454 distinct boxes; its zoom-14 tile list (3,109 tiles) is the one
 `update --changed-tiles` writes.
 
-Request: `{"input": "in.osm.pbf", "output": "out.osm.pbf", "bounds": [19.80,
-49.97, 20.08, 50.15], "filters": ["highway", "railway,!tunnel"],
-"references": "way-nodes"}`; give `bounds` (west, south, east, north) or
+Request: `{"input": "in.osm.pbf", "output": "out.osm.pbf", "bounds": {"north":
+50.15, "south": 49.97, "east": 20.08, "west": 19.80}, "filters": ["highway", "railway,!tunnel"],
+"references": "way-nodes"}`; give `bounds` (an object, as in the C ABI's other requests) or
 `polygon` (a path), or neither with `filters`; `references` is `none`,
 `way-nodes` or `multipolygons`; `overwrite` and `threads` as for
 `pbf-merge`.
