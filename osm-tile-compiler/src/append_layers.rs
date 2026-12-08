@@ -220,6 +220,10 @@ pub struct AppendLayersReport {
     pub seconds: f64,
 }
 
+/// Visits a tile of the archive: its id, its stored bytes and whether they
+/// are gzipped.
+type VisitTile<'a> = dyn FnMut(u64, &Arc<Vec<u8>>, bool) -> Result<(), String> + 'a;
+
 /// The archive being added to.
 enum Source {
     PmTiles(Box<ArchiveReader>),
@@ -409,11 +413,7 @@ impl Source {
     /// Calls `visit` with each tile, in ascending tile id order: its id, its
     /// stored bytes, and whether they are gzipped. Tiles that share bytes
     /// share the `Arc`.
-    fn visit(
-        &mut self,
-        gzipped: bool,
-        visit: &mut dyn FnMut(u64, &Arc<Vec<u8>>, bool) -> Result<(), String>,
-    ) -> Result<(), String> {
+    fn visit(&mut self, gzipped: bool, visit: &mut VisitTile<'_>) -> Result<(), String> {
         match self {
             Self::PmTiles(reader) => reader.visit_entries(|reader, entry| {
                 let stored = Arc::new(reader.tile(&entry)?);
