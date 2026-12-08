@@ -109,7 +109,11 @@ pub fn run_tile_size_grid(
     let mut source = Source::open(&request.archive).map_err(invalid)?;
     let tile_type = source.tile_type();
     let vector = matches!(tile_type, "mvt" | "mlt");
-    let mut layers: Vec<String> = if vector { source.metadata_layers() } else { Vec::new() };
+    let mut layers: Vec<String> = if vector {
+        source.metadata_layers()
+    } else {
+        Vec::new()
+    };
     let total = source.tile_count();
 
     let mut partial = request.output.as_os_str().to_owned();
@@ -134,10 +138,7 @@ pub fn run_tile_size_grid(
     };
     std::fs::rename(&partial, &request.output).map_err(|e| {
         let _ = std::fs::remove_file(&partial);
-        CompileError::other(format!(
-            "Failed to write {}: {e}",
-            request.output.display()
-        ))
+        CompileError::other(format!("Failed to write {}: {e}", request.output.display()))
     })?;
     Ok(TileSizeGridReport {
         archive: request.archive.clone(),
@@ -162,7 +163,8 @@ fn write_grid(
     progress: &mut dyn FnMut(&str, &str, Option<f64>),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<ZoomSizes>, CompileError> {
-    let fail = |e: std::io::Error| CompileError::other(format!("Failed to write {}: {e}", path.display()));
+    let fail =
+        |e: std::io::Error| CompileError::other(format!("Failed to write {}: {e}", path.display()));
     let file = File::create(path).map_err(fail)?;
     let mut out = BufWriter::new(file);
     out.write_all(b"{\"type\":\"FeatureCollection\",\"features\":[\n")
@@ -174,90 +176,96 @@ fn write_grid(
     let message = format!("Measuring the tiles of {}", request.archive.display());
     progress("read_tiles", &message, Some(0.0));
     let visited = source.visit(&request.zooms, &mut |(z, x, y), stored, raw| {
-            count += 1;
-            if count.is_multiple_of(REPORT_EVERY) {
-                if cancelled() {
-                    failure = Some(CompileError::Cancelled);
-                    return Err("cancelled".into());
-                }
-                progress(
-                    "read_tiles",
-                    &format!("{count} tiles measured"),
-                    total.map(|t| count as f64 / t.max(1) as f64),
-                );
+        count += 1;
+        if count.is_multiple_of(REPORT_EVERY) {
+            if cancelled() {
+                failure = Some(CompileError::Cancelled);
+                return Err("cancelled".into());
             }
-            let decoded = match (tile_type, raw) {
-                ("mvt", Some(raw)) => Some(mvt_layers(raw)),
-                ("mlt", Some(raw)) => Some(mlt_layers(raw)),
-                _ => None,
-            };
-            // In this order, which a GIS shows as the attribute table's columns.
-            let mut properties: Vec<(String, serde_json::Value)> = Vec::new();
-            properties.push(("z".into(), z.into()));
-            properties.push(("x".into(), x.into()));
-            properties.push(("y".into(), y.into()));
-            properties.push(("tile".into(), format!("{z}/{x}/{y}").into()));
-            properties.push(("bytes".into(), (stored.len() as u64).into()));
-            if let Some(raw) = raw {
-                properties.push(("raw_bytes".into(), (raw.len() as u64).into()));
-            }
-            match decoded {
-                Some(Ok(sizes)) => {
-                    for size in &sizes {
-                        if !layers.contains(&size.name) {
-                            layers.push(size.name.clone());
-                        }
-                    }
-                    let features: u64 = sizes.iter().map(|s| s.features).sum();
-                    properties.push(("features".into(), features.into()));
-                    properties.push(("layers".into(), (sizes.len() as u64).into()));
-                    for layer in layers.iter() {
-                        let size = sizes.iter().find(|s| &s.name == layer);
-                        properties.push((format!("{layer}_features"), size.map_or(0, |s| s.features).into(),
-                        ));
-                        properties.push((format!("{layer}_bytes"), size.map_or(0, |s| s.bytes).into(),
-                        ));
+            progress(
+                "read_tiles",
+                &format!("{count} tiles measured"),
+                total.map(|t| count as f64 / t.max(1) as f64),
+            );
+        }
+        let decoded = match (tile_type, raw) {
+            ("mvt", Some(raw)) => Some(mvt_layers(raw)),
+            ("mlt", Some(raw)) => Some(mlt_layers(raw)),
+            _ => None,
+        };
+        // In this order, which a GIS shows as the attribute table's columns.
+        let mut properties: Vec<(String, serde_json::Value)> = Vec::new();
+        properties.push(("z".into(), z.into()));
+        properties.push(("x".into(), x.into()));
+        properties.push(("y".into(), y.into()));
+        properties.push(("tile".into(), format!("{z}/{x}/{y}").into()));
+        properties.push(("bytes".into(), (stored.len() as u64).into()));
+        if let Some(raw) = raw {
+            properties.push(("raw_bytes".into(), (raw.len() as u64).into()));
+        }
+        match decoded {
+            Some(Ok(sizes)) => {
+                for size in &sizes {
+                    if !layers.contains(&size.name) {
+                        layers.push(size.name.clone());
                     }
                 }
-                Some(Err(error)) => {
-                    properties.push(("error".into(), error.into()));
+                let features: u64 = sizes.iter().map(|s| s.features).sum();
+                properties.push(("features".into(), features.into()));
+                properties.push(("layers".into(), (sizes.len() as u64).into()));
+                for layer in layers.iter() {
+                    let size = sizes.iter().find(|s| &s.name == layer);
+                    properties.push((
+                        format!("{layer}_features"),
+                        size.map_or(0, |s| s.features).into(),
+                    ));
+                    properties.push((format!("{layer}_bytes"), size.map_or(0, |s| s.bytes).into()));
                 }
-                None => {}
             }
-            let zoom = zooms.entry(z).or_insert_with(|| ZoomSizes {
-                zoom: z,
-                tiles: 0,
-                bytes: 0,
-                max_bytes: 0,
-                max_tile: String::new(),
-            });
-            let bytes = stored.len() as u64;
-            zoom.tiles += 1;
-            zoom.bytes += bytes;
-            if bytes > zoom.max_bytes || zoom.max_tile.is_empty() {
-                zoom.max_bytes = bytes;
-                zoom.max_tile = format!("{z}/{x}/{y}");
+            Some(Err(error)) => {
+                properties.push(("error".into(), error.into()));
             }
-            let id = TileCoord::new(z, x, y).map_or(0, |c| TileId::from(c).value());
-            let mut feature = format!("{{\"type\":\"Feature\",\"id\":{id},\"properties\":{{");
-            for (i, (key, value)) in properties.iter().enumerate() {
-                if i > 0 {
-                    feature.push(',');
-                }
-                feature.push_str(&serde_json::Value::from(key.as_str()).to_string());
-                feature.push(':');
-                feature.push_str(&value.to_string());
-            }
-            let geometry = serde_json::json!({"type": "Polygon", "coordinates": [tile_ring(z, x, y)]});
-            feature.push_str(&format!("}},\"geometry\":{geometry}}}"));
-            if !first {
-                out.write_all(b",\n").map_err(|e| e.to_string())?;
-            }
-            first = false;
-            out.write_all(feature.as_bytes()).map_err(|e| e.to_string())?;
-            Ok(())
+            None => {}
+        }
+        let zoom = zooms.entry(z).or_insert_with(|| ZoomSizes {
+            zoom: z,
+            tiles: 0,
+            bytes: 0,
+            max_bytes: 0,
+            max_tile: String::new(),
         });
-    visited.map_err(|message| failure.take().unwrap_or_else(|| CompileError::other(message)))?;
+        let bytes = stored.len() as u64;
+        zoom.tiles += 1;
+        zoom.bytes += bytes;
+        if bytes > zoom.max_bytes || zoom.max_tile.is_empty() {
+            zoom.max_bytes = bytes;
+            zoom.max_tile = format!("{z}/{x}/{y}");
+        }
+        let id = TileCoord::new(z, x, y).map_or(0, |c| TileId::from(c).value());
+        let mut feature = format!("{{\"type\":\"Feature\",\"id\":{id},\"properties\":{{");
+        for (i, (key, value)) in properties.iter().enumerate() {
+            if i > 0 {
+                feature.push(',');
+            }
+            feature.push_str(&serde_json::Value::from(key.as_str()).to_string());
+            feature.push(':');
+            feature.push_str(&value.to_string());
+        }
+        let geometry = serde_json::json!({"type": "Polygon", "coordinates": [tile_ring(z, x, y)]});
+        feature.push_str(&format!("}},\"geometry\":{geometry}}}"));
+        if !first {
+            out.write_all(b",\n").map_err(|e| e.to_string())?;
+        }
+        first = false;
+        out.write_all(feature.as_bytes())
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    });
+    visited.map_err(|message| {
+        failure
+            .take()
+            .unwrap_or_else(|| CompileError::other(message))
+    })?;
     if cancelled() {
         return Err(CompileError::Cancelled);
     }
@@ -379,7 +387,7 @@ fn mlt_layers(tile: &[u8]) -> Result<Vec<LayerSize>, String> {
 }
 
 /// The archive the tiles are read from.
-enum Source {
+pub(crate) enum Source {
     PmTiles(Box<ArchiveReader>),
     MbTiles {
         db: rusqlite::Connection,
@@ -392,7 +400,7 @@ enum Source {
 type Visit<'a> = dyn FnMut((u8, u32, u32), &[u8], Option<&[u8]>) -> Result<(), String> + 'a;
 
 impl Source {
-    fn open(path: &Path) -> Result<Self, String> {
+    pub(crate) fn open(path: &Path) -> Result<Self, String> {
         if crate::OutputFormat::from_path(path) != crate::OutputFormat::MbTiles {
             return Ok(Self::PmTiles(Box::new(ArchiveReader::open(path)?)));
         }
@@ -410,8 +418,7 @@ impl Source {
                 .map_err(fail)?;
             let mut rows = statement.query([]).map_err(fail)?;
             while let Some(row) = rows.next().map_err(fail)? {
-                if let (Ok(name), Ok(value)) = (row.get::<_, String>(0), row.get::<_, String>(1))
-                {
+                if let (Ok(name), Ok(value)) = (row.get::<_, String>(0), row.get::<_, String>(1)) {
                     metadata.insert(name, value);
                 }
             }
@@ -421,7 +428,7 @@ impl Source {
         Ok(Self::MbTiles { db, metadata })
     }
 
-    fn tile_type(&self) -> &'static str {
+    pub(crate) fn tile_type(&self) -> &'static str {
         match self {
             Self::PmTiles(reader) => match reader.header.tile_type {
                 1 => "mvt",
@@ -443,7 +450,7 @@ impl Source {
     }
 
     /// The layers the metadata's `vector_layers` lists, in its order.
-    fn metadata_layers(&mut self) -> Vec<String> {
+    pub(crate) fn metadata_layers(&mut self) -> Vec<String> {
         let metadata: serde_json::Value = match self {
             Self::PmTiles(reader) => reader
                 .metadata()
@@ -469,9 +476,7 @@ impl Source {
     /// The tiles the archive says it addresses, when it says.
     fn tile_count(&self) -> Option<u64> {
         match self {
-            Self::PmTiles(reader) => {
-                Some(reader.header.addressed_tiles).filter(|&count| count > 0)
-            }
+            Self::PmTiles(reader) => Some(reader.header.addressed_tiles).filter(|&count| count > 0),
             Self::MbTiles { db, .. } => db
                 .query_row("SELECT count(*) FROM tiles", [], |row| row.get::<_, i64>(0))
                 .ok()
@@ -495,7 +500,10 @@ impl Source {
                     |first, end| ranges.iter().any(|&(lo, hi)| first < hi && lo < end),
                     |reader, entry| {
                         let run = entry.tile_id..entry.tile_id + u64::from(entry.run_length);
-                        if !ranges.iter().any(|&(lo, hi)| run.start < hi && lo < run.end) {
+                        if !ranges
+                            .iter()
+                            .any(|&(lo, hi)| run.start < hi && lo < run.end)
+                        {
                             return Ok(());
                         }
                         let stored = reader.tile(&entry)?;
@@ -505,7 +513,8 @@ impl Source {
                             _ => None,
                         };
                         for id in run {
-                            let coord = TileCoord::from(TileId::new(id).map_err(|e| e.to_string())?);
+                            let coord =
+                                TileCoord::from(TileId::new(id).map_err(|e| e.to_string())?);
                             if wanted(coord.z()) {
                                 visit((coord.z(), coord.x(), coord.y()), &stored, raw.as_deref())?;
                             }
@@ -585,9 +594,7 @@ mod tests {
         let mut builder = fast_mvt::MvtLayerBuilder::new("water").unwrap();
         for _ in 0..3 {
             let mut feature = builder.feature_of(fast_mvt::MvtGeomType::Point);
-            feature
-                .points([fast_mvt::MvtCoord { x: 1, y: 2 }])
-                .unwrap();
+            feature.points([fast_mvt::MvtCoord { x: 1, y: 2 }]).unwrap();
             builder = feature.end();
         }
         let mut tile = builder.encode();

@@ -100,6 +100,7 @@ mod mlt;
 mod omt;
 mod output;
 mod profiling;
+mod qml_style;
 mod request;
 mod resources;
 mod resume;
@@ -107,6 +108,7 @@ mod search;
 mod serve;
 mod sources;
 pub mod stage_profile;
+mod style;
 mod style_pack;
 mod tile_geometry;
 mod tile_list;
@@ -131,9 +133,7 @@ pub use data_sources::{
     CsvColumns, DataFormat, DataInput, DataLayer, DataLayerReport, DataReadReport, PropertyValue,
     SourceFeature,
 };
-pub use data_tiles::{
-    CompileDataLayersReport, CompileDataLayersRequest, run_compile_data_layers,
-};
+pub use data_tiles::{CompileDataLayersReport, CompileDataLayersRequest, run_compile_data_layers};
 pub use extracts::{
     Extract, ExtractEvent, GEOFABRIK_INDEX_URL, fetch_extract, fetch_extract_from, find_extract,
     parse_index,
@@ -154,12 +154,13 @@ pub use search::{
 };
 pub use serve::{ServeRequest, ServedArchive, TileServer};
 pub use sources::{CachedInput, FetchEvent, FetchMode, SupplementalDataset, fetch_sources};
+pub use style::{StyleFormat, StyleReport, StyleRequest, StyleSchema, run_style};
 pub use style_pack::{
     DEFAULT_GLYPHS_URL, DEFAULT_SPRITE_URL, STYLE_FONTSTACKS, StylePackEvent, StylePackReport,
     StylePackRequest, maplibre_style, with_sar_layers, with_tile_format, write_style_pack,
 };
-pub use tile_sizes::{TileSizeGridReport, TileSizeGridRequest, ZoomSizes, run_tile_size_grid};
 pub use tile_list::{CHANGED_TILE_BUFFER_PIXELS, TileAddress, read_tile_list};
+pub use tile_sizes::{TileSizeGridReport, TileSizeGridRequest, ZoomSizes, run_tile_size_grid};
 pub use tile_stats::{LayerStats, TILE_WARNING_BYTES, TileSize, TileStats, ZoomStats};
 pub use updates::{
     ChangedTilesReport, ChangedTilesRequest, ClipTo, DEFAULT_MAX_DIFFS, PLANET_REPLICATION,
