@@ -158,9 +158,9 @@ pub use omt::{
     schema::{ExampleResult, Schema, TileSchema, shortbread},
 };
 pub use osm_layers::{
-    OsmGeometry, OsmKeyCount, OsmLayerCount, OsmLayersReport, OsmLayersRequest, OsmTagCensusReport,
-    OsmTagCensusRequest, OsmValueCount, TagFilter, TagFilters, parse_tag_filter, run_osm_layers,
-    run_osm_tag_census,
+    OSM_EDITS_TABLES_VERSION, OsmGeometry, OsmKeyCount, OsmLayerCount, OsmLayersReport,
+    OsmLayersRequest, OsmTagCensusReport, OsmTagCensusRequest, OsmValueCount, TagFilter,
+    TagFilters, parse_tag_filter, run_osm_layers, run_osm_tag_census,
 };
 pub use output::{OutputFormat, TileCompression, TileFormat};
 pub use pbf_tools::{

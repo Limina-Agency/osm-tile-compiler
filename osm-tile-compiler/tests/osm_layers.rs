@@ -15,7 +15,7 @@ const MONACO: &str = "../fixtures/monaco.osm.pbf";
 fn layer_counts(path: &Path) -> Vec<(String, i64)> {
     let db = Connection::open(path).unwrap();
     let mut tables = db
-        .prepare("SELECT table_name FROM gpkg_contents ORDER BY rowid")
+        .prepare("SELECT table_name FROM gpkg_contents WHERE data_type = 'features' ORDER BY rowid")
         .unwrap()
         .query_map([], |r| r.get::<_, String>(0))
         .unwrap()
@@ -424,4 +424,110 @@ fn the_commands_print_their_reports() {
     assert!(tags.status.success(), "{tags:?}");
     let census: serde_json::Value = serde_json::from_slice(&tags.stdout).unwrap();
     assert_eq!(census["keys"][0]["key"], "highway");
+}
+
+#[test]
+fn a_geopackage_records_its_source_and_originals_for_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("monaco.gpkg");
+    let mut request = OsmLayersRequest::new(MONACO, &output);
+    request.filters = vec!["highway".into(), "building".into()];
+    request.tags = vec!["name".into()];
+    let report = run(&request);
+    let db = Connection::open(&output).unwrap();
+    let count = |sql: &str| -> i64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let features: u64 = report.layers.iter().map(|l| l.features).sum();
+    assert_eq!(count("SELECT count(*) FROM otc_original") as u64, features);
+    for layer in ["points", "lines", "polygons"] {
+        assert_eq!(
+            count(&format!(
+                "SELECT count(*) FROM \"{layer}\" f JOIN otc_original o ON o.layer = '{layer}' \
+                 AND o.osm_type = f.osm_type AND o.osm_id = f.osm_id"
+            )),
+            count(&format!("SELECT count(*) FROM \"{layer}\"")),
+            "{layer}"
+        );
+    }
+    // Ways carry their node ids, one list per line, as many as vertices.
+    assert_eq!(
+        count("SELECT count(*) FROM otc_original WHERE osm_type = 'way' AND node_refs IS NULL"),
+        0
+    );
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM otc_original WHERE osm_type != 'way' AND node_refs IS NOT NULL"
+        ),
+        0
+    );
+    let (refs, geom): (String, Vec<u8>) = db
+        .query_row(
+            "SELECT node_refs, geom FROM otc_original WHERE layer = 'lines' LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let refs: Vec<Vec<i64>> = serde_json::from_str(&refs).unwrap();
+    assert_eq!(refs.len(), 1);
+    // A little-endian WKB line string, with one point per node.
+    assert_eq!(&geom[..5], &[1, 2, 0, 0, 0]);
+    assert_eq!(
+        u32::from_le_bytes(geom[5..9].try_into().unwrap()) as usize,
+        refs[0].len()
+    );
+    // All tags, though the layer has only a name column.
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM otc_original WHERE layer = 'lines' \
+             AND json_extract(tags, '$.highway') IS NULL"
+        ),
+        0
+    );
+    let source = |key: &str| -> Option<String> {
+        db.query_row("SELECT value FROM otc_source WHERE key = ?1", [key], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        source("extract").unwrap(),
+        std::fs::canonicalize(MONACO).unwrap().display().to_string()
+    );
+    assert_eq!(
+        source("extract_size").unwrap(),
+        std::fs::metadata(MONACO).unwrap().len().to_string()
+    );
+    assert_eq!(source("filters").unwrap(), r#"["highway","building"]"#);
+    assert_eq!(source("bounds"), None);
+    assert_eq!(source("otc_version").unwrap(), "1");
+    assert!(source("written_at").unwrap().ends_with('Z'));
+    // otc_source is registered as an attribute table, otc_original not at
+    // all, so GDAL lists the layers and otc_source only.
+    assert_eq!(
+        count("SELECT count(*) FROM gpkg_contents WHERE table_name = 'otc_original'"),
+        0
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM gpkg_contents WHERE data_type = 'attributes'"),
+        1
+    );
+    if let Some(ogrinfo) = ogrinfo() {
+        let listing = std::process::Command::new(ogrinfo)
+            .arg("-q")
+            .arg(&output)
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&listing.stdout);
+        assert!(
+            listing.contains("lines") && listing.contains("otc_source"),
+            "{listing}"
+        );
+        assert!(!listing.contains("otc_original"), "{listing}");
+    }
+    // GeoJSON has neither.
+    let geojson = dir.path().join("monaco.geojson");
+    let mut request = OsmLayersRequest::new(MONACO, &geojson);
+    request.filters = vec!["amenity=bench".into()];
+    run(&request);
+    let text = std::fs::read_to_string(&geojson).unwrap();
+    assert!(!text.contains("otc_"));
 }

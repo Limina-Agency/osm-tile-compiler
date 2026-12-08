@@ -30,6 +30,14 @@
 //! an R-tree spatial index). A GeoJSON file holds one feature collection, so
 //! the features of every layer go into it, each with its own layer's
 //! properties; null values are left out.
+//!
+//! A GeoPackage may also hold plain tables of attributes
+//! ([`VectorWriter::add_table`]) that are not layers: they are not in
+//! `gpkg_contents`, unless registered there as attribute tables
+//! ([`VectorWriter::register_table`]). GDAL, and so QGIS, lists the tables
+//! missing from `gpkg_contents` as layers too, unless an attribute table is
+//! registered: registering one hides the others. A GeoJSON file leaves them
+//! out.
 mod geojson;
 mod gpkg;
 mod wkb;
@@ -144,6 +152,8 @@ pub enum ColumnType {
     Real,
     Text,
     Boolean,
+    /// Bytes; only plain tables ([`VectorWriter::add_table`]) take them.
+    Blob,
 }
 
 impl ColumnType {
@@ -153,6 +163,7 @@ impl ColumnType {
             Self::Real => "REAL",
             Self::Text => "TEXT",
             Self::Boolean => "BOOLEAN",
+            Self::Blob => "BLOB",
         }
     }
 }
@@ -204,12 +215,20 @@ pub enum Value {
     Real(f64),
     Text(String),
     Boolean(bool),
+    /// Bytes, for a plain table's blob column; a layer's features write
+    /// them as null in GeoJSON.
+    Blob(Vec<u8>),
 }
 
 impl Value {
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text(text.into())
     }
+}
+
+/// `geometry` as little-endian ISO WKB, as plain tables store geometries.
+pub fn to_wkb(geometry: &Geometry<f64>, out: &mut Vec<u8>) {
+    wkb::write(geometry, out);
 }
 
 /// What a finished [`VectorWriter`] wrote.
@@ -233,6 +252,8 @@ enum Backend {
 pub struct VectorWriter {
     backend: Option<Backend>,
     layers: Vec<LayerSpec>,
+    /// The plain tables' names and column counts.
+    tables: Vec<(String, usize)>,
     counts: Vec<u64>,
     format: VectorFormat,
     output: PathBuf,
@@ -286,6 +307,7 @@ impl VectorWriter {
         Ok(Self {
             backend: Some(backend),
             layers: layers.to_vec(),
+            tables: Vec::new(),
             counts: vec![0; layers.len()],
             format,
             output: output.to_path_buf(),
@@ -339,6 +361,107 @@ impl VectorWriter {
             ))
         })?;
         self.counts[layer] += 1;
+        Ok(())
+    }
+
+    /// The format being written.
+    pub fn format(&self) -> VectorFormat {
+        self.format
+    }
+
+    /// Adds a plain table of attributes, without geometry, that is not a
+    /// layer, and returns its number for [`write_row`](Self::write_row).
+    /// GeoPackage readers don't list it; a GeoJSON file leaves it out. Its
+    /// name must differ from the layers' and the other tables' names and not
+    /// start with `gpkg_` or `rtree_`; `primary_key`, if given, names one of
+    /// its columns.
+    pub fn add_table(
+        &mut self,
+        name: &str,
+        columns: &[Column],
+        primary_key: Option<&str>,
+    ) -> Result<usize, CompileError> {
+        let lower = name.to_ascii_lowercase();
+        let taken = self
+            .layers
+            .iter()
+            .map(|l| &l.name)
+            .chain(self.tables.iter().map(|(n, _)| n))
+            .any(|n| n.eq_ignore_ascii_case(name));
+        if name.is_empty()
+            || taken
+            || lower.starts_with("gpkg_")
+            || lower.starts_with("rtree_")
+            || lower.starts_with("sqlite_")
+        {
+            return Err(CompileError::InvalidRequest(format!(
+                "a table cannot be named '{name}'"
+            )));
+        }
+        let mut seen = std::collections::HashSet::new();
+        if columns.is_empty()
+            || !columns
+                .iter()
+                .all(|c| !c.name.is_empty() && seen.insert(c.name.to_ascii_lowercase()))
+            || primary_key.is_some_and(|key| !columns.iter().any(|c| c.name == key))
+        {
+            return Err(CompileError::InvalidRequest(format!(
+                "table {name} needs distinct, named columns, its primary key among them"
+            )));
+        }
+        if let Some(Backend::GeoPackage(writer)) = self.backend.as_mut() {
+            writer
+                .add_table(name, columns, primary_key)
+                .map_err(|error| {
+                    CompileError::other(format!(
+                        "Failed to write {}: {error}",
+                        self.output.display()
+                    ))
+                })?;
+        }
+        self.tables.push((name.to_string(), columns.len()));
+        Ok(self.tables.len() - 1)
+    }
+
+    /// Registers plain table number `table` in `gpkg_contents` as an
+    /// attribute table, which GDAL and QGIS list; from then on they list no
+    /// table missing from `gpkg_contents`.
+    pub fn register_table(&mut self, table: usize, description: &str) -> Result<(), CompileError> {
+        let (name, _) = self
+            .tables
+            .get(table)
+            .ok_or_else(|| CompileError::other(format!("no table number {table}")))?;
+        if let Some(Backend::GeoPackage(writer)) = self.backend.as_mut() {
+            writer.register_table(name, description).map_err(|error| {
+                CompileError::other(format!(
+                    "Failed to write {}: {error}",
+                    self.output.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Writes one row of plain table number `table`, one value per column.
+    pub fn write_row(&mut self, table: usize, values: &[Value]) -> Result<(), CompileError> {
+        let (name, columns) = self
+            .tables
+            .get(table)
+            .ok_or_else(|| CompileError::other(format!("no table number {table}")))?;
+        if values.len() != *columns {
+            return Err(CompileError::other(format!(
+                "table {name} has {columns} columns, got {} values",
+                values.len()
+            )));
+        }
+        if let Some(Backend::GeoPackage(writer)) = self.backend.as_mut() {
+            writer.write_row(table, values).map_err(|error| {
+                CompileError::other(format!(
+                    "Failed to write {}: {error}",
+                    self.output.display()
+                ))
+            })?;
+        }
         Ok(())
     }
 

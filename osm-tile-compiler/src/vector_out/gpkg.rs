@@ -52,6 +52,10 @@ CREATE TABLE gpkg_geometry_columns (
   CONSTRAINT fk_gc_tn FOREIGN KEY (table_name) REFERENCES gpkg_contents(table_name),
   CONSTRAINT fk_gc_srs FOREIGN KEY (srs_id) REFERENCES gpkg_spatial_ref_sys (srs_id)
 );
+CREATE TABLE gpkg_ogr_contents (
+  table_name TEXT NOT NULL PRIMARY KEY,
+  feature_count INTEGER DEFAULT NULL
+);
 CREATE TABLE gpkg_extensions (
   table_name TEXT,
   column_name TEXT,
@@ -218,6 +222,8 @@ fn hilbert(mut x: u32, mut y: u32) -> u64 {
 pub(super) struct GpkgWriter {
     db: Connection,
     tables: Vec<Table>,
+    /// The plain tables' insert statements.
+    plain: Vec<String>,
     names: Vec<String>,
     blob: Vec<u8>,
 }
@@ -268,6 +274,12 @@ impl GpkgWriter {
                 rusqlite::params![layer.name, SRS_ID],
             )
             .map_err(|e| e.to_string())?;
+            // GDAL's feature count, left NULL (unknown) for GDAL to count.
+            db.execute(
+                "INSERT INTO gpkg_ogr_contents (table_name) VALUES (?1)",
+                rusqlite::params![layer.name],
+            )
+            .map_err(|e| e.to_string())?;
             db.execute(
                 "INSERT INTO gpkg_geometry_columns VALUES (?1, 'geom', ?2, ?3, 0, 0)",
                 rusqlite::params![layer.name, layer.geometry_type.gpkg_name(), SRS_ID],
@@ -297,9 +309,75 @@ impl GpkgWriter {
         Ok(Self {
             db,
             tables,
+            plain: Vec::new(),
             names: layers.iter().map(|l| l.name.clone()).collect(),
             blob: Vec::new(),
         })
+    }
+
+    pub(super) fn add_table(
+        &mut self,
+        name: &str,
+        columns: &[super::Column],
+        primary_key: Option<&str>,
+    ) -> Result<(), String> {
+        let definitions = columns
+            .iter()
+            .map(|c| {
+                let key = if Some(c.name.as_str()) == primary_key {
+                    " PRIMARY KEY"
+                } else {
+                    ""
+                };
+                format!("{} {}{key}", quote(&c.name), c.kind.sql())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.db
+            .execute_batch(&format!("CREATE TABLE {} ({definitions});", quote(name)))
+            .map_err(|e| e.to_string())?;
+        let names = columns
+            .iter()
+            .map(|c| quote(&c.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let placeholders = (1..=columns.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.plain.push(format!(
+            "INSERT INTO {} ({names}) VALUES ({placeholders})",
+            quote(name)
+        ));
+        Ok(())
+    }
+
+    pub(super) fn register_table(&mut self, name: &str, description: &str) -> Result<(), String> {
+        self.db
+            .execute(
+                "INSERT INTO gpkg_contents (table_name, data_type, identifier, description) \
+                 VALUES (?1, 'attributes', ?1, ?2)",
+                rusqlite::params![name, description],
+            )
+            .map_err(|e| e.to_string())?;
+        self.db
+            .execute(
+                "INSERT INTO gpkg_ogr_contents (table_name) VALUES (?1)",
+                rusqlite::params![name],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub(super) fn write_row(&mut self, table: usize, values: &[Value]) -> Result<(), String> {
+        let mut insert = self
+            .db
+            .prepare_cached(&self.plain[table])
+            .map_err(|e| e.to_string())?;
+        insert
+            .execute(params_from_iter(values.iter().map(Param::Value)))
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub(super) fn write(
@@ -467,6 +545,7 @@ impl rusqlite::ToSql for Param<'_> {
             Param::Value(Value::Real(v)) => ValueRef::Real(*v),
             Param::Value(Value::Text(v)) => ValueRef::Text(v.as_bytes()),
             Param::Value(Value::Boolean(v)) => ValueRef::Integer(i64::from(*v)),
+            Param::Value(Value::Blob(v)) => ValueRef::Blob(v),
         }))
     }
 }
