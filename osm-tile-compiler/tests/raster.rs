@@ -443,3 +443,67 @@ fn reproject_usage_errors() {
         assert!(stderr.contains(message), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn sources_take_vertical_keys_and_seams_blend() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("terrain.pmtiles");
+    let source = format!("{},vertical=ellipsoid,offset=-1.5,priority=3", fixture());
+    let result = run(&[
+        "dem",
+        &source,
+        &fixture(),
+        "-o",
+        output.to_str().unwrap(),
+        "--blend",
+        "60",
+        "--max-zoom",
+        "10",
+        "--json",
+    ]);
+    assert!(result.status.success(), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["blend"], 60.0);
+    let first = &report["source_info"][0];
+    assert_eq!(first["vertical_datum"], "ellipsoid");
+    assert_eq!(first["vertical_offset"], -1.5);
+    assert_eq!(first["priority"], 3);
+    assert_eq!(first["geoid"], "EGM96 (15' grid)");
+    assert_eq!(report["source_info"][1]["vertical_datum"], "geoid");
+
+    // The same keys on reproject's rasters, which still tell rasters from
+    // vector files by the path before the keys.
+    let tif = dir.path().join("mosaic.tif");
+    let result = run(&[
+        "reproject",
+        &format!("{},offset=10", fixture()),
+        "--output",
+        tif.to_str().unwrap(),
+        "--blend",
+        "30",
+        "--json",
+    ]);
+    assert!(result.status.success(), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["source_info"][0]["vertical_offset"], 10.0);
+
+    for (args, needle) in [
+        (
+            vec!["dem", "a.tif,vertical=sea", "-o", "x.pmtiles"],
+            "vertical takes",
+        ),
+        (
+            vec!["dem", "a.tif", "-o", "x.pmtiles", "--blend", "-5"],
+            "--blend",
+        ),
+        (
+            vec!["contours", "a.tif,offset=x", "-o", "x.pmtiles"],
+            "offset takes",
+        ),
+    ] {
+        let result = run(&args);
+        assert!(!result.status.success());
+        let text = String::from_utf8_lossy(&result.stderr);
+        assert!(text.contains(needle), "{text}");
+    }
+}

@@ -52,7 +52,13 @@ pub(super) struct ReprojectArgs {
     json: bool,
 }
 
+/// Whether an argument names rasters: a GeoTIFF, a directory or a URL,
+/// optionally followed by source keys (`,vertical=...` and so on).
 fn is_raster(text: &str) -> bool {
+    let text = osm_raster::source::SourceSpec::parse(text)
+        .map(|spec| spec.location)
+        .unwrap_or_else(|_| text.to_string());
+    let text = text.as_str();
     let lower = text.to_ascii_lowercase();
     osm_raster::source::is_url(text)
         || lower.ends_with(".tif")
@@ -159,6 +165,10 @@ pub(super) fn parse(args: &[OsString]) -> Result<Command, String> {
             "--source-nodata" => {
                 raster.source.nodata = Some(number(value(&mut args, &flag)?, &flag)?)
             }
+            "--blend" => {
+                raster.source.blend = super::raster::blend(value(&mut args, &flag)?, &flag)?
+            }
+            "--geoid" => raster.source.geoid = Some(text_value(&mut args)?),
             "--cache" => {
                 let text = text_value(&mut args)?;
                 let bytes = super::args::parse_memory(&text).ok_or_else(|| {
@@ -206,6 +216,9 @@ pub(super) fn parse(args: &[OsString]) -> Result<Command, String> {
 
     match &input {
         Input::Raster(sources) => {
+            for source in sources {
+                super::raster::source_arg(&OsString::from(source))?;
+            }
             raster.sources = sources.clone();
             raster.output = output
                 .clone()
@@ -548,5 +561,6 @@ fn raster(args: &ReprojectArgs) -> Result<(), String> {
         megabytes(report.bytes),
         report.seconds
     ));
+    super::raster::source_lines(&mut status, &report.source_info, report.blend);
     Ok(())
 }
