@@ -21,7 +21,7 @@ env:
   AREA: europe
   SHARDS: "64"
   BASE_REF: 3cfe0492343e16483288151d1e9f91bfe6bc0748
-  NEW_REF: f954058
+  NEW_REF: 05132ae
   # label:binary:limit:hash, in order.
   RUNS: base:base:max:hash new:new:max:hash new5:new:5G:no new45:new:4500M:no
   DATA: /data
@@ -91,12 +91,21 @@ jobs:
           sudo chown "$(id -u):$(id -g)" "$DATA"
           df -h
 
+      # Geofabrik first; openstreetmap.fr's extract (not declared sorted)
+      # if Geofabrik refuses the runner.
       - name: Download the extract
         run: |
           base="https://download.geofabrik.de/$AREA"
-          curl -fsSL --retry 10 --retry-delay 30 --retry-all-errors -o "$DATA/input.osm.pbf" "$base-latest.osm.pbf"
-          curl -fsSL --retry 10 --retry-delay 30 --retry-all-errors -o "$DATA/input.osm.pbf.md5" "$base-latest.osm.pbf.md5"
-          (cd "$DATA" && echo "$(cut -d' ' -f1 input.osm.pbf.md5)  input.osm.pbf" | md5sum -c -)
+          if curl -fsSL --retry 10 --retry-delay 30 --retry-all-errors -o "$DATA/input.osm.pbf" "$base-latest.osm.pbf" \
+            && curl -fsSL --retry 10 --retry-delay 30 --retry-all-errors -o "$DATA/input.osm.pbf.md5" "$base-latest.osm.pbf.md5"; then
+            (cd "$DATA" && echo "$(cut -d' ' -f1 input.osm.pbf.md5)  input.osm.pbf" | md5sum -c -)
+            echo geofabrik | tee "$LOGS/source.txt"
+          else
+            rm -f "$DATA/input.osm.pbf"
+            curl -fsSL --retry 10 --retry-delay 30 --retry-all-errors -o "$DATA/input.osm.pbf" \
+              "https://download.openstreetmap.fr/extracts/$AREA-latest.osm.pbf"
+            echo openstreetmap.fr | tee "$LOGS/source.txt"
+          fi
           ls -l "$DATA"
 
       - name: Split
