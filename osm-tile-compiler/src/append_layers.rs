@@ -105,6 +105,7 @@ pub struct AppendLayersRequest {
     pub archive: PathBuf,
     /// The layers to add, at least one. Several may share a layer name;
     /// their features then go into one tile layer, in the order given.
+    #[serde(alias = "dataLayers")]
     pub data: Vec<AppendDataLayer>,
     /// The new archive: MBTiles when the extension is `.mbtiles`, else
     /// PMTiles. It must not exist yet, and must not be `archive`.
