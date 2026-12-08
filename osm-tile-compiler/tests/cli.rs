@@ -701,7 +701,7 @@ async fn compiles_monaco_into_a_valid_archive() {
         .map(|layer| layer["id"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(ids, ["place", "sar"]);
-    assert_eq!(metadata["sar_schema"], 1);
+    assert_eq!(metadata["sar_schema"], 2);
     let style: serde_json::Value =
         serde_json::from_slice(&run(["style", "sar.pmtiles", "--sar"]).stdout).unwrap();
     let sar_layers = style["layers"]
@@ -2076,4 +2076,85 @@ fn a_merge_cache_reuses_unchanged_tiles_and_changes_nothing() {
         "{output:?}"
     );
     assert!(!wrong.exists());
+}
+
+#[test]
+fn append_layers_adds_to_an_archive_and_refuses_taken_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    std::fs::write(
+        path("area.geojson"),
+        r#"{"type": "Feature", "properties": {"name": "Area"}, "geometry": {"type": "Polygon",
+          "coordinates": [[[7.40, 43.72], [7.44, 43.72], [7.44, 43.76], [7.40, 43.76], [7.40, 43.72]]]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        path("points.csv"),
+        "lon,lat,status\n7.42,43.73,blocked\n7.43,43.74,open\n",
+    )
+    .unwrap();
+    let base = run([
+        "data-tiles".as_ref(),
+        "--data".as_ref(),
+        format!("area={}", path("area.geojson").display()).as_ref(),
+        "--output".as_ref(),
+        path("base.pmtiles").as_os_str(),
+        "--min-zoom".as_ref(),
+        "10".as_ref(),
+        "--max-zoom".as_ref(),
+        "13".as_ref(),
+    ]);
+    assert!(base.status.success(), "{}", text(&base.stderr));
+    let points = format!("points={},zoom=12-13", path("points.csv").display());
+    let appended = run([
+        "append-layers".as_ref(),
+        path("base.pmtiles").as_os_str(),
+        "--data".as_ref(),
+        points.as_ref(),
+        "--output".as_ref(),
+        path("out.pmtiles").as_os_str(),
+        "--json".as_ref(),
+    ]);
+    assert!(appended.status.success(), "{}", text(&appended.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&appended.stdout).unwrap();
+    assert_eq!(report["layers"], serde_json::json!(["points"]));
+    assert_eq!(report["minZoom"], 10);
+    assert_eq!(report["maxZoom"], 13);
+    assert_eq!(report["dataLayers"][0]["features"], 2);
+    assert!(report["tilesChanged"].as_u64().unwrap() > 0);
+    assert!(report["tilesCopied"].as_u64().unwrap() > 0);
+    let verified = run(["verify".as_ref(), path("out.pmtiles").as_os_str()]);
+    assert!(verified.status.success(), "{}", text(&verified.stdout));
+
+    // The name is taken now: refused, unless merged.
+    let again = |data: &str, output: &str| {
+        run([
+            "append-layers".as_ref(),
+            path("out.pmtiles").as_os_str(),
+            "--data".as_ref(),
+            data.as_ref(),
+            "--output".as_ref(),
+            path(output).as_os_str(),
+        ])
+    };
+    let refused = again(&points, "refused.pmtiles");
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        text(&refused.stderr).contains("merge"),
+        "{}",
+        text(&refused.stderr)
+    );
+    assert!(!path("refused.pmtiles").exists());
+    let merged = again(&format!("{points},merge=true"), "merged.pmtiles");
+    assert!(merged.status.success(), "{}", text(&merged.stderr));
+    assert!(
+        text(&merged.stdout).contains("changed"),
+        "{}",
+        text(&merged.stdout)
+    );
+    // Not over the archive itself, and not without --output.
+    let same = again(&points, "out.pmtiles");
+    assert_eq!(same.status.code(), Some(1));
+    let usage = run(["append-layers".as_ref(), path("out.pmtiles").as_os_str()]);
+    assert_eq!(usage.status.code(), Some(2));
 }
