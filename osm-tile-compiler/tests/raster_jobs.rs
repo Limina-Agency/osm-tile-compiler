@@ -28,6 +28,7 @@ fn dem_job_reports_tiles_zooms_and_sources() {
         "encoding": "mapbox",
         "blend": 30,
         "cache": "64M",
+        "geoid": "egm2008",
         "bounds": {"north": 50.0, "south": 49.0, "east": 21.0, "west": 19.0}
     }))
     .unwrap();
@@ -52,7 +53,7 @@ fn dem_job_reports_tiles_zooms_and_sources() {
     assert_eq!(source["crs"], "EPSG:2180");
     assert_eq!(source["verticalDatum"], "ellipsoid");
     assert_eq!(source["verticalOffset"], 0.5);
-    assert_eq!(source["geoid"], "EGM96 (15' grid)");
+    assert_eq!(source["geoid"], "EGM2008 (15' grid)");
     assert!(source["resolution"].as_f64().unwrap() > 20.0);
     assert!(json["bounds"]["north"].as_f64().unwrap() <= 50.0);
 }

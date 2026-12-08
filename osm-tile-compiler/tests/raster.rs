@@ -468,7 +468,7 @@ fn sources_take_vertical_keys_and_seams_blend() {
     assert_eq!(first["vertical_datum"], "ellipsoid");
     assert_eq!(first["vertical_offset"], -1.5);
     assert_eq!(first["priority"], 3);
-    assert_eq!(first["geoid"], "EGM96 (15' grid)");
+    assert_eq!(first["geoid"], "EGM2008 (15' grid)");
     assert_eq!(report["source_info"][1]["vertical_datum"], "geoid");
 
     // The same keys on reproject's rasters, which still tell rasters from

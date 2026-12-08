@@ -44,8 +44,9 @@ pub struct SourceOptions {
     /// it, blend the two over this many metres instead of switching at
     /// once; 0 keeps the first source's heights up to its edge.
     pub blend: f64,
-    /// A GeoTIFF of geoid undulations for sources with ellipsoidal
-    /// heights; the bundled EGM96 grid when `None`.
+    /// The geoid for sources with ellipsoidal heights: `egm2008` or
+    /// `egm96` (bundled 15' grids), or a GeoTIFF of undulations in metres;
+    /// the bundled EGM2008 when `None`.
     pub geoid: Option<String>,
 }
 

@@ -232,7 +232,7 @@ fn collect_tiffs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 /// Opens every source, in parallel (remote ones take a round trip each),
 /// and applies each spec's datum, offset and priority. The geoid grid is
 /// loaded when a source has ellipsoidal heights: `options.geoid`, or the
-/// bundled EGM96.
+/// bundled EGM2008.
 pub fn open_sources(
     specs: &[SourceSpec],
     options: &SourceOptions,
@@ -250,10 +250,10 @@ pub fn open_sources(
         .any(|s| s.vertical_datum == VerticalDatum::Ellipsoid)
     {
         Some(match &options.geoid {
-            Some(location) => std::sync::Arc::new(
-                Geoid::open(location).map_err(|e| RasterError(format!("geoid grid: {e}")))?,
-            ),
-            None => Geoid::egm96(),
+            Some(name) => {
+                Geoid::named(name).map_err(|e| RasterError(format!("geoid grid: {e}")))?
+            }
+            None => Geoid::egm2008(),
         })
     } else {
         None

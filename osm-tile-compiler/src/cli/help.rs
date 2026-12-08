@@ -549,9 +549,11 @@ DEM options:
   --blend <M>           Where a source ends (its edge or its nodata) over
                         another, fade between them over this many metres
                         instead of switching at once [default: 0]
-  --geoid <FILE>        Geoid undulations (a GeoTIFF in metres, such as PROJ's
-                        us_nga_egm08_25.tif) for vertical=ellipsoid sources
-                        [default: the bundled EGM96 15' grid]
+  --geoid <NAME|FILE>   The geoid vertical=ellipsoid sources are moved onto:
+                        egm2008 (GLO-30's) or egm96 (SRTM's), bundled as 15'
+                        grids, or a GeoTIFF of undulations in metres, such as
+                        PROJ's full us_nga_egm08_25.tif or a national model
+                        [default: egm2008]
   --output <FILE>       Archive to write; replaced if it exists
   --archive <FORMAT>    pmtiles or mbtiles [default: mbtiles for a .mbtiles
                         --output, otherwise pmtiles]
@@ -597,7 +599,7 @@ Contours options:
   --simplify <PX>       Douglas-Peucker tolerance in 256 px tile pixels; 0
                         keeps every vertex [default: 0.5]
   --bounds <W S E N>, --resampling <R>, --band <N>, --source-crs <CRS>,
-  --source-nodata <V>, --blend <M>, --geoid <FILE>, --cache <SIZE>,
+  --source-nodata <V>, --blend <M>, --geoid <G>, --cache <SIZE>,
   --threads <N>, --scratch <DIR>, --archive <FORMAT>, --name <TEXT>,
   --attribution <HTML>, --json
                         As for dem; sources take the same keys
@@ -631,7 +633,7 @@ Reproject options:
   --block-size <N>      Rasters: 256 or 512 pixel blocks [default: 256]
   --no-overviews        Rasters: write no overviews [default: halve until one
                         block holds the image]
-  --band <N>, --source-nodata <V>, --blend <M>, --geoid <FILE>, --cache <SIZE>,
+  --band <N>, --source-nodata <V>, --blend <M>, --geoid <G>, --cache <SIZE>,
   --threads <N>         Rasters: as for dem; sources take the same keys
   --json                Print the report as JSON on stdout (files only)
   Coordinates are the first two fields of each line, split by commas, tabs

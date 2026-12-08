@@ -8,10 +8,16 @@
 //! [`VerticalDatum::Ellipsoid`] has N subtracted from its heights, so that
 //! it lines up with the others: `H = h - N`.
 //!
-//! N comes from EGM96, bundled as NGA's 15-minute grid (public domain; see
-//! `data/NOTICE`), or from a grid the caller gives: EGM2008 (PROJ's
-//! `us_nga_egm08_25.tif`) or a national geoid model as a GeoTIFF of
-//! undulations in metres. Either is interpolated bilinearly.
+//! N comes from a bundled 15-minute grid of EGM2008 (the geoid of
+//! Copernicus GLO-30, the default) or EGM96 (the geoid of SRTM), both public
+//! domain works of the US NGA (see `data/NOTICE`), or from a grid the caller
+//! gives: the full 2.5-minute EGM2008 (PROJ's `us_nga_egm08_25.tif`) or a
+//! national geoid model, as a GeoTIFF of undulations in metres. Grids are
+//! interpolated bilinearly. Against the full EGM2008 grid, the bundled
+//! EGM2008 grid is within 0.07 m RMS (0.31 m for 99% of points, 2.7 m at
+//! worst, in high mountains); EGM96 differs from EGM2008 by 0.64 m RMS
+//! within 80° of the equator (0.24 m over Poland, up to 12 m in the
+//! Himalaya).
 
 use crate::crs::Crs;
 use crate::source::{RasterSource, SourceOptions};
@@ -47,11 +53,13 @@ impl VerticalDatum {
     }
 }
 
-/// The bundled EGM96 grid: see `scripts/egm96-grid.py` for its encoding.
+/// The bundled grids: see `scripts/geoid-grids.py` for their encoding.
+const EGM2008: &[u8] = include_bytes!("../data/egm2008-15.bin");
 const EGM96: &[u8] = include_bytes!("../data/egm96-15.bin");
-const EGM96_COLS: usize = 1440;
-const EGM96_ROWS: usize = 721;
-/// The name the bundled grid goes by in reports.
+const BUNDLED_COLS: usize = 1440;
+const BUNDLED_ROWS: usize = 721;
+/// The names the bundled grids go by in reports.
+pub const EGM2008_NAME: &str = "EGM2008 (15' grid)";
 pub const EGM96_NAME: &str = "EGM96 (15' grid)";
 
 /// A grid of geoid undulations: metres from the ellipsoid up to the geoid.
@@ -80,10 +88,28 @@ impl std::fmt::Debug for Geoid {
 }
 
 impl Geoid {
+    /// The bundled EGM2008 15-minute grid, decoded once: the default.
+    pub fn egm2008() -> Arc<Self> {
+        static GRID: OnceLock<Arc<Geoid>> = OnceLock::new();
+        GRID.get_or_init(|| Arc::new(decode_bundled(EGM2008, EGM2008_NAME)))
+            .clone()
+    }
+
     /// The bundled EGM96 15-minute grid, decoded once.
     pub fn egm96() -> Arc<Self> {
         static GRID: OnceLock<Arc<Geoid>> = OnceLock::new();
-        GRID.get_or_init(|| Arc::new(decode_egm96())).clone()
+        GRID.get_or_init(|| Arc::new(decode_bundled(EGM96, EGM96_NAME)))
+            .clone()
+    }
+
+    /// `egm2008` or `egm96` for a bundled grid, otherwise a GeoTIFF's path
+    /// or URL ([`Geoid::open`]).
+    pub fn named(name: &str) -> Result<Arc<Self>> {
+        match name.to_ascii_lowercase().as_str() {
+            "egm2008" | "egm08" => Ok(Self::egm2008()),
+            "egm96" => Ok(Self::egm96()),
+            _ => Self::open(name).map(Arc::new),
+        }
     }
 
     /// A grid read from a GeoTIFF of undulations in metres (band 1), in any
@@ -118,7 +144,8 @@ impl Geoid {
         })
     }
 
-    /// `EGM96 (15' grid)` or the path the grid was read from.
+    /// `EGM2008 (15' grid)`, `EGM96 (15' grid)` or the path the grid was
+    /// read from.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -176,22 +203,22 @@ impl Geoid {
     }
 }
 
-fn decode_egm96() -> Geoid {
-    let n = EGM96_COLS * EGM96_ROWS;
+fn decode_bundled(data: &[u8], name: &str) -> Geoid {
+    let n = BUNDLED_COLS * BUNDLED_ROWS;
     let mut bytes = Vec::with_capacity(2 * n);
-    flate2::read::ZlibDecoder::new(EGM96)
+    flate2::read::ZlibDecoder::new(data)
         .read_to_end(&mut bytes)
-        .expect("the bundled EGM96 grid decompresses");
-    assert_eq!(bytes.len(), 2 * n, "the bundled EGM96 grid's size");
+        .expect("a bundled geoid grid decompresses");
+    assert_eq!(bytes.len(), 2 * n, "a bundled geoid grid's size");
     let (low, high) = bytes.split_at(n);
     // Undo the zigzag, then the differences down each column, then along
     // each row.
-    let mut down = vec![0i32; EGM96_COLS];
+    let mut down = vec![0i32; BUNDLED_COLS];
     let mut values = Vec::with_capacity(n);
-    for row in 0..EGM96_ROWS {
+    for row in 0..BUNDLED_ROWS {
         let mut across = 0i32;
         for (col, previous) in down.iter_mut().enumerate() {
-            let i = row * EGM96_COLS + col;
+            let i = row * BUNDLED_COLS + col;
             let zigzag = i32::from(u16::from_le_bytes([low[i], high[i]]));
             let delta = (zigzag >> 1) ^ -(zigzag & 1);
             *previous += delta;
@@ -200,10 +227,10 @@ fn decode_egm96() -> Geoid {
         }
     }
     Geoid {
-        name: EGM96_NAME.to_string(),
+        name: name.to_string(),
         values,
-        width: EGM96_COLS,
-        height: EGM96_ROWS,
+        width: BUNDLED_COLS,
+        height: BUNDLED_ROWS,
         origin: (-180.125, 90.125),
         pixel: (0.25, -0.25),
         crs: Crs::Wgs84,
@@ -260,6 +287,28 @@ mod tests {
         }
     }
 
+    /// The bundled 15' EGM2008 against the full 2.5' grid (PROJ's
+    /// us_nga_egm08_25.tif, interpolated bilinearly) at named places.
+    #[test]
+    fn egm2008_matches_the_full_grid() {
+        let geoid = Geoid::egm2008();
+        assert_eq!(geoid.name(), EGM2008_NAME);
+        // In the Tatras the 15' grid misses a third of a metre of detail.
+        for (lon, lat, n, tolerance) in [
+            (19.94, 50.06, 39.777, 0.1),  // Kraków
+            (19.95, 49.30, 42.176, 0.1),  // Zakopane
+            (20.09, 49.18, 42.755, 0.35), // Rysy
+        ] {
+            let got = geoid.undulation(lon, lat).unwrap();
+            assert!((got - n).abs() < tolerance, "{lon} {lat}: {got} for {n}");
+        }
+        // Kraków lies 0.25 m lower on EGM2008 than on EGM96.
+        let egm96 = Geoid::egm96().undulation(19.94, 50.06).unwrap();
+        assert!((egm96 - 40.025).abs() < 0.01, "{egm96}");
+        assert!(Geoid::named("egm96").unwrap().name() == EGM96_NAME);
+        assert!(Geoid::named("/no/such/geoid.tif").is_err());
+    }
+
     #[test]
     fn egm96_covers_the_globe() {
         let geoid = Geoid::egm96();
@@ -279,9 +328,9 @@ mod tests {
     fn ellipsoidal_heights_go_down_by_the_undulation() {
         let adjust = HeightAdjust {
             offset: -1.5,
-            geoid: Some(Geoid::egm96()),
+            geoid: Some(Geoid::egm2008()),
         };
-        let n = Geoid::egm96().undulation(19.94, 50.06).unwrap();
+        let n = Geoid::egm2008().undulation(19.94, 50.06).unwrap();
         // About 40 m over Kraków.
         assert!((38.0..43.0).contains(&n), "{n}");
         assert!((adjust.at(19.94, 50.06).unwrap() - (-1.5 - n)).abs() < 1e-9);

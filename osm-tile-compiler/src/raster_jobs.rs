@@ -200,10 +200,11 @@ pub struct DemRequest {
     /// ends [default: 0, the first source wins up to its edge].
     #[serde(default)]
     pub blend: f64,
-    /// A GeoTIFF of geoid undulations for `ellipsoid` sources [default:
-    /// the bundled EGM96 grid].
+    /// The geoid for `ellipsoid` sources: `"egm2008"` or `"egm96"`
+    /// (bundled 15' grids) or a GeoTIFF of undulations in metres [default:
+    /// egm2008].
     #[serde(default)]
-    pub geoid: Option<PathBuf>,
+    pub geoid: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -221,7 +222,7 @@ struct MosaicOptions<'a> {
     cache: Option<&'a NumberOr>,
     threads: Option<usize>,
     blend: f64,
-    geoid: Option<&'a PathBuf>,
+    geoid: Option<&'a String>,
 }
 
 macro_rules! mosaic_options {
@@ -287,10 +288,11 @@ pub struct ContoursRequest {
     /// ends [default: 0, the first source wins up to its edge].
     #[serde(default)]
     pub blend: f64,
-    /// A GeoTIFF of geoid undulations for `ellipsoid` sources [default:
-    /// the bundled EGM96 grid].
+    /// The geoid for `ellipsoid` sources: `"egm2008"` or `"egm96"`
+    /// (bundled 15' grids) or a GeoTIFF of undulations in metres [default:
+    /// egm2008].
     #[serde(default)]
-    pub geoid: Option<PathBuf>,
+    pub geoid: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -348,10 +350,11 @@ pub struct RasterMosaicRequest {
     /// ends [default: 0, the first source wins up to its edge].
     #[serde(default)]
     pub blend: f64,
-    /// A GeoTIFF of geoid undulations for `ellipsoid` sources [default:
-    /// the bundled EGM96 grid].
+    /// The geoid for `ellipsoid` sources: `"egm2008"` or `"egm96"`
+    /// (bundled 15' grids) or a GeoTIFF of undulations in metres [default:
+    /// egm2008].
     #[serde(default)]
-    pub geoid: Option<PathBuf>,
+    pub geoid: Option<String>,
 }
 
 /// What a report says about one source.
@@ -628,11 +631,15 @@ fn source_options(mosaic: &MosaicOptions<'_>) -> Result<SourceOptions, CompileEr
         )));
     }
     if let Some(geoid) = mosaic.geoid
-        && !geoid.is_file()
+        && !matches!(
+            geoid.to_ascii_lowercase().as_str(),
+            "egm2008" | "egm08" | "egm96"
+        )
+        && !osm_raster::source::is_url(geoid)
+        && !std::path::Path::new(geoid).is_file()
     {
         return Err(invalid(format!(
-            "the geoid grid {} does not exist",
-            geoid.display()
+            "the geoid grid {geoid} does not exist; give egm2008, egm96 or a GeoTIFF"
         )));
     }
     if let Some(nodata) = mosaic.source_nodata
@@ -645,7 +652,7 @@ fn source_options(mosaic: &MosaicOptions<'_>) -> Result<SourceOptions, CompileEr
         crs: mosaic.source_crs.cloned(),
         nodata: mosaic.source_nodata,
         blend: mosaic.blend,
-        geoid: mosaic.geoid.map(|p| p.to_string_lossy().into_owned()),
+        geoid: mosaic.geoid.cloned(),
         ..SourceOptions::default()
     })
 }

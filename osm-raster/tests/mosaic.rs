@@ -237,10 +237,10 @@ fn ellipsoidal_heights_move_onto_the_geoid() {
     let sources = open(&[format!("{high},vertical=ellipsoid,offset=-1.5")], 0.0);
     let info = sources[0].info();
     assert_eq!(info.vertical_datum, VerticalDatum::Ellipsoid);
-    assert_eq!(info.geoid.as_deref(), Some("EGM96 (15' grid)"));
+    assert_eq!(info.geoid.as_deref(), Some("EGM2008 (15' grid)"));
     let values = mosaic(&sources, 0.0);
     let utm = Crs::from_epsg(u32::from(EPSG)).unwrap();
-    let geoid = Geoid::egm96();
+    let geoid = Geoid::egm2008();
     let g = grid();
     let mut checked = 0;
     for row in (0..g.height).step_by(7) {
@@ -292,4 +292,40 @@ fn dem_reports_and_records_the_blend() {
     assert_eq!(plain.source_info.len(), 2);
     assert_eq!(plain.source_info[0].location, high);
     assert!(plain.bytes != blended.bytes, "blending changed nothing");
+}
+
+#[test]
+fn geoid_grids_can_come_from_a_geotiff() {
+    // A 1° grid over 18–22°E, 48–52°N whose undulation is lon + lat, pixel
+    // centres on whole degrees: bilinear reproduces it exactly inside.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("geoid.tif");
+    let data = Array2::from_shape_fn((5, 5), |(row, col)| (18 + col + 52 - row) as f32);
+    GeoTiffBuilder::new(5, 5)
+        .epsg(4326)
+        .pixel_scale(1.0, 1.0)
+        .origin(17.5, 52.5)
+        .write_2d(&path, data.view())
+        .unwrap();
+    let geoid = Geoid::named(path.to_str().unwrap()).unwrap();
+    let n = geoid.undulation(19.25, 50.5).unwrap();
+    assert!((n - 69.75).abs() < 1e-4, "{n}");
+    assert!(geoid.undulation(10.0, 50.0).is_none());
+
+    // Sources moved with it: height 100 - (lon + lat).
+    let (high, _) = fixtures(dir.path());
+    let options = SourceOptions {
+        geoid: Some(path.to_string_lossy().into_owned()),
+        ..SourceOptions::default()
+    };
+    let specs = expand_sources(&[format!("{high},vertical=ellipsoid")]).unwrap();
+    let sources = open_sources(&specs, &options, 64, &|_| {}).unwrap();
+    let values = mosaic(&sources, 0.0);
+    let utm = Crs::from_epsg(u32::from(EPSG)).unwrap();
+    let (lon, lat) = utm
+        .to_lonlat(WEST + 10.5 * PIXEL, NORTH - 110.5 * PIXEL)
+        .unwrap();
+    let expected = f64::from(HIGH) - (lon + lat);
+    let value = f64::from(values[10 * grid().width + 10]);
+    assert!((value - expected).abs() < 0.01, "{value} for {expected}");
 }
