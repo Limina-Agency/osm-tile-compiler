@@ -333,7 +333,8 @@ def compile_data_layers_request(
 
 
 def tile_size_grid_request(archive, output, zoom=None):
-    return {"archive": str(archive), "output": str(output), "zoom": zoom}
+    """``tile_size_grid``: one GeoJSON polygon per tile, of every zoom or of ``zoom``."""
+    return {"archive": str(archive), "output": str(output), "zooms": [int(zoom)] if zoom is not None else None}
 
 
 def update_request(
