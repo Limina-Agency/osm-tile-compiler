@@ -5964,26 +5964,34 @@ mod tests {
                 } else {
                     finished.fetch_add(1, AtomicOrdering::SeqCst);
                 }
-                Ok(4)
+                Ok(3)
             },
             |_| Ok(()),
             |stream| {
                 (0..8).try_for_each(|index| {
-                    // Each job's result is in before the next is sent: the
-                    // job before has finished, and the pause covers its
-                    // result reaching the channel.
+                    // Each job's result is taken in before the next is sent,
+                    // so the waiting weight the dispatch sees is exact: 3
+                    // bytes for each of jobs 1 to index - 1. A result left in
+                    // the channel would count only once a later send took
+                    // it, and a job finished early could tip the budget a
+                    // job too soon.
                     if (2..=5).contains(&index) {
-                        wait_for(&finished, index - 1);
-                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(30);
+                        while stream.pending.len() < index - 1 {
+                            let left = deadline.saturating_duration_since(std::time::Instant::now());
+                            let done = stream.done.recv_timeout(left).expect("jobs stalled");
+                            stream.accept(done)?;
+                        }
                     }
                     stream.send(index, 1)
                 })
             },
         )
         .unwrap();
-        // Jobs 1 to 4 finished behind job 0, 16 bytes waiting: past the
+        // Jobs 1 to 4 finished behind job 0, 12 bytes waiting: past the
         // budget of 10, job 5 waited for job 0, though the wide window had
-        // room.
+        // room. With jobs 1 to 3, 9 bytes, job 4 did not.
         assert_eq!(started_when_straggler_ends.load(AtomicOrdering::SeqCst), 5);
         assert_eq!(started.load(AtomicOrdering::SeqCst), 8);
     }
