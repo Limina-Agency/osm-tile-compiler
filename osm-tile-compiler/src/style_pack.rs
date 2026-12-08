@@ -18,7 +18,7 @@
 
 use crate::control::CANCELLED;
 use crate::{CompileError, OMT_LANGUAGES};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
@@ -104,8 +104,8 @@ pub fn with_tile_format(style: &str, format: crate::TileFormat) -> String {
 /// Relief to add to the style: hillshade, and optionally 3D terrain, from a
 /// raster-dem archive (as `dem` writes), and contour lines from a vector
 /// archive (as `contours` writes). See [`with_relief`].
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Relief {
     /// The raster-dem archive: a PMTiles URL (`pmtiles://` is prepended

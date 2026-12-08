@@ -142,6 +142,7 @@ fault of the library. `stage` is set for `failed`. Messages are fit to show.
   "buildingLevels": false,
   "sar": false,
   "resume": false,
+  "features": "/…/monaco-features",
   "schema": "openmaptiles",
   "dataLayers": [
     { "layer": "stations", "source": { "path": "/…/stations.csv" }, "minZoom": 12 },
@@ -171,7 +172,11 @@ from the last stage completed, with the same archive. `schema` is
 `openmaptiles` (the default), `shortbread`, the path of a YAML schema, or
 `{"yaml": "..."}` holding the schema's text ([schemas.md](schemas.md)); with
 another schema, `layers` names its layers, and `sar`, `languages` and
-`buildingLevels` are refused. `dataLayers` adds
+`buildingLevels` are refused. `features` also writes every feature the
+compile renders into that directory as GeoParquet, one file per layer
+([features.md](features.md)); the directory must not exist, and it cannot
+be combined with `resume`. The report is the manifest's `result.features`.
+`dataLayers` adds
 layers of other vector data (GeoJSON, CSV, Shapefile, GeoPackage, FlatGeobuf,
 GeoParquet) to the archive, in the form [data-layers.md](data-layers.md)
 gives; the C ABI library is built with every reader and reprojection.

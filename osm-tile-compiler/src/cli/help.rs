@@ -9,6 +9,7 @@ Usage:
   osm-tile-compiler building-levels <INPUT.pmtiles> <OUTPUT.pmtiles> [--threads <N>]
   osm-tile-compiler search-index <INPUT.pmtiles> [--output <FILE.idx>] [--threads <N>] [--json]
   osm-tile-compiler search <FILE.idx|FILE.pmtiles> <QUERY>... [--near <LON LAT>] [OPTIONS]
+  osm-tile-compiler features <INPUT.pmtiles|INPUT.mbtiles> --output <DIR> [--zoom <N>] [--layers <A,B,...>] [--bounds <W S E N>] [--no-clip]
   osm-tile-compiler fetch-sources <DIR>
   osm-tile-compiler schema verify <FILE.yml|shortbread> [--json]
   osm-tile-compiler schema layers <FILE.yml|shortbread|openmaptiles>
@@ -56,6 +57,7 @@ Usage:
   osm-tile-compiler building-levels <INPUT.pmtiles> <OUTPUT.pmtiles> [--threads <N>]
   osm-tile-compiler search-index <INPUT.pmtiles> [--output <FILE.idx>] [--threads <N>] [--json]
   osm-tile-compiler search <FILE.idx|FILE.pmtiles> <QUERY>... [--near <LON LAT>] [OPTIONS]
+  osm-tile-compiler features <INPUT.pmtiles|INPUT.mbtiles> --output <DIR> [--zoom <N>] [--layers <A,B,...>] [--bounds <W S E N>] [--no-clip]
   osm-tile-compiler fetch-sources <DIR>
   osm-tile-compiler schema verify <FILE.yml|shortbread> [--json]
   osm-tile-compiler schema layers <FILE.yml|shortbread|openmaptiles>
@@ -106,6 +108,10 @@ Commands:
   search           Find names in a search index (or the one beside an
                    archive), ignoring case and diacritics; the last word
                    matches as a prefix
+  features         Write the features of an archive's tiles at one zoom (its
+                   highest by default) as GeoParquet, one <LAYER>.parquet per
+                   layer in DIR, cut at tile edges unless --no-clip
+                   (docs/features.md)
   fetch-sources    Download, or verify, the supplemental datasets into DIR:
                    lake_centerline.shp.zip, natural_earth_vector.sqlite.zip and
                    water-polygons-split-3857.zip
@@ -253,6 +259,11 @@ Compile options:
                         <NAME>-buildings.pmtiles
   --search-index        Also write the search index beside the archive, as
                         <NAME>-search.idx (see search-index)
+  --features <DIR>      Also write the features as GeoParquet, one
+                        <LAYER>.parquet per layer in DIR, which must not
+                        exist: each OSM object once, in full geometry, with
+                        its attributes and zooms (docs/features.md). Not
+                        with --resume
   --sar                 Also write the search-and-rescue layer 'sar' into the
                         archive: shelters, water, emergency points, landing
                         sites, hazards and graded trails (docs/sar.md). The

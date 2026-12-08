@@ -101,6 +101,10 @@ pub(crate) struct Rendered {
     /// What each data layer read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_layers: Vec<crate::DataLayerReport>,
+    /// The feature export written, not yet in place. A resumable compile
+    /// takes no feature export, so it is never recorded.
+    #[serde(skip)]
+    pub features: Option<crate::features::FeatureExportReport>,
 }
 
 /// The tile sort's runs and layer metadata, in the sort directory.

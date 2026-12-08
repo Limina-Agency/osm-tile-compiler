@@ -25,6 +25,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod arrow_input;
+mod features;
+mod tools;
+
 create_exception!(
     osm_tile_compiler,
     Error,
@@ -360,6 +364,7 @@ struct CompileOptions {
     sort_memory: Option<u64>,
     schema: Option<String>,
     data_layers: Vec<osm_tile_compiler::DataLayer>,
+    features: Option<PathBuf>,
 }
 
 fn basemap_request(
@@ -464,6 +469,9 @@ fn basemap_request(
             osm_tile_compiler::TileSchema::from_name_or_path(schema).map_err(invalid)?;
     }
     request.data_layers = options.data_layers;
+    request.features = options
+        .features
+        .map(osm_tile_compiler::features::FeatureExport::new);
     request.validate()?;
     Ok(request)
 }
@@ -475,28 +483,12 @@ fn compile_output(output: &BasemapOutput) -> Value {
         "bounds": bounds_list(output.bounds),
         "building_levels": output.building_levels.as_ref().map(|(path, _)| path),
         "search_index": output.search_index.as_ref().map(|(path, _)| path),
+        "features": output.result.features,
         "result": output.result,
         "supplemental_inputs": output.supplemental_inputs,
         "omitted_sources": output.omitted_sources.iter().map(|d| d.id()).collect::<Vec<_>>(),
         "manifest": output.manifest(),
     })
-}
-
-/// The data layers a Python list of dicts describes, as the Rust
-/// `DataLayer` reads them from JSON.
-fn data_layers_from(
-    py: Python<'_>,
-    layers: &Bound<'_, PyAny>,
-) -> PyResult<Vec<osm_tile_compiler::DataLayer>> {
-    let json = py.import("json")?;
-    let options = pyo3::types::PyDict::new(py);
-    // Paths may be pathlib.Path objects.
-    options.set_item("default", py.import("builtins")?.getattr("str")?)?;
-    let text: String = json
-        .call_method("dumps", (layers,), Some(&options))?
-        .extract()?;
-    serde_json::from_str(&text)
-        .map_err(|error| to_py_err(py, &invalid(format!("data_layers: {error}"))))
 }
 
 /// Compiles an `.osm.pbf` extract into an OpenMapTiles basemap archive
@@ -510,7 +502,7 @@ fn data_layers_from(
     attribution = None, gzip_level = None, min_zoom = None, max_zoom = None, threads = None,
     layers = None, exclude_layers = None, languages = None, building_levels = false,
     search_index = false, tile_format = "mvt".to_string(), sar = false, sort_memory = None, schema = None,
-    data_layers = None, progress = None, cancel = None,
+    data_layers = None, features = None, progress = None, cancel = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile(
@@ -544,12 +536,15 @@ fn compile(
     sort_memory: Option<u64>,
     schema: Option<String>,
     data_layers: Option<Bound<'_, PyAny>>,
+    features: Option<PathBuf>,
     progress: Option<Bound<'_, PyAny>>,
     cancel: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    let data_layers = match data_layers {
-        Some(layers) => data_layers_from(py, &layers)?,
-        None => Vec::new(),
+    // Removes the GeoParquet files Arrow sources were written to when the
+    // compile is done.
+    let (data_layers, _scratch) = match data_layers {
+        Some(layers) => arrow_input::data_layers_from(py, &layers, &temp_dir)?,
+        None => (Vec::new(), arrow_input::Scratch::none()),
     };
     let options = CompileOptions {
         extra_inputs,
@@ -577,6 +572,7 @@ fn compile(
         sort_memory,
         schema,
         data_layers,
+        features,
     };
     let request = basemap_request(input_pbf, output, sources, temp_dir, options)
         .map_err(|error| to_py_err(py, &error))?;
@@ -853,6 +849,18 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(read_delta_manifest, module)?)?;
     module.add_function(wrap_pyfunction!(inspect, module)?)?;
     module.add_function(wrap_pyfunction!(verify, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::fetch_sources, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::fetch_extract, module)?)?;
+    module.add_function(wrap_pyfunction!(features::read_features, module)?)?;
+    module.add_function(wrap_pyfunction!(features::write_archive_features, module)?)?;
+    module.add_class::<features::Features>()?;
+    module.add_function(wrap_pyfunction!(tools::write_search_index, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::write_building_levels, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::style, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::write_style_pack, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::write_martin_config, module)?)?;
+    module.add_class::<tools::SearchIndex>()?;
+    module.add_class::<tools::TileServer>()?;
     module.add_function(wrap_pyfunction!(raster::dem, module)?)?;
     module.add_function(wrap_pyfunction!(raster::contours, module)?)?;
     module.add_function(wrap_pyfunction!(raster::warp_raster, module)?)?;

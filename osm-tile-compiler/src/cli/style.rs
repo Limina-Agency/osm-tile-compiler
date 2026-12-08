@@ -279,8 +279,8 @@ pub(super) fn style(args: StyleArgs) -> Result<(), String> {
         request.sprite = args.sprite;
         request.sar = args.sar;
         request.tile_format = args.tile_format;
-        request.relief = args.relief;
         request.schema = args.schema;
+        request.relief = args.relief;
         let report = run_style(&request, &mut |_, _, _| {}, &|| false)
             .map_err(|e| e.message().to_string())?;
         if args.json {

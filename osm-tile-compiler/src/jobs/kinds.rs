@@ -325,6 +325,9 @@ struct CompileBasemapJson {
     data_layers: Vec<crate::DataLayer>,
     /// The tile schema [default: OpenMapTiles].
     schema: Option<SchemaJson>,
+    /// A directory to also write the features into as GeoParquet, one file
+    /// per layer (`BasemapRequest::features`) [default: none].
+    features: Option<PathBuf>,
 }
 
 fn tile_format(id: &str) -> Result<crate::TileFormat, JobError> {
@@ -405,6 +408,7 @@ fn compile_basemap_request(request: Value) -> Result<BasemapRequest, JobError> {
     request.sar = json.sar;
     request.resume = json.resume;
     request.data_layers = json.data_layers;
+    request.features = json.features.map(crate::features::FeatureExport::new);
     request.schema = match json.schema {
         None => TileSchema::OpenMapTiles,
         Some(SchemaJson::NameOrPath(name)) => TileSchema::from_name_or_path(&name)
@@ -588,9 +592,14 @@ mod tests {
             "buildingLevels": true,
             "sar": true,
             "tileFormat": "mlt",
+            "features": "/features",
         }))
         .unwrap();
         assert_eq!(request.input_pbf, PathBuf::from("/in.osm.pbf"));
+        assert_eq!(
+            request.features.as_ref().map(|f| f.directory.clone()),
+            Some(PathBuf::from("/features"))
+        );
         assert_eq!(request.sources_policy, SourcesPolicy::FetchMissing);
         assert_eq!(
             request.omit_sources,

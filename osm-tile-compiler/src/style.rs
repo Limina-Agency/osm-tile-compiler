@@ -84,9 +84,8 @@ pub struct StyleRequest {
     /// only.
     #[serde(default)]
     pub schema: Option<StyleSchema>,
-    /// MapLibre: hillshade, 3D terrain and contour lines to add (see
-    /// [`crate::with_relief`]), as `{"demUrl", "encoding", "tileSize",
-    /// "terrain", "contoursUrl", "contourLayer"}`.
+    /// MapLibre: hillshade, 3D terrain and contours from raster-dem and
+    /// contour archives (`dem` and `contours` write them).
     #[serde(default)]
     pub relief: crate::Relief,
 }
@@ -277,6 +276,34 @@ mod tests {
 
     fn run(request: &StyleRequest) -> Result<StyleReport, CompileError> {
         run_style(request, &mut |_, _, _| {}, &|| false)
+    }
+
+    #[test]
+    fn relief_from_the_request_reaches_the_maplibre_style_only() {
+        let request: StyleRequest = serde_json::from_value(serde_json::json!({
+            "archive": "https://example.com/a.pmtiles",
+            "relief": {
+                "demUrl": "https://example.com/terrain.pmtiles",
+                "terrain": true,
+                "contoursUrl": "https://example.com/contours.pmtiles",
+            },
+        }))
+        .unwrap();
+        assert!(request.relief.terrain);
+        let style: serde_json::Value =
+            serde_json::from_str(&run(&request).unwrap().style.unwrap()).unwrap();
+        let layers = style["layers"].as_array().unwrap();
+        assert!(layers.iter().any(|layer| layer["type"] == "hillshade"));
+        assert!(style.get("terrain").is_some());
+        let mut qml = request.clone();
+        qml.format = StyleFormat::Qml;
+        assert!(run(&qml).is_err());
+        assert!(
+            serde_json::from_value::<StyleRequest>(serde_json::json!({
+                "archive": "a.pmtiles", "relief": {"shade": true},
+            }))
+            .is_err()
+        );
     }
 
     #[test]

@@ -1,9 +1,9 @@
 //! The human command line: `compile`, `building-levels`, `search-index`,
-//! `search`, `fetch-sources`, `style`, `data-tiles`, `tile-sizes`, `inspect`, `verify`,
-//! `extract`, `diff`, `apply`, `update`, `pbf-info`, `pbf-merge`, `pbf-clip`,
+//! `search`, `fetch-sources`, `style`, `data-tiles`, `tile-sizes`, `features`, `inspect`,
+//! `verify`, `extract`, `diff`, `apply`, `update`, `pbf-info`, `pbf-merge`, `pbf-clip`,
 //! `changed-area`, `serve`, `martin-config`, `osm-layers`, `osm-tags`, `dem`, `contours`,
-//! `reproject`, `keygen`, `sign`,
-//! `verify-signature`, `capabilities`, `completions`, `help`, `--version`.
+//! `reproject`, `keygen`, `sign`, `verify-signature`, `capabilities`, `completions`, `help`,
+//! `--version`.
 //! Progress goes to stderr; stdout carries only what was asked for (help,
 //! the version, `--json`). Usage errors exit with 2, failures with 1, and
 //! a command stopped by Ctrl-C with 130 (see `interrupt`).
@@ -14,6 +14,7 @@ mod capabilities;
 mod compile;
 mod data_layers;
 mod data_tiles;
+mod features;
 mod help;
 mod martin;
 mod osm_layers;
@@ -62,6 +63,7 @@ enum Command {
     CompileRequest(RequestArgs),
     BuildingLevels(BuildingLevelsArgs),
     SearchIndex(search::SearchIndexArgs),
+    Features(features::FeaturesArgs),
     Search(search::SearchArgs),
     FetchSources(PathBuf),
     SchemaVerify {
@@ -144,6 +146,7 @@ pub fn main(args: Vec<OsString>) -> i32 {
         Command::CompileRequest(args) => compile_request(args),
         Command::BuildingLevels(args) => building_levels(args),
         Command::SearchIndex(args) => search::search_index(args),
+        Command::Features(args) => features::run(args),
         Command::Search(args) => search::search(args),
         Command::FetchSources(directory) => fetch_sources(&directory),
         Command::SchemaVerify { schema, json } => schema_verify(&schema, json),
@@ -221,6 +224,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         Some("compile") => parse_compile(rest),
         Some("building-levels") => parse_building_levels(rest),
         Some("search-index") => search::parse_search_index(rest),
+        Some("features") => features::parse(rest),
         Some("search") => search::parse_search(rest),
         Some("fetch-sources") => parse_fetch_sources(rest),
         Some("schema") => parse_schema(rest),
