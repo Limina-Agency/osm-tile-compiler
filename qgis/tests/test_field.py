@@ -483,7 +483,9 @@ def test_new_job_from_template(fake, provider, tmp_path, choice, template, schem
         assert [field.name() for field in layer.fields()][1:] == columns
         assert QgsWkbTypes.geometryType(layer.wkbType()).name == kinds[geometry]
         # The style and form were saved in the GeoPackage as the default.
-        assert layer.renderer().type() in ("singleSymbol", "categorizedSymbol")
+        spec = next(item for item in templates.TEMPLATES[template]["tables"] if item.name == table)
+        assert layer.renderer().type() == {"single": "singleSymbol", "categorized": "categorizedSymbol"}[spec.style[0]]
+        assert layer.editorWidgetSetup(1).type() == spec.fields[0].editor().type()
     group = QgsProject.instance().layerTreeRoot().findGroup("Job 7")
     assert group is not None and len(group.findLayers()) == len(schema)
     styles = yaml.safe_load(open(result["STYLES"]))
