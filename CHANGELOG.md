@@ -16,6 +16,11 @@
   versions, the job kinds the worker and the C ABI run, and the tile
   formats, built-in schemas and archive formats this build writes, for hosts
   that hide what a build lacks. It is also a job kind, `capabilities`.
+- Releases attach the Python bindings' abi3 wheels for the five release
+  targets (manylinux_2_28 on Linux), and sign the macOS binaries (with
+  notarization) and the Windows binary when the signing secrets are set
+  (`RELEASING.md`). `packaging/` holds a Homebrew formula and winget
+  manifests, which `scripts/fill-packaging.py` fills in for a release.
 - The job kinds live in the library's `osm_tile_compiler::jobs` module,
   shared by the C ABI and the worker, with an adapter for operations that
   follow the `run_foo(request, progress, cancelled)` convention.

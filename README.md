@@ -678,9 +678,10 @@ formats the compiler writes, and how their versions change.
 [`osm-tile-compiler-python`](osm-tile-compiler-python/README.md) wraps
 `compile`, `extract`, `update`, `diff`, `apply`, `inspect` and `verify` for
 Python 3.10 and later as abi3 wheels built with maturin, with progress
-callbacks, a `CancelToken` and Ctrl-C cancelling. It is not on PyPI yet: CI
-builds the wheels, and `scripts/check-python.sh` builds and tests one
-locally.
+callbacks, a `CancelToken` and Ctrl-C cancelling. It is not on PyPI yet:
+each GitHub release carries the wheels for Linux (manylinux, x86_64 and
+arm64), macOS (arm64 and x86_64) and Windows (x86_64), and
+`scripts/check-python.sh` builds and tests one locally.
 
 ```python
 import osm_tile_compiler as otc

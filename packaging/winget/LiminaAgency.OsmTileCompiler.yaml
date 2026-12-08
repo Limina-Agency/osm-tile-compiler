@@ -1,0 +1,7 @@
+# winget version manifest template; scripts/fill-packaging.py fills it in.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.9.0.schema.json
+PackageIdentifier: LiminaAgency.OsmTileCompiler
+PackageVersion: "@VERSION@"
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.9.0
