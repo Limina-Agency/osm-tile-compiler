@@ -119,6 +119,20 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
     },
     Command {
+        name: "osm-edits",
+        about: "Apply edits made to osm-layers GeoPackages to their extract",
+        arguments: File,
+        options: &[
+            ("--edits", File),
+            ("--output", File),
+            ("--change", File),
+            ("--upload-change", File),
+            ("--dry-run", Flag),
+            ("--threads", Text),
+            ("--json", Flag),
+        ],
+    },
+    Command {
         name: "osm-tags",
         about: "Count the tags of a PBF or an area of it",
         arguments: File,

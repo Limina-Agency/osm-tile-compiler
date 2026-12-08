@@ -168,7 +168,7 @@ fn srs(db: &Connection, srs_id: i64) -> Result<Option<Crs>, String> {
 }
 
 /// A GeoPackage geometry blob: its header, then WKB.
-fn gpkg_geometry(blob: &[u8]) -> Result<Option<geo_types::Geometry<f64>>, String> {
+pub(crate) fn gpkg_geometry(blob: &[u8]) -> Result<Option<geo_types::Geometry<f64>>, String> {
     if blob.len() < 8 || &blob[..2] != b"GP" {
         // Some writers store plain WKB.
         return wkb::parse(blob).map(|(geometry, _)| geometry);

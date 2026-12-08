@@ -470,6 +470,28 @@ osm-tile-compiler osm-tags berlin.osm.pbf --key amenity
 Objects that intersect the area are kept whole. From Rust,
 `run_osm_layers` and `run_osm_tag_census`. Filters, layers and attributes
 are in [docs/osm-layers.md](docs/osm-layers.md).
+
+### Edits from the field
+
+A team that fixes the map in QGIS edits the GeoPackage `osm-layers` wrote:
+tags (a corrected name, or its own `field:status=blocked`), moved points,
+reshaped ways, new points, lines and polygons, deleted features. `osm-edits`
+applies those edits to a copy of the extract, so the normal compile draws
+them, and can write them as OsmChange files, one without the team's
+`field:*` tags for upload to OpenStreetMap with JOSM. Edits from several
+teams' files are merged; an object two files change differently is listed
+as a conflict and left as it was:
+
+```sh
+osm-tile-compiler osm-layers region.osm.pbf --output team-a.gpkg --filter highway --filter amenity
+# ... edit team-a.gpkg (and team-b.gpkg) in QGIS ...
+osm-tile-compiler osm-edits region.osm.pbf --edits team-a.gpkg --edits team-b.gpkg \
+  --output region-edited.osm.pbf --change edits.osc --upload-change upload.osc
+```
+
+From Rust, `run_osm_edits`. What counts as an edit, and how ways keep their
+nodes, are in [docs/osm-edits.md](docs/osm-edits.md).
+
 ## Elevation tiles and reprojection
 
 `dem` turns elevation rasters (GeoTIFF or Cloud Optimized GeoTIFF, in any

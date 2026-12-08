@@ -4,6 +4,29 @@
 
 ### New
 
+- `osm-edits` (`run_osm_edits`, `docs/osm-edits.md`) applies the edits made
+  in QGIS to `osm-layers` GeoPackages to the extract they came from: tag
+  edits, moved points, reshaped ways (the nodes of unchanged vertices kept,
+  vertices snapped onto other ways joining them), new points, lines,
+  polygons and multipolygons, and deleted features (with the nodes nothing
+  else uses). It writes the edited extract with osm-pbf-ingest's
+  `apply_changes`, as `update` does, and with `--change` and
+  `--upload-change` OsmChange files, the second for JOSM without the
+  team's `field:*` tags or the objects whose only changes were those.
+  Several teams' files are merged; an object two files change differently
+  is reported as a conflict and left alone, and edits that cannot apply
+  (relation geometry, members of relations deleted) are reported as
+  skipped with the reason.
+- `osm-layers` GeoPackages hold two more tables for `osm-edits`:
+  `otc_source` (what they were extracted from) and `otc_original` (each
+  feature's object as written, with way node ids). `otc_source` is
+  registered as an attribute table, which keeps GDAL and QGIS from listing
+  `otc_original` as a layer (`docs/osm-layers.md`, version 1 in
+  `docs/formats.md`). The layers, and GeoJSON output, are unchanged.
+- `vector_out::VectorWriter` writes plain attribute tables beside the
+  layers (`add_table`, `write_row`, `register_table`), blob values, and
+  GDAL's `gpkg_ogr_contents` table.
+
 - The worker (`osm-tile-compiler [--parent-stdin] --request req.json`) runs
   every job kind of the C ABI: a request file holding the C ABI's envelope
   `{"abiVersion": 1, "kind": "...", "request": {...}}` runs that kind, with

@@ -29,6 +29,7 @@ Usage:
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>] [--mlt-as-mvt]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler osm-layers <INPUT.pbf> --output <FILE.gpkg|FILE.geojson> [--filter <EXPR>]... [OPTIONS]
+  osm-tile-compiler osm-edits <EXTRACT.pbf> --edits <FILE.gpkg>... --output <EDITED.pbf> [--change <FILE.osc>] [--upload-change <FILE.osc>] [--dry-run] [--json]
   osm-tile-compiler osm-tags <INPUT.pbf> [--bounds <W S E N> | --polygon <FILE>] [--key <K>] [--top <N>] [--json]
   osm-tile-compiler dem <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler contours <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
@@ -76,6 +77,7 @@ Usage:
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>] [--mlt-as-mvt]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler osm-layers <INPUT.pbf> --output <FILE.gpkg|FILE.geojson> [--filter <EXPR>]... [OPTIONS]
+  osm-tile-compiler osm-edits <EXTRACT.pbf> --edits <FILE.gpkg>... --output <EDITED.pbf> [--change <FILE.osc>] [--upload-change <FILE.osc>] [--dry-run] [--json]
   osm-tile-compiler osm-tags <INPUT.pbf> [--bounds <W S E N> | --polygon <FILE>] [--key <K>] [--top <N>] [--json]
   osm-tile-compiler dem <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler contours <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
@@ -161,6 +163,11 @@ Commands:
   osm-layers       Write the points, lines, polygons and routes of a PBF
                    that match tag filters, within an area, as GIS layers in a
                    GeoPackage or GeoJSON file, for QGIS and other GIS apps
+  osm-edits        Apply the edits made in QGIS to osm-layers GeoPackages
+                   (tags, moved, new and deleted features) to the extract
+                   they came from, writing the edited extract to compile and
+                   optionally the change as .osc files, one for upload with
+                   JOSM without the team's field:* tags
   osm-tags         Count the tags of a PBF, or of an area of it: the tagged
                    nodes, ways and relations, and per key how many objects
                    carry it and its most common values
@@ -533,6 +540,26 @@ OSM layers options (osm-layers, and osm-tags where marked *):
   --key <K>             osm-tags: count only this key and list all its values
   --top <N>             osm-tags: values listed per key [default: 20]
   --json                * Print the report as JSON on stdout
+
+OSM edits options:
+  EXTRACT.pbf           The extract the GeoPackages were written from
+  --edits <FILE>        A GeoPackage osm-layers wrote, as edited; repeat it for
+                        each team's file. An object two files change
+                        differently is listed as a conflict and left as it is
+  --output <FILE>       Edited extract to write; replaced if it exists
+  --change <FILE>       Also write the change as an OsmChange file (.osc),
+                        new objects with negative ids
+  --upload-change <FILE>
+                        Also write the change for upload with JOSM: without
+                        any field:* tag, and without the objects whose only
+                        changes were field:* tags
+  --dry-run             Report what would change, and write nothing
+  --threads <N>         Worker threads [default: available cores]
+  --json                Print the report as JSON on stdout
+  A feature's tags are its tags JSON with the tag columns that differ from
+  the original over it; a feature with an empty osm_id is new; an original
+  without its feature is a delete. See docs/osm-edits.md.
+
 DEM options:
   DEM.tif|DIR|URL|LIST.txt
                         Elevation rasters: GeoTIFF or COG files, directories

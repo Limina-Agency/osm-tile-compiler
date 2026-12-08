@@ -71,8 +71,9 @@
 //! ([`write_style_pack`]), and serves archives and a pack over HTTP for a
 //! preview ([`TileServer`]). For GIS applications it writes the objects of a
 //! PBF that match tag filters as GeoPackage or GeoJSON layers
-//! ([`run_osm_layers`], with the writer in [`vector_out`]) and counts its
-//! tags ([`run_osm_tag_census`]). It also tiles data layers without an OSM
+//! ([`run_osm_layers`], with the writer in [`vector_out`]), applies the
+//! edits made to those layers back to the PBF ([`run_osm_edits`]) and counts
+//! its tags ([`run_osm_tag_census`]). It also tiles data layers without an OSM
 //! extract ([`run_compile_data_layers`]), writes a QGIS style or the
 //! MapLibre one to a file ([`run_style`]) and a GeoJSON grid of an
 //! archive's tile sizes ([`run_tile_size_grid`]). [`jobs`] runs each of
@@ -108,6 +109,7 @@ pub mod martin;
 mod memory;
 mod mlt;
 mod omt;
+mod osm_edits;
 mod osm_layers;
 mod output;
 mod pbf_tools;
@@ -156,6 +158,10 @@ pub use omt::{
     MergeCacheStats, OMT_SCHEMA_VERSION, OsmDataInfo, PROFILE_REVISION as OMT_PROFILE_REVISION,
     SAR_LAYER, SAR_SCHEMA_VERSION, merge_cache_path,
     schema::{ExampleResult, Schema, TileSchema, shortbread},
+};
+pub use osm_edits::{
+    LOCAL_ID_BASE, OsmEditConflict, OsmEditIssue, OsmEditsReport, OsmEditsRequest, OsmObjectCounts,
+    run_osm_edits,
 };
 pub use osm_layers::{
     OSM_EDITS_TABLES_VERSION, OsmGeometry, OsmKeyCount, OsmLayerCount, OsmLayersReport,

@@ -24,9 +24,9 @@ mod fgb;
 mod geojson_reader;
 #[cfg(feature = "geoparquet")]
 mod geoparquet;
-mod gpkg;
+pub(crate) mod gpkg;
 mod shp;
-mod wkb;
+pub(crate) mod wkb;
 
 use crate::{CompileBounds, CompileError, LayerName};
 use geo_types::Geometry;
