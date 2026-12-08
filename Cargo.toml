@@ -41,9 +41,8 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 
-# osm-pbf-ingest's matching merge branch (random-access hint on the mapped
-# node store, the built-in splitter for sharded compiles, batched node lookups
-# and relation filtering for the read stage). Drop this once those changes are
-# released.
+# osm-pbf-ingest's feat/pbf-extract-writer branch (extract::extract_pbf, which
+# pbf-clip writes with), checked out beside this one while it is developed.
+# Switch to the pushed git branch, then drop this once it is released.
 [patch.crates-io]
-osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", branch = "chore/merge-continent-scale" }
+osm-pbf-ingest = { path = "/home/user/wt/ingest-pbf-tools" }
