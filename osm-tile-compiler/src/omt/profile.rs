@@ -16,6 +16,11 @@
 //! source.
 use super::types::{Feature, Source};
 
+// The read stage's area rules and relation assembly, for `crate::osm_layers`.
+// Re-exported here rather than from `omt/mod.rs` while the interop branch
+// changes that file; move them there when it is merged.
+pub(crate) use super::ingest::{assemble_area, way_area_views};
+
 /// What one OSM source adds to a profile's state.
 pub(crate) trait Contribution: Default + Send + 'static {
     /// Whether there is nothing to replay; empty contributions are dropped.
