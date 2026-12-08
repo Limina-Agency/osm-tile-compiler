@@ -895,9 +895,11 @@ fn render<P: profile::Profile>(
         pipeline::sort_budget(
             request.threads,
             request.sort_memory,
-            std::fs::metadata(&request.input_pbf)
-                .ok()
-                .map(|metadata| metadata.len()),
+            shard_input_bytes().or_else(|| {
+                std::fs::metadata(&request.input_pbf)
+                    .ok()
+                    .map(|metadata| metadata.len())
+            }),
         ),
         region,
         (request.min_zoom, request.max_zoom),
@@ -1142,6 +1144,20 @@ fn render<P: profile::Profile>(
         data_layers,
         features,
     })
+}
+
+/// Experiment (spatial sharding): the shards' bytes together, which the sort
+/// spills in proportion to; the input named on the command line is then only
+/// one shard (or an extract the shards came from).
+fn shard_input_bytes() -> Option<u64> {
+    let spec = std::env::var("OTC_SHARDS").ok()?;
+    let total = spec
+        .split(';')
+        .filter_map(|shard| shard.split_once('|'))
+        .filter_map(|(path, _)| std::fs::metadata(path).ok())
+        .map(|metadata| metadata.len())
+        .sum::<u64>();
+    (total > 0).then_some(total)
 }
 
 /// Experiment: the peak resident set size since the last reset, in KiB.

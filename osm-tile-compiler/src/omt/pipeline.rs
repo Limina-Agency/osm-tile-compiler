@@ -494,18 +494,22 @@ impl<P: Profile> Worker<'_, P> {
         );
         let mut index = 0u32;
         // The records of one zoom share everything but their tile and
-        // geometry (`emit_records`), so their attributes are encoded once,
-        // and the layer summary, which only keeps the earliest sequence
-        // number of what it sees, needs only the first of them.
-        let mut attrs_zoom = None;
+        // geometry (`emit_records`), and those of one attribute version
+        // share their attributes, so these are encoded once per version.
+        // The layer summary only keeps the earliest sequence number of what
+        // it sees, so it needs the first record of each zoom for the layer's
+        // zooms, and the attributes only of the first of each version: later
+        // records of the version carry the same fields with later sequences.
+        let mut attrs_version = None;
         let mut observed_zoom = None;
+        let mut observed_version = None;
         let attrs = &mut self.attrs_scratch;
         render::emit_records(
             feature,
             self.target.region,
             self.target.min_zoom,
             self.target.max_zoom,
-            &mut |record| {
+            &mut |record, version| {
                 let seq = Seq {
                     record: index,
                     ..seq
@@ -518,13 +522,18 @@ impl<P: Profile> Worker<'_, P> {
                 if observed_zoom != Some(record.zoom)
                     && !matches!(&record.geometry, TileGeometry::Line { paths, .. } if paths.is_empty())
                 {
-                    self.metadata.observe(record, seq);
+                    if observed_version == Some(version) {
+                        self.metadata.observe_zoom(record);
+                    } else {
+                        self.metadata.observe(record, seq);
+                        observed_version = Some(version);
+                    }
                     observed_zoom = Some(record.zoom);
                 }
-                if attrs_zoom != Some(record.zoom) {
+                if attrs_version != Some(version) {
                     attrs.clear();
                     super::record_codec::encode_split_attrs(&record.attrs, attrs);
-                    attrs_zoom = Some(record.zoom);
+                    attrs_version = Some(version);
                 }
                 self.sorter.add_record(record, seq, attrs)
             },
