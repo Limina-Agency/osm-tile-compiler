@@ -12,7 +12,7 @@ Usage:
   osm-tile-compiler fetch-sources <DIR>
   osm-tile-compiler schema verify <FILE.yml|shortbread> [--json]
   osm-tile-compiler schema layers <FILE.yml|shortbread|openmaptiles>
-  osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>]
+  osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>] [--terrain <URL>] [--contours <URL>]
   osm-tile-compiler style <ARCHIVE> --format qml [--output <FILE.qml>] [--schema <S>] [--sar] [--json]
   osm-tile-compiler inspect <FILE.pmtiles> [--json]
   osm-tile-compiler data-info <FILE>[,<KEY>=<VALUE>...] [--json]
@@ -30,6 +30,12 @@ Usage:
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler osm-layers <INPUT.pbf> --output <FILE.gpkg|FILE.geojson> [--filter <EXPR>]... [OPTIONS]
   osm-tile-compiler osm-tags <INPUT.pbf> [--bounds <W S E N> | --polygon <FILE>] [--key <K>] [--top <N>] [--json]
+  osm-tile-compiler dem <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
+  osm-tile-compiler contours <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
+  osm-tile-compiler reproject <X Y>... --from <CRS> --to <CRS|tile:Z>
+  osm-tile-compiler reproject <FILE.csv|-> --from <CRS> --to <CRS|tile:Z> [--output <FILE>]
+  osm-tile-compiler reproject <VECTOR> --to <CRS> --output <FILE.geojson> [--from <CRS>]
+  osm-tile-compiler reproject <RASTER.tif|DIR|URL>... --output <FILE.tif> [--to <CRS>] [OPTIONS]
   osm-tile-compiler keygen <FILE.key>
   osm-tile-compiler sign <FILE> --key <FILE.key> [--json]
   osm-tile-compiler verify-signature <FILE> [--trusted-key <KEY>]... [--signature <FILE.sig>] [--json]
@@ -53,7 +59,7 @@ Usage:
   osm-tile-compiler fetch-sources <DIR>
   osm-tile-compiler schema verify <FILE.yml|shortbread> [--json]
   osm-tile-compiler schema layers <FILE.yml|shortbread|openmaptiles>
-  osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>]
+  osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>] [--terrain <URL>] [--contours <URL>]
   osm-tile-compiler style <ARCHIVE> --format qml [--output <FILE.qml>] [--schema <S>] [--sar] [--json]
   osm-tile-compiler inspect <FILE.pmtiles> [--json]
   osm-tile-compiler data-info <FILE>[,<KEY>=<VALUE>...] [--json]
@@ -71,6 +77,12 @@ Usage:
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler osm-layers <INPUT.pbf> --output <FILE.gpkg|FILE.geojson> [--filter <EXPR>]... [OPTIONS]
   osm-tile-compiler osm-tags <INPUT.pbf> [--bounds <W S E N> | --polygon <FILE>] [--key <K>] [--top <N>] [--json]
+  osm-tile-compiler dem <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
+  osm-tile-compiler contours <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
+  osm-tile-compiler reproject <X Y>... --from <CRS> --to <CRS|tile:Z>
+  osm-tile-compiler reproject <FILE.csv|-> --from <CRS> --to <CRS|tile:Z> [--output <FILE>]
+  osm-tile-compiler reproject <VECTOR> --to <CRS> --output <FILE.geojson> [--from <CRS>]
+  osm-tile-compiler reproject <RASTER.tif|DIR|URL>... --output <FILE.tif> [--to <CRS>] [OPTIONS]
   osm-tile-compiler keygen <FILE.key>
   osm-tile-compiler sign <FILE> --key <FILE.key> [--json]
   osm-tile-compiler verify-signature <FILE> [--trusted-key <KEY>]... [--signature <FILE.sig>] [--json]
@@ -152,6 +164,16 @@ Commands:
   osm-tags         Count the tags of a PBF, or of an area of it: the tagged
                    nodes, ways and relations, and per key how many objects
                    carry it and its most common values
+  dem              Make raster-dem elevation tiles (Terrarium or Mapbox
+                   Terrain-RGB) for MapLibre hillshade and 3D terrain from
+                   GeoTIFF or Cloud Optimized GeoTIFF elevation rasters in
+                   any coordinate system, local or over HTTP
+  contours         Make contour lines from the same rasters as a vector
+                   tile layer, with heights and major lines marked
+  reproject        Transform coordinates between coordinate systems: X Y
+                   pairs, CSV lines or stdin (or the XYZ tile of each
+                   point); vector files, to GeoJSON; or rasters, to a Cloud
+                   Optimized GeoTIFF, on the Web Mercator tile grid if asked
   keygen           Write a new ed25519 signing key to FILE.key and its public
                    key to FILE.key.pub, for sign, diff --sign and
                    --trusted-key
@@ -511,6 +533,100 @@ OSM layers options (osm-layers, and osm-tags where marked *):
   --key <K>             osm-tags: count only this key and list all its values
   --top <N>             osm-tags: values listed per key [default: 20]
   --json                * Print the report as JSON on stdout
+DEM options:
+  DEM.tif|DIR|URL|LIST.txt
+                        Elevation rasters: GeoTIFF or COG files, directories
+                        of them (searched for .tif and .tiff), http:// or
+                        https:// URLs of COGs (read by range requests, so only
+                        the blocks the tiles need are downloaded), or .txt
+                        files listing any of these one per line. Where they
+                        overlap, the first given wins
+  --output <FILE>       Archive to write; replaced if it exists
+  --archive <FORMAT>    pmtiles or mbtiles [default: mbtiles for a .mbtiles
+                        --output, otherwise pmtiles]
+  --encoding <E>        terrarium or mapbox (Terrain-RGB), as the raster-dem
+                        source's encoding [default: terrarium]
+  --format <F>          png or webp (lossless) [default: png, smaller with
+                        this build's encoders]
+  --precision <P>       auto, full or a step in metres: heights are rounded
+                        to it. auto rounds to about 1/64 of a pixel's ground
+                        width, which hillshade and terrain cannot show, and
+                        halves the archive [default: auto]
+  --tile-size <N>       256 or 512 pixels [default: 512]
+  --min-zoom <N>        Lowest zoom [default: 0]
+  --max-zoom <N|auto>   Highest zoom; auto picks the first zoom whose pixels
+                        are as fine as the finest source's [default: auto]
+  --bounds <W S E N>    Only this box, in degrees [default: the sources']
+  --resampling <R>      nearest, bilinear or cubic [default: bilinear]
+  --nodata-height <M>   Height for pixels no source covers or that hold the
+                        source's nodata value [default: 0]
+  --band <N>            The band holding heights, from 1 [default: 1]
+  --source-crs <CRS>    The sources' coordinate system (EPSG:<code>, a PROJ
+                        string or WKT), over what their GeoKeys say
+  --source-nodata <V>   The sources' nodata value, over their GDAL_NODATA tag
+  --cache <SIZE>        Memory for source blocks, as 2G or 512M [default: 1G]
+  --threads <N>         Worker threads [default: available cores]
+  --scratch <DIR>       Where tiles wait before the archive is written
+                        [default: beside --output]
+  --name <TEXT>, --description <TEXT>, --attribution <HTML>
+                        Archive metadata
+  --json                Print the report as JSON on stdout
+  Only the highest zoom is warped from the sources (with their overviews,
+  as gdalwarp picks them); lower zooms average the zoom above. Style the
+  archive with a raster-dem source of the same encoding and tileSize.
+
+Contours options:
+  --output <FILE>       Archive to write; replaced if it exists
+  --interval <I>        auto, a minor interval in metres (majors every fifth),
+                        or MINOR:MAJOR such as 10:50. auto goes from 200:1000
+                        at z8 to 10:50 at z13 and above [default: auto]
+  --min-zoom <N>        Lowest zoom [default: 9]
+  --max-zoom <N>        Highest zoom [default: 14]
+  --layer <NAME>        The vector layer's name [default: contour]
+  --simplify <PX>       Douglas-Peucker tolerance in 256 px tile pixels; 0
+                        keeps every vertex [default: 0.5]
+  --bounds <W S E N>, --resampling <R>, --band <N>, --source-crs <CRS>,
+  --source-nodata <V>, --cache <SIZE>, --threads <N>, --scratch <DIR>,
+  --archive <FORMAT>, --name <TEXT>, --attribution <HTML>, --json
+                        As for dem
+  Each tile's grid is warped from the sources (no archive of heights is
+  needed) and traced with marching squares. Lines carry ele (metres, an
+  integer) and level (1 on major lines, 0 on minor ones); they stop where
+  no source has data.
+
+Reproject options:
+  --from <CRS>          The input's coordinate system: EPSG:<code>, a PROJ
+                        string or WKT. Needed for coordinates; for files, it
+                        overrides what they declare
+  --to <CRS|tile:Z>     The output's system; tile:Z writes the Z/X/Y of the
+                        XYZ tile holding each point instead [default for
+                        rasters: EPSG:3857]
+  --output <FILE>       Where to write: needed for vector files (.geojson, or
+                        .geojsonl for one feature a line) and rasters (.tif);
+                        coordinates go to stdout without it
+  --align <A>           Rasters: pixels (pixel edges on multiples of the
+                        resolution, as gdalwarp -tap) or web-mercator (pixels
+                        and blocks of the XYZ tile grid at --zoom, so each
+                        block is a tile and each overview a lower zoom; needs
+                        --to EPSG:3857) [default: pixels]
+  --zoom <N|auto>       With --align web-mercator: the zoom whose tiles' pixels
+                        are used; auto takes the first as fine as the finest
+                        source [default: auto]
+  --resolution <R>      Rasters: pixel size in the target's units [default:
+                        the finest source's, measured at its centre]
+  --bounds <W S E N>    Rasters: only this box, in degrees
+  --resampling <R>      nearest, bilinear or cubic [default: bilinear]
+  --block-size <N>      Rasters: 256 or 512 pixel blocks [default: 256]
+  --no-overviews        Rasters: write no overviews [default: halve until one
+                        block holds the image]
+  --band <N>, --source-nodata <V>, --cache <SIZE>, --threads <N>
+                        Rasters: as for dem
+  --json                Print the report as JSON on stdout (files only)
+  Coordinates are the first two fields of each line, split by commas, tabs
+  or spaces; other lines (headers) and fields pass through unchanged. Vector
+  files are read as compile --data reads them (GeoJSON, Shapefile,
+  GeoPackage, FlatGeobuf, GeoParquet). Rasters become one float32 band,
+  NaN where no source has data, DEFLATE-compressed, with average overviews.
 
 Building levels options:
   --threads <N>         Worker threads [default: available cores]; the archive
@@ -569,6 +685,18 @@ Style options:
                         local archive with a sar layer gets its styles too
   --json                Print what was written as JSON on stdout (with the
                         style itself when there is no --output)
+  --hillshade <URL>     Shade the relief from a raster-dem archive (as dem
+                        writes), above the land cover and below the water:
+                        a PMTiles path or URL, a TileJSON URL (.json) or a
+                        {z}/{x}/{y} tile URL
+  --terrain <URL>       As --hillshade, and raise the map in 3D from it
+  --dem-encoding <E>    The archive's encoding: terrarium or mapbox
+                        [default: terrarium]
+  --dem-tile-size <N>   The archive's tile size: 256 or 512 [default: 512]
+  --contours <URL>      Draw contour lines from an archive contours wrote,
+                        with heights along the major lines
+  --contour-layer <NAME>
+                        Its layer [default: contour]
 
 Layers: {LAYERS}; and sar, only when asked for
 Languages: {LANGUAGES}

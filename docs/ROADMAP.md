@@ -78,6 +78,21 @@ Depends on lane E step 4: GeoJSON, FlatGeobuf and GeoPackage overlays as
 extra layers; a second schema (Shortbread or Protomaps); Wikidata name
 translations; declarative profiles.
 
+## Lane H — Raster (osm-raster)
+
+New commands beside the basemap; the basemap's tiles are unchanged.
+
+1. ~~Warp COGs to Web Mercator without GDAL, benchmarked against gdalwarp~~:
+   `benchmarks/raster/README.md`.
+2. ~~`dem`: raster-dem tiles (Terrarium, Terrain-RGB) in PMTiles and MBTiles,
+   with inspect, verify and serve support~~: `docs/raster.md`.
+3. ~~`reproject`: points, vector files and rasters (to a Web Mercator COG);
+   Python functions~~: `docs/raster.md`.
+4. ~~Contour lines as a vector layer; hillshade and terrain in the style
+   pack~~: `docs/raster.md`. Precomputed hillshade tiles were left out:
+   MapLibre shades raster-dem tiles itself, so they would only duplicate
+   the elevation archive.
+
 ## Sequencing
 
 | Phase | In parallel |
