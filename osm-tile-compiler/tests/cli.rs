@@ -701,7 +701,7 @@ async fn compiles_monaco_into_a_valid_archive() {
         .map(|layer| layer["id"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(ids, ["place", "sar"]);
-    assert_eq!(metadata["sar_schema"], 1);
+    assert_eq!(metadata["sar_schema"], 2);
     let style: serde_json::Value =
         serde_json::from_slice(&run(["style", "sar.pmtiles", "--sar"]).stdout).unwrap();
     let sar_layers = style["layers"]
@@ -1526,6 +1526,109 @@ fn style_writes_a_qgis_style_with_format_qml() {
 }
 
 #[test]
+fn style_draws_the_style_blocks_of_a_schema_and_a_layer_styles_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = temp.path().join("field.yml");
+    std::fs::write(
+        &schema,
+        "sources: {osm: {type: osm}, team: {type: geojson, local_path: team.geojson}}\n\
+         layers:\n- id: segments\n  features: [{source: team}]\n  \
+         style: {fill: {color: '#ff000040'}, label: {text: '{name}'}}\n",
+    )
+    .unwrap();
+    let styles = temp.path().join("styles.yml");
+    std::fs::write(
+        &styles,
+        "layers: [{id: teams, style: {circle: {color: '#0000ff', radius: 5}}}]\n",
+    )
+    .unwrap();
+    let output = run([
+        "style".as_ref(),
+        "https://example.com/field.pmtiles".as_ref(),
+        "--schema-file".as_ref(),
+        schema.as_os_str(),
+        "--layer-styles".as_ref(),
+        styles.as_os_str(),
+        "--layer-styles-archive".as_ref(),
+        "https://example.com/overlay.pmtiles".as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let style: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ids = style["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        [
+            "segments-0-fill",
+            "segments-0-label",
+            "styles-teams-0-circle"
+        ]
+    );
+    assert_eq!(
+        style["sources"]["layer-styles"]["url"],
+        "pmtiles://https://example.com/overlay.pmtiles"
+    );
+
+    let qml = temp.path().join("field.qml");
+    let output = run([
+        "style".as_ref(),
+        "field.pmtiles".as_ref(),
+        "--format".as_ref(),
+        "qml".as_ref(),
+        "--schema-file".as_ref(),
+        schema.as_os_str(),
+        "--output".as_ref(),
+        qml.as_os_str(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("style blocks only"));
+    assert!(
+        std::fs::read_to_string(&qml)
+            .unwrap()
+            .contains("layer=\"segments\"")
+    );
+
+    std::fs::write(
+        &styles,
+        "layers: [{id: teams, style: {circle: {colour: red}}}]\n",
+    )
+    .unwrap();
+    for (args, expected) in [
+        (
+            vec!["--layer-styles".as_ref(), styles.as_os_str()],
+            "layers[0].style.circle: unknown key 'colour'",
+        ),
+        (
+            vec!["--layer-styles-archive".as_ref(), "o.pmtiles".as_ref()],
+            "--layer-styles-archive needs --layer-styles",
+        ),
+        (
+            vec![
+                "--schema-file".as_ref(),
+                schema.as_os_str(),
+                "--offline".as_ref(),
+                "pack".as_ref(),
+            ],
+            "--schema-file does not go with --offline",
+        ),
+    ] {
+        let output = run([OsStr::new("style"), "a.pmtiles".as_ref()]
+            .into_iter()
+            .chain(args.iter().copied()));
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            text(&output.stderr).contains(expected),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn worker_mode_still_reports_bad_arguments_as_error_events() {
     let usage = serde_json::json!({
         "protocolVersion": 1,
@@ -2128,4 +2231,85 @@ fn compile_and_features_write_geoparquet() {
     ]);
     assert_eq!(again.status.code(), Some(1), "{}", text(&again.stderr));
     assert!(text(&again.stderr).contains("refusing to replace"));
+}
+
+#[test]
+fn append_layers_adds_to_an_archive_and_refuses_taken_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    std::fs::write(
+        path("area.geojson"),
+        r#"{"type": "Feature", "properties": {"name": "Area"}, "geometry": {"type": "Polygon",
+          "coordinates": [[[7.40, 43.72], [7.44, 43.72], [7.44, 43.76], [7.40, 43.76], [7.40, 43.72]]]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        path("points.csv"),
+        "lon,lat,status\n7.42,43.73,blocked\n7.43,43.74,open\n",
+    )
+    .unwrap();
+    let base = run([
+        "data-tiles".as_ref(),
+        "--data".as_ref(),
+        format!("area={}", path("area.geojson").display()).as_ref(),
+        "--output".as_ref(),
+        path("base.pmtiles").as_os_str(),
+        "--min-zoom".as_ref(),
+        "10".as_ref(),
+        "--max-zoom".as_ref(),
+        "13".as_ref(),
+    ]);
+    assert!(base.status.success(), "{}", text(&base.stderr));
+    let points = format!("points={},zoom=12-13", path("points.csv").display());
+    let appended = run([
+        "append-layers".as_ref(),
+        path("base.pmtiles").as_os_str(),
+        "--data".as_ref(),
+        points.as_ref(),
+        "--output".as_ref(),
+        path("out.pmtiles").as_os_str(),
+        "--json".as_ref(),
+    ]);
+    assert!(appended.status.success(), "{}", text(&appended.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&appended.stdout).unwrap();
+    assert_eq!(report["layers"], serde_json::json!(["points"]));
+    assert_eq!(report["minZoom"], 10);
+    assert_eq!(report["maxZoom"], 13);
+    assert_eq!(report["dataLayers"][0]["features"], 2);
+    assert!(report["tilesChanged"].as_u64().unwrap() > 0);
+    assert!(report["tilesCopied"].as_u64().unwrap() > 0);
+    let verified = run(["verify".as_ref(), path("out.pmtiles").as_os_str()]);
+    assert!(verified.status.success(), "{}", text(&verified.stdout));
+
+    // The name is taken now: refused, unless merged.
+    let again = |data: &str, output: &str| {
+        run([
+            "append-layers".as_ref(),
+            path("out.pmtiles").as_os_str(),
+            "--data".as_ref(),
+            data.as_ref(),
+            "--output".as_ref(),
+            path(output).as_os_str(),
+        ])
+    };
+    let refused = again(&points, "refused.pmtiles");
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        text(&refused.stderr).contains("merge"),
+        "{}",
+        text(&refused.stderr)
+    );
+    assert!(!path("refused.pmtiles").exists());
+    let merged = again(&format!("{points},merge=true"), "merged.pmtiles");
+    assert!(merged.status.success(), "{}", text(&merged.stderr));
+    assert!(
+        text(&merged.stdout).contains("changed"),
+        "{}",
+        text(&merged.stdout)
+    );
+    // Not over the archive itself, and not without --output.
+    let same = again(&points, "out.pmtiles");
+    assert_eq!(same.status.code(), Some(1));
+    let usage = run(["append-layers".as_ref(), path("out.pmtiles").as_os_str()]);
+    assert_eq!(usage.status.code(), Some(2));
 }

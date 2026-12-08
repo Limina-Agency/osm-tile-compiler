@@ -66,7 +66,7 @@ Shortbread reads only the water polygons dataset, for its `ocean` layer, so
 - `--sar`, `--languages`, `--building-levels`, `--search-index` and the merge
   cache go by OpenMapTiles' layers and are refused.
 - Only the supplemental datasets the schema reads are fetched and read. A
-  schema with OSM sources only needs no `--sources`.
+  schema with OSM and file sources only needs no `--sources`.
 - OpenMapTiles' post-processing (merging buildings, landuse and roads,
   label density, ranks) applies to the OpenMapTiles schema only, even when
   another schema has a layer of the same name. Planetiler's custom maps do
@@ -94,9 +94,10 @@ leaves out or limits.
 - **Sources**: `type: osm` reads the compile's PBF. A `shapefile` or
   `geopackage` source whose `url` or `local_path` is the
   `water-polygons-split` dataset reads the water polygons from `--sources`.
-  Other files (Shapefile, GeoPackage, GeoJSON, FlatGeobuf, GeoParquet, CSV)
-  are refused for now; they will come with the data source layer.
-- **Layers**: `id`, `features`, `buffer`. `tile_post_process` is read and
+  Other `geojson`, `geopackage`, `shapefile`, `flatgeobuf`, `geoparquet`
+  and `csv` sources read a file of yours ([File sources](#file-sources)).
+- **Layers**: `id`, `features`, `buffer`, and `style`, which is ours
+  ([Style blocks](#style-blocks)). `tile_post_process` is read and
   ignored, with a warning that `schema verify` prints.
 - **Features**: `source`, `id`, `geometry`, `include_when`, `exclude_when`,
   `min_zoom`, `max_zoom`, `min_size`, `min_size_at_max_zoom`, `tolerance`,
@@ -127,3 +128,89 @@ leaves out or limits.
 Measures follow Planetiler: OSM geometries are read from 31-bit world
 coordinates, as Planetiler's node store keeps them, and areas and lengths in
 meters use its spherical formulas.
+
+## File sources
+
+A source may read a file of yours with the readers of the data layers
+([data-layers.md](data-layers.md)), reprojected to WGS84. Its features go
+through the same feature rules as OSM elements: `source: <name>` picks them,
+`include_when` and `exclude_when` test their attributes as tags, and
+`attributes`, zooms, `min_size` and the geometry types apply as they do to
+OSM data.
+
+```yaml
+sources:
+  osm: {type: osm}
+  team: {type: geopackage, local_path: data/field.gpkg}     # every table
+  segments: {type: geopackage, local_path: data/field.gpkg, table: segments}
+  notes: {type: geojson, local_path: data/notes.geojson}
+  roads: {type: shapefile, local_path: data/roads.shp, projection: EPSG:2180}
+  stations: {type: csv, local_path: data/stations.csv, csv: {longitude: x, latitude: y}}
+layers:
+  - id: segments
+    features:
+      - source: team
+        geometry: polygon
+        include_when: {status: [assigned, active]}
+        attributes:
+          - key: status
+          - key: layer
+            value: "${ feature.source_layer }"
+```
+
+| Key | |
+| --- | --- |
+| `type` | `geojson` (also newline-delimited GeoJSON, by its extension), `geopackage`, `shapefile` (the `.shp`, not a zip), `flatgeobuf`, `geoparquet` or `csv`. FlatGeobuf and GeoParquet need the `flatgeobuf` and `geoparquet` crate features, which the binary has. |
+| `local_path` | The file, relative to the schema's directory (to the working directory for a schema given as text). Files are not downloaded: a `url` alone works only when it is a local path or `file://` URL. |
+| `projection` | The coordinate system, overriding what the file declares: `EPSG:<code>`, a PROJ string or WKT, as a data layer's `crs`. |
+| `table` or `layer` | `geopackage`: the one feature table to read. Without it every feature table is read, as Planetiler does. |
+| `id_attribute` | The attribute whose whole-number value is the feature's id, as a data layer's. |
+| `csv` | `csv`: `{longitude, latitude, geometry, delimiter}`, the columns as a data layer's `csv` names them. |
+
+Attribute values become text tags (`3`, `1.5`, `true`), so `include_when:
+{lines: 3}` matches the number 3, and `type: integer` or `double` on an
+attribute writes a number again. `feature.source_layer` is the GeoPackage
+table, or the file's name without its extension; `feature.id` the feature's
+id; `feature.osm_type` is null. An example in `examples` names a file
+source as its `source`, and may give `source_layer`.
+
+A compile reads the files before the OSM extract, in and near its bounds,
+and a file that is missing or cannot be read fails it at once, naming the
+source. A file source with no features in the bounds is a warning. Their
+features are made once every OSM element is read. The file contents are not
+part of the schema's digest, so a resumed compile does not notice a file
+that changed.
+
+## Style blocks
+
+A layer may carry a `style`: how the `style` command draws it, in MapLibre
+and in QGIS, as [docs/styles.md](styles.md) describes.
+
+```yaml
+layers:
+  - id: segments
+    features: [...]
+    style:
+      - fill: {color: {match: status, values: {assigned: "#ffaa00", active: "#e63946"}, else: "#888888"}, opacity: 0.3}
+      - label: {text: "{name} {team}", size: 13}
+```
+
+```sh
+osm-tile-compiler style field.pmtiles --schema-file field.yml > style.json
+osm-tile-compiler style field.mbtiles --format qml --schema-file field.yml --output field.qml
+```
+
+The blocks are checked when the schema loads, like the rest of it, and
+`schema verify` reports their mistakes.
+
+## Compatibility with Planetiler
+
+Planetiler's custom map format defines `osm`, `shapefile`, `geopackage` and
+`geojson` sources with `type`, `url`, `local_path` and `projection`; those
+keys mean the same here, except that files are not downloaded and
+`local_path` is taken from the schema's directory. `flatgeobuf`,
+`geoparquet` and `csv` sources, and the `table`, `layer`, `id_attribute` and
+`csv` keys, are ours, as is a layer's `style`. A schema that uses them no
+longer runs in Planetiler; keep the styles in a layer styles file to share a
+schema with it. A key that neither Planetiler nor this compiler knows is
+still an error here.

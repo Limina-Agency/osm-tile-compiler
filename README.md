@@ -235,7 +235,9 @@ osm-tile-compiler style berlin.mbtiles --format qml --output berlin.qml
 ```
 
 See [docs/qgis.md](docs/qgis.md) for the steps, and for what QGIS's import
-of the MapLibre style leaves out.
+of the MapLibre style leaves out. `--layer-styles teams.yml` adds styles for
+data layers and overlays, written as [style blocks](docs/styles.md), to
+either format.
 
 ### Shell completions
 
@@ -330,7 +332,11 @@ Planetiler's custom map YAML: which layers, which OSM tags go into them,
 which attributes and from which zoom. A schema written for Planetiler's
 `generate-custom` compiles as it is, within the subset
 [docs/schemas.md](docs/schemas.md) lists, and `schema verify my-map.yml`
-runs the examples it carries. Shortbread is Planetiler 0.10.2's own
+runs the examples it carries. Besides OSM, a schema can read your own
+GeoJSON, GeoPackage, Shapefile, FlatGeobuf, GeoParquet or CSV files through
+the same feature rules, and a layer can say how it is drawn (`style`, see
+[docs/styles.md](docs/styles.md)), which `style --schema-file` turns into
+MapLibre layers or a QGIS style. Shortbread is Planetiler 0.10.2's own
 `shortbread.yml`; on Berlin the archive has the same features and geometry
 as Planetiler's in all 26 layers. Schemas are data, not scripts, so they are
 as safe to load on a phone as any other input.
@@ -360,6 +366,15 @@ OSM extract, as an overlay for any basemap:
 
 ```sh
 osm-tile-compiler data-tiles --data "districts=bezirke.json,zoom=8-14" --output districts.pmtiles
+```
+
+`append-layers` adds layers to an archive that is already compiled, for
+someone who has the `.pmtiles` but not the extract, as Tippecanoe's
+`tile-join` does. The tiles the new features reach take a new layer, tiled
+as `data-tiles` tiles it; every other tile is copied byte for byte:
+
+```sh
+osm-tile-compiler append-layers berlin.pmtiles --data "teams=sectors.gpkg" --output berlin-teams.pmtiles
 ```
 
 ### Without the supplemental datasets
@@ -428,8 +443,12 @@ drinking water, emergency points (mountain rescue, access points with their
 numbers, phones, defibrillators), helicopter landing sites, hazards (power
 lines, cliffs, caves, mine shafts) and trails graded by `sac_scale`, at zooms
 10 to 14 with no label grid dropping any. The OpenMapTiles layers are the
-same with or without it, and the metadata says `"sar_schema": 1`. `style
---sar` draws it above the basemap. Its schema is in [docs/sar.md](docs/sar.md).
+same with or without it, and the metadata says `"sar_schema": 2`. Version 2
+adds the `status` class: roads, paths and bridges a field team marked with
+`field:status` (`open`, `closed`, `blocked`, `flooded`, `damaged`,
+`destroyed`), with when, who and a note, and `obstacle=*`. `style --sar`
+draws it above the basemap, status lines coloured by status. Its schema is
+in [docs/sar.md](docs/sar.md).
 
 ## Offline search
 
@@ -470,6 +489,27 @@ osm-tile-compiler osm-tags berlin.osm.pbf --key amenity
 Objects that intersect the area are kept whole. From Rust,
 `run_osm_layers` and `run_osm_tag_census`. Filters, layers and attributes
 are in [docs/osm-layers.md](docs/osm-layers.md).
+
+### Edits from the field
+
+A team that fixes the map in QGIS edits the GeoPackage `osm-layers` wrote:
+tags (a corrected name, or its own `field:status=blocked`), moved points,
+reshaped ways, new points, lines and polygons, deleted features. `osm-edits`
+applies those edits to a copy of the extract, so the normal compile draws
+them, and can write them as OsmChange files, one without the team's
+`field:*` tags for upload to OpenStreetMap with JOSM. Edits from several
+teams' files are merged; an object two files change differently is listed
+as a conflict and left as it was:
+
+```sh
+osm-tile-compiler osm-layers region.osm.pbf --output team-a.gpkg --filter highway --filter amenity
+# ... edit team-a.gpkg (and team-b.gpkg) in QGIS ...
+osm-tile-compiler osm-edits region.osm.pbf --edits team-a.gpkg --edits team-b.gpkg \
+  --output region-edited.osm.pbf --change edits.osc --upload-change upload.osc
+```
+
+From Rust, `run_osm_edits`. What counts as an edit, and how ways keep their
+nodes, are in [docs/osm-edits.md](docs/osm-edits.md).
 
 ## Features for GIS tools
 
@@ -513,7 +553,17 @@ osm-tile-compiler reproject 426857.988 5427937.523 --from EPSG:32634 --to EPSG:4
 osm-tile-compiler reproject utm34.tif -o dem-3857.tif --align web-mercator
 ```
 
-No GDAL or PROJ is needed. Options, sizes and the GDAL comparison are in
+Several sources merge into one DEM: a drone or LiDAR survey over a national
+DEM over GLO-30, each source with a priority and the datum its heights are
+measured from (ellipsoidal heights are moved onto the EGM2008 geoid, bundled),
+and `--blend` feathers the seams so that hillshade shows no steps:
+
+```sh
+osm-tile-compiler dem "drone.tif,vertical=ellipsoid,offset=-1.5" glo30/ -o terrain.pmtiles --blend 50
+```
+
+No GDAL or PROJ is needed. Options, sizes, the GDAL comparison and the job
+kinds (`dem`, `contours`, `raster_mosaic`) are in
 [docs/raster.md](docs/raster.md).
 
 ## Checking archives

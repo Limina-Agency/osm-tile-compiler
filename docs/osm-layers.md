@@ -95,6 +95,18 @@ object (`{"highway":"primary","name":"Unter den Linden"}`), which QGIS reads
 with `map_get(json_to_map("tags"), 'name')`. Without `--tags`, `--all-tags`
 is the default.
 
+## Tables for edits
+
+A GeoPackage also holds `otc_source`, what the layers were extracted from
+and how (the PBF's path, size and modification time, the filters, the area,
+the version and time), and `otc_original`, each feature's object as it was
+written: its layer, `osm_type`, `osm_id`, every tag as JSON, its geometry as
+WKB and, for ways, its node ids. `osm-edits` compares the edited layers with
+them to apply the edits to the PBF ([osm-edits.md](osm-edits.md) describes
+both tables). They are plain tables, not in `gpkg_contents`; GDAL and QGIS
+still list them as tables without geometry, and the QGIS field plugin leaves
+them out. A GeoJSON file holds neither.
+
 ## Area
 
 `--bounds W S E N` or `--polygon FILE` (GeoJSON or an Osmosis `.poly` file,
@@ -198,3 +210,12 @@ the polygon counts by building ways that are also members of a
 multipolygon, which GDAL leaves out and `osm-layers` writes beside the
 relation. GDAL reads the whole file whatever the area; `osm-layers` reads
 less the smaller it is.
+
+The times above were measured before GeoPackages held the tables for edits.
+`otc_original` repeats each feature's tags and geometry, so a GeoPackage is
+about twice as large and takes 10 to 30% longer to write. Measured the same
+way, before and after: highway lines 2.7 s and 167 MiB, then 3.2 s and
+326 MiB; building polygons 2.4 s and 186 MiB, then 3.2 s and 391 MiB; every
+highway 3.3 s and 196 MiB, then 3.6 s and 378 MiB; every highway in the box
+1.1 s, then 1.2 s. Peak memory is unchanged, and GeoJSON output is not
+affected.

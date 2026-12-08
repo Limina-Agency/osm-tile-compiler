@@ -15,6 +15,7 @@ from qgis.core import (
     QgsMapBoxGlStyleConversionContext,
     QgsMapBoxGlStyleConverter,
     QgsProviderRegistry,
+    QgsRasterLayer,
     QgsVectorLayer,
     QgsVectorTileLayer,
 )
@@ -63,6 +64,36 @@ def xyz_uri(url, min_zoom=0, max_zoom=14):
     uri.setParam("zmin", str(int(min_zoom)))
     uri.setParam("zmax", str(int(max_zoom)))
     return bytes(uri.encodedUri()).decode()
+
+
+#: The XYZ provider's ``interpretation`` for each raster-dem encoding the
+#: compiler writes (QGIS 3.40+ decodes the tiles to one float32 band of
+#: heights, so the layer works as an elevation source, in identify and in
+#: profiles).
+TERRAIN_INTERPRETATIONS = {"terrarium": "terrariumterrain", "mapbox": "maptilerterrain"}
+
+
+def terrain_uri(url, encoding="terrarium", min_zoom=0, max_zoom=14, tile_size=256):
+    """The ``wms`` provider URI of an XYZ raster-dem source whose tiles QGIS
+    reads as heights: ``interpretation=terrariumterrain`` (Terrarium) or
+    ``maptilerterrain`` (Mapbox/MapTiler Terrain-RGB)."""
+    interpretation = TERRAIN_INTERPRETATIONS.get(str(encoding or "terrarium").lower())
+    if interpretation is None:
+        raise ValueError(f"unknown raster-dem encoding '{encoding}' (terrarium or mapbox)")
+    uri = QgsDataSourceUri()
+    uri.setParam("type", "xyz")
+    uri.setParam("url", url)
+    uri.setParam("zmin", str(int(min_zoom)))
+    uri.setParam("zmax", str(int(max_zoom)))
+    if int(tile_size or 256) == 512:
+        uri.setParam("tilePixelRatio", "2")
+    uri.setParam("interpretation", interpretation)
+    return bytes(uri.encodedUri()).decode()
+
+
+def terrain_layer(url, name, encoding="terrarium", min_zoom=0, max_zoom=14, tile_size=256):
+    """A raster layer of heights from an XYZ raster-dem URL template."""
+    return QgsRasterLayer(terrain_uri(url, encoding, min_zoom, max_zoom, tile_size), name, "wms")
 
 
 def fetch_style(backend, archive, sar=False, tile_format=None):
@@ -138,10 +169,13 @@ def vector_layers(path, base_name=None):
     file (only the valid ones)."""
     base_name = base_name or os.path.splitext(os.path.basename(str(path)))[0]
     layers = []
-    details = QgsProviderRegistry.instance().querySublayers(str(path))
+    # The bookkeeping tables osm-layers adds are not layers to show.
+    details = [
+        detail
+        for detail in QgsProviderRegistry.instance().querySublayers(str(path))
+        if detail.providerKey() == "ogr" and detail.name() not in ("otc_source", "otc_original")
+    ]
     for detail in details:
-        if detail.providerKey() != "ogr":
-            continue
         name = base_name
         if len(details) > 1 and detail.name():
             name = f"{base_name} {detail.name()}"

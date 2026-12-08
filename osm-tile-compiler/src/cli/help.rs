@@ -6,6 +6,7 @@ Usage:
   osm-tile-compiler compile --area <NAME> --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
   osm-tile-compiler compile --request <REQUEST.json> [--threads <N>] [--json]
   osm-tile-compiler data-tiles --data <LAYER>=<FILE>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
+  osm-tile-compiler append-layers <ARCHIVE> --data <LAYER>=<FILE>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler building-levels <INPUT.pmtiles> <OUTPUT.pmtiles> [--threads <N>]
   osm-tile-compiler search-index <INPUT.pmtiles> [--output <FILE.idx>] [--threads <N>] [--json]
   osm-tile-compiler search <FILE.idx|FILE.pmtiles> <QUERY>... [--near <LON LAT>] [OPTIONS]
@@ -15,6 +16,7 @@ Usage:
   osm-tile-compiler schema layers <FILE.yml|shortbread|openmaptiles>
   osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>] [--terrain <URL>] [--contours <URL>]
   osm-tile-compiler style <ARCHIVE> --format qml [--output <FILE.qml>] [--schema <S>] [--sar] [--json]
+  osm-tile-compiler style <ARCHIVE> [--format qml] [--schema-file <S.yml>] [--layer-styles <STYLES.yml> [--layer-styles-archive <URL>]]
   osm-tile-compiler inspect <FILE.pmtiles> [--json]
   osm-tile-compiler data-info <FILE>[,<KEY>=<VALUE>...] [--json]
   osm-tile-compiler verify <FILE.pmtiles> [--json]
@@ -30,6 +32,7 @@ Usage:
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>] [--mlt-as-mvt]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler osm-layers <INPUT.pbf> --output <FILE.gpkg|FILE.geojson> [--filter <EXPR>]... [OPTIONS]
+  osm-tile-compiler osm-edits <EXTRACT.pbf> --edits <FILE.gpkg>... --output <EDITED.pbf> [--change <FILE.osc>] [--upload-change <FILE.osc>] [--dry-run] [--json]
   osm-tile-compiler osm-tags <INPUT.pbf> [--bounds <W S E N> | --polygon <FILE>] [--key <K>] [--top <N>] [--json]
   osm-tile-compiler dem <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler contours <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
@@ -54,6 +57,7 @@ Usage:
   osm-tile-compiler compile --area <NAME> --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
   osm-tile-compiler compile --request <REQUEST.json> [--threads <N>] [--json]
   osm-tile-compiler data-tiles --data <LAYER>=<FILE>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
+  osm-tile-compiler append-layers <ARCHIVE> --data <LAYER>=<FILE>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler building-levels <INPUT.pmtiles> <OUTPUT.pmtiles> [--threads <N>]
   osm-tile-compiler search-index <INPUT.pmtiles> [--output <FILE.idx>] [--threads <N>] [--json]
   osm-tile-compiler search <FILE.idx|FILE.pmtiles> <QUERY>... [--near <LON LAT>] [OPTIONS]
@@ -63,6 +67,7 @@ Usage:
   osm-tile-compiler schema layers <FILE.yml|shortbread|openmaptiles>
   osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>] [--terrain <URL>] [--contours <URL>]
   osm-tile-compiler style <ARCHIVE> --format qml [--output <FILE.qml>] [--schema <S>] [--sar] [--json]
+  osm-tile-compiler style <ARCHIVE> [--format qml] [--schema-file <S.yml>] [--layer-styles <STYLES.yml> [--layer-styles-archive <URL>]]
   osm-tile-compiler inspect <FILE.pmtiles> [--json]
   osm-tile-compiler data-info <FILE>[,<KEY>=<VALUE>...] [--json]
   osm-tile-compiler verify <FILE.pmtiles> [--json]
@@ -78,6 +83,7 @@ Usage:
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>] [--mlt-as-mvt]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler osm-layers <INPUT.pbf> --output <FILE.gpkg|FILE.geojson> [--filter <EXPR>]... [OPTIONS]
+  osm-tile-compiler osm-edits <EXTRACT.pbf> --edits <FILE.gpkg>... --output <EDITED.pbf> [--change <FILE.osc>] [--upload-change <FILE.osc>] [--dry-run] [--json]
   osm-tile-compiler osm-tags <INPUT.pbf> [--bounds <W S E N> | --polygon <FILE>] [--key <K>] [--top <N>] [--json]
   osm-tile-compiler dem <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler contours <DEM.tif|DIR|URL|LIST.txt>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
@@ -100,6 +106,9 @@ Commands:
   data-tiles       Tile data layers (--data, --data-layers) alone into a new
                    archive, without an OSM extract: an overlay to draw over
                    a basemap
+  append-layers    Add data layers to an archive already compiled, into a
+                   new archive, without the OSM extract: the tiles they reach
+                   take new layers, the others are copied byte for byte
   building-levels  Write the building levels of a compiled archive to a new
                    PMTiles archive: its buildings as boxes for far views
   search-index     Write the search index of a compiled archive beside it, as
@@ -123,7 +132,8 @@ Commands:
                    'pmtiles://' is prepended unless present. With --offline,
                    write it to a directory with its fonts and icons instead;
                    with --format qml, write a QGIS style for the archive's
-                   vector tile layer
+                   vector tile layer. --schema-file and --layer-styles add
+                   the style blocks of a schema and of a layer styles file
   inspect          Describe a PMTiles archive: header, metadata, tile sizes per
                    zoom and the largest tiles, and any problems 'verify' finds
   data-info        Describe a vector data file as compile --data reads it:
@@ -167,6 +177,11 @@ Commands:
   osm-layers       Write the points, lines, polygons and routes of a PBF
                    that match tag filters, within an area, as GIS layers in a
                    GeoPackage or GeoJSON file, for QGIS and other GIS apps
+  osm-edits        Apply the edits made in QGIS to osm-layers GeoPackages
+                   (tags, moved, new and deleted features) to the extract
+                   they came from, writing the edited extract to compile and
+                   optionally the change as .osc files, one for upload with
+                   JOSM without the team's field:* tags
   osm-tags         Count the tags of a PBF, or of an area of it: the tagged
                    nodes, ways and relations, and per key how many objects
                    carry it and its most common values
@@ -377,6 +392,25 @@ Data tiles options:
                         and their attributions]
   --json                Print the report as JSON on stdout
 
+Append layers options:
+  --data <LAYER>=<FILE>[,<KEY>=<VALUE>...], --data-layers <FILE.json>
+                        The layers to add, as for data-tiles; at least one. A
+                        layer the archive already has is refused unless its
+                        value has merge=true (\"merge\": true in the file),
+                        which appends the features to it
+  --output <FILE>       Archive to write, PMTiles or MBTiles by its
+                        extension; must not exist yet and must not be ARCHIVE
+  --min-zoom <N>, --max-zoom <N>
+                        Zooms to add the layers at, within the archive's
+                        [default: the archive's]; a layer's own zooms narrow
+                        them
+  --json                Print the report as JSON on stdout
+  ARCHIVE is PMTiles or MBTiles of MVT or MLT tiles. The layers are tiled as
+  data-tiles tiles them and added after each tile's own layers, which keep
+  their bytes; tiles the archive lacks are created. The metadata lists the
+  new layers with their fields, their files and credits, and bounds grown
+  to hold them.
+
 Tile sizes options:
   --output <FILE>       GeoJSON to write; one already there is replaced
   --zoom <N>            List this zoom; repeat for more [default: every zoom]
@@ -544,14 +578,47 @@ OSM layers options (osm-layers, and osm-tags where marked *):
   --key <K>             osm-tags: count only this key and list all its values
   --top <N>             osm-tags: values listed per key [default: 20]
   --json                * Print the report as JSON on stdout
+
+OSM edits options:
+  EXTRACT.pbf           The extract the GeoPackages were written from
+  --edits <FILE>        A GeoPackage osm-layers wrote, as edited; repeat it for
+                        each team's file. An object two files change
+                        differently is listed as a conflict and left as it is
+  --output <FILE>       Edited extract to write; replaced if it exists
+  --change <FILE>       Also write the change as an OsmChange file (.osc),
+                        new objects with negative ids
+  --upload-change <FILE>
+                        Also write the change for upload with JOSM: without
+                        any field:* tag, and without the objects whose only
+                        changes were field:* tags
+  --dry-run             Report what would change, and write nothing
+  --threads <N>         Worker threads [default: available cores]
+  --json                Print the report as JSON on stdout
+  A feature's tags are its tags JSON with the tag columns that differ from
+  the original over it; a feature with an empty osm_id is new; an original
+  without its feature is a delete. See docs/osm-edits.md.
+
 DEM options:
-  DEM.tif|DIR|URL|LIST.txt
+  DEM.tif|DIR|URL|LIST.txt[,<KEY>=<VALUE>...]
                         Elevation rasters: GeoTIFF or COG files, directories
                         of them (searched for .tif and .tiff), http:// or
                         https:// URLs of COGs (read by range requests, so only
                         the blocks the tiles need are downloaded), or .txt
                         files listing any of these one per line. Where they
-                        overlap, the first given wins
+                        overlap, the first given wins. Keys:
+                        vertical=geoid|ellipsoid (ellipsoidal heights, as
+                        from GNSS-referenced drone or LiDAR surveys, are moved
+                        onto the geoid that GLO-30 and national DEMs use),
+                        offset=<M> (metres added to every height) and
+                        priority=<N> (higher wins, before the order given)
+  --blend <M>           Where a source ends (its edge or its nodata) over
+                        another, fade between them over this many metres
+                        instead of switching at once [default: 0]
+  --geoid <NAME|FILE>   The geoid vertical=ellipsoid sources are moved onto:
+                        egm2008 (GLO-30's) or egm96 (SRTM's), bundled as 15'
+                        grids, or a GeoTIFF of undulations in metres, such as
+                        PROJ's full us_nga_egm08_25.tif or a national model
+                        [default: egm2008]
   --output <FILE>       Archive to write; replaced if it exists
   --archive <FORMAT>    pmtiles or mbtiles [default: mbtiles for a .mbtiles
                         --output, otherwise pmtiles]
@@ -597,9 +664,10 @@ Contours options:
   --simplify <PX>       Douglas-Peucker tolerance in 256 px tile pixels; 0
                         keeps every vertex [default: 0.5]
   --bounds <W S E N>, --resampling <R>, --band <N>, --source-crs <CRS>,
-  --source-nodata <V>, --cache <SIZE>, --threads <N>, --scratch <DIR>,
-  --archive <FORMAT>, --name <TEXT>, --attribution <HTML>, --json
-                        As for dem
+  --source-nodata <V>, --blend <M>, --geoid <G>, --cache <SIZE>,
+  --threads <N>, --scratch <DIR>, --archive <FORMAT>, --name <TEXT>,
+  --attribution <HTML>, --json
+                        As for dem; sources take the same keys
   Each tile's grid is warped from the sources (no archive of heights is
   needed) and traced with marching squares. Lines carry ele (metres, an
   integer) and level (1 on major lines, 0 on minor ones); they stop where
@@ -630,8 +698,8 @@ Reproject options:
   --block-size <N>      Rasters: 256 or 512 pixel blocks [default: 256]
   --no-overviews        Rasters: write no overviews [default: halve until one
                         block holds the image]
-  --band <N>, --source-nodata <V>, --cache <SIZE>, --threads <N>
-                        Rasters: as for dem
+  --band <N>, --source-nodata <V>, --blend <M>, --geoid <G>, --cache <SIZE>,
+  --threads <N>         Rasters: as for dem; sources take the same keys
   --json                Print the report as JSON on stdout (files only)
   Coordinates are the first two fields of each line, split by commas, tabs
   or spaces; other lines (headers) and fields pass through unchanged. Vector
@@ -696,6 +764,16 @@ Style options:
                         local archive with a sar layer gets its styles too
   --json                Print what was written as JSON on stdout (with the
                         style itself when there is no --output)
+  --schema-file <FILE>  The archive's YAML schema: draw the style blocks of
+                        its layers after the basemap; with no layer the
+                        basemap style draws, the style holds only these
+  --layer-styles <FILE> A layer styles file (docs/styles.md): style blocks for
+                        data layers and overlays, drawn after everything else.
+                        For a local archive of data layers alone, the style
+                        holds only these
+  --layer-styles-archive <URL>
+                        The archive the layer styles' layers are in, when not
+                        ARCHIVE (an overlay); MapLibre only
   --hillshade <URL>     Shade the relief from a raster-dem archive (as dem
                         writes), above the land cover and below the water:
                         a PMTiles path or URL, a TileJSON URL (.json) or a

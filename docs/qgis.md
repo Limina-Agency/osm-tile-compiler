@@ -70,6 +70,19 @@ points are drawn as coloured circles instead.
 From Rust, the `run_style` job takes a `StyleRequest` with
 `format: "qml"`. Without an `output`, the report carries the style.
 
+An archive compiled with a YAML schema whose layers carry `style` blocks,
+or with data layers, gets their styles too:
+
+```sh
+osm-tile-compiler style field.mbtiles --format qml --schema-file field.yml \
+  --layer-styles teams.yml --output field.qml
+```
+
+Without the basemap's layers in the schema (or, with `--layer-styles` alone,
+in a local archive's metadata) the QML holds only those styles. Colours by
+category or range become a style per class, as QGIS's categorized and
+graduated renderers list them ([styles.md](styles.md)).
+
 ## Compared with QGIS's import of the MapLibre style
 
 QGIS converts a MapLibre style when it loads one from a Style URL or a

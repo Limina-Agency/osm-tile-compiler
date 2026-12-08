@@ -198,7 +198,7 @@ const AREA_KEYS: [&str; 19] = [
 /// Whether a closed way's tags make it an area when its `area` tag does not
 /// say: one of [`AREA_KEYS`], or a platform (GDAL's `highway=platform` and
 /// `public_transport=platform`).
-fn area_tags(tags: &Tags) -> bool {
+pub(crate) fn area_tags(tags: &Tags) -> bool {
     AREA_KEYS.iter().any(|key| tags.contains_key(key))
         || tags.get("highway") == Some("platform")
         || tags.get("public_transport") == Some("platform")
@@ -348,6 +348,176 @@ impl Plan {
     }
 }
 
+/// The version of the `otc_source` and `otc_original` tables, recorded as
+/// `otc_version` in `otc_source` (`docs/osm-edits.md`).
+pub const OSM_EDITS_TABLES_VERSION: u32 = 1;
+
+/// Writes the `otc_original` rows of a GeoPackage: each feature's object as
+/// it was written, which `osm-edits` compares the edited layers with.
+struct Originals {
+    table: Option<usize>,
+    wkb: Vec<u8>,
+    refs: String,
+}
+
+impl Originals {
+    fn new(writer: &mut VectorWriter) -> Result<Self, CompileError> {
+        let table = if writer.format() == VectorFormat::GeoPackage {
+            Some(writer.add_table(
+                "otc_original",
+                &[
+                    Column::new("layer", ColumnType::Text),
+                    Column::new("osm_type", ColumnType::Text),
+                    Column::new("osm_id", ColumnType::Integer),
+                    Column::new("tags", ColumnType::Text),
+                    Column::new("geom", ColumnType::Blob),
+                    Column::new("node_refs", ColumnType::Text),
+                ],
+                None,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            table,
+            wkb: Vec::new(),
+            refs: String::new(),
+        })
+    }
+
+    /// Writes a feature to its layer and, in a GeoPackage, its original.
+    #[allow(clippy::too_many_arguments)]
+    fn write(
+        &mut self,
+        writer: &mut VectorWriter,
+        plan: &Plan,
+        layer: &'static str,
+        osm_type: &'static str,
+        id: i64,
+        tags: &Tags,
+        geometry: &Geometry<f64>,
+        node_ids: Option<&[i64]>,
+    ) -> Result<(), CompileError> {
+        let mut values = plan.values(osm_type, id, tags);
+        writer.write(plan.layer_of[layer], geometry, &values)?;
+        let Some(table) = self.table else {
+            return Ok(());
+        };
+        let json = match (plan.all_tags, values.pop()) {
+            (true, Some(Value::Text(json))) => json,
+            _ => tags_json(tags),
+        };
+        // As the layer stores it, so that an unchanged feature's geometry
+        // has the same bytes.
+        self.wkb.clear();
+        match geometry {
+            Geometry::Polygon(polygon) if layer == POLYGONS => crate::vector_out::to_wkb(
+                &Geometry::MultiPolygon(geo_types::MultiPolygon(vec![polygon.clone()])),
+                &mut self.wkb,
+            ),
+            _ => crate::vector_out::to_wkb(geometry, &mut self.wkb),
+        }
+        let refs = match node_ids {
+            Some(ids) => {
+                use std::fmt::Write as _;
+                self.refs.clear();
+                self.refs.push_str("[[");
+                for (i, id) in ids.iter().enumerate() {
+                    if i > 0 {
+                        self.refs.push(',');
+                    }
+                    let _ = write!(self.refs, "{id}");
+                }
+                self.refs.push_str("]]");
+                Value::Text(self.refs.clone())
+            }
+            None => Value::Null,
+        };
+        writer.write_row(
+            table,
+            &[
+                Value::text(layer),
+                Value::text(osm_type),
+                Value::Integer(id),
+                Value::Text(json),
+                Value::Blob(self.wkb.clone()),
+                refs,
+            ],
+        )
+    }
+}
+
+/// Writes the `otc_source` table of a GeoPackage: what it was extracted
+/// from, and how.
+fn write_source(writer: &mut VectorWriter, request: &OsmLayersRequest) -> Result<(), CompileError> {
+    if writer.format() != VectorFormat::GeoPackage {
+        return Ok(());
+    }
+    let table = writer.add_table(
+        "otc_source",
+        &[
+            Column::new("key", ColumnType::Text),
+            Column::new("value", ColumnType::Text),
+        ],
+        Some("key"),
+    )?;
+    let metadata = std::fs::metadata(&request.input).ok();
+    let extract = std::fs::canonicalize(&request.input).unwrap_or_else(|_| request.input.clone());
+    let seconds = |time: std::time::SystemTime| {
+        time.duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64)
+    };
+    let text = |value: String| Value::Text(value);
+    let rows = [
+        ("extract", text(extract.display().to_string())),
+        (
+            "extract_size",
+            metadata
+                .as_ref()
+                .map_or(Value::Null, |m| text(m.len().to_string())),
+        ),
+        (
+            "extract_mtime",
+            metadata
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .map_or(Value::Null, |t| text(seconds(t).to_string())),
+        ),
+        (
+            "filters",
+            text(serde_json::Value::from(request.filters.clone()).to_string()),
+        ),
+        (
+            "bounds",
+            request.bounds.map_or(Value::Null, |b| {
+                text(
+                    serde_json::json!({
+                        "north": b.north, "south": b.south, "east": b.east, "west": b.west
+                    })
+                    .to_string(),
+                )
+            }),
+        ),
+        (
+            "polygon",
+            request
+                .polygon
+                .as_ref()
+                .map_or(Value::Null, |p| text(p.display().to_string())),
+        ),
+        ("tool_version", text(env!("CARGO_PKG_VERSION").to_string())),
+        (
+            "written_at",
+            text(crate::omt::rfc3339(seconds(std::time::SystemTime::now()))),
+        ),
+        ("otc_version", text(OSM_EDITS_TABLES_VERSION.to_string())),
+    ];
+    for (key, value) in rows {
+        writer.write_row(table, &[Value::text(key), value])?;
+    }
+    Ok(())
+}
+
 /// The area of `bounds` or `polygon`, or none.
 pub(crate) fn area_test(
     bounds: Option<CompileBounds>,
@@ -455,6 +625,7 @@ pub fn run_osm_layers(
     let started = Instant::now();
     let plan = Arc::new(Plan::new(request)?);
     let mut writer = VectorWriter::create(&request.output, None, &plan.specs, request.overwrite)?;
+    let mut originals = Originals::new(&mut writer)?;
     let scratch = Scratch::new(request.temp_dir.as_deref(), "osm-layers")?;
 
     // Pass 1: node locations, the tagged nodes the filters accept, and the
@@ -501,7 +672,7 @@ pub fn run_osm_layers(
     let store = Arc::new(prepared.node_store);
     let relations = prepared.supported_relations;
 
-    if let Some(&layer) = plan.layer_of.get(POINTS) {
+    if plan.layer_of.contains_key(POINTS) {
         progress("write", "Writing points", None);
         for node in &prepared.tagged_nodes {
             if plan
@@ -512,10 +683,15 @@ pub fn run_osm_layers(
                 continue;
             }
             let geometry = Geometry::Point(Point::new(node.lng, node.lat));
-            writer.write(
-                layer,
+            originals.write(
+                &mut writer,
+                &plan,
+                POINTS,
+                "node",
+                node.node_id,
+                &node.tags,
                 &geometry,
-                &plan.values("node", node.node_id, &node.tags),
+                None,
             )?;
         }
     }
@@ -541,6 +717,7 @@ pub fn run_osm_layers(
         plan: plan.clone(),
         store: store.clone(),
         writer: &mut writer,
+        originals: &mut originals,
         members: members.clone(),
         member_nodes: HashMap::new(),
         incomplete_ways: 0,
@@ -601,10 +778,7 @@ pub fn run_osm_layers(
         }
         let route = relation.tags.get("type") == Some("route");
         let (layer, geometry) = if route {
-            (
-                plan.layer_of.get(ROUTES),
-                route_geometry(relation, &member_nodes, &store),
-            )
+            (ROUTES, route_geometry(relation, &member_nodes, &store))
         } else {
             let way_ids = relation
                 .members
@@ -615,11 +789,11 @@ pub fn run_osm_layers(
             let geometry = (!way_ids.is_empty())
                 .then(|| assemble_area(way_ids, |id| member_nodes.get(&id).cloned(), &store))
                 .flatten();
-            (plan.layer_of.get(POLYGONS), geometry)
+            (POLYGONS, geometry)
         };
-        let Some(&layer) = layer else {
+        if !plan.layer_of.contains_key(layer) {
             continue;
-        };
+        }
         let Some(geometry) = geometry else {
             incomplete_relations += 1;
             continue;
@@ -631,10 +805,15 @@ pub fn run_osm_layers(
         {
             continue;
         }
-        writer.write(
+        originals.write(
+            &mut writer,
+            &plan,
             layer,
+            "relation",
+            relation.relation_id,
+            &relation.tags,
             &geometry,
-            &plan.values("relation", relation.relation_id, &relation.tags),
+            None,
         )?;
     }
     drop(member_nodes);
@@ -643,6 +822,7 @@ pub fn run_osm_layers(
         return Err(CompileError::Cancelled);
     }
     progress("write", "Finishing the file", None);
+    write_source(&mut writer, request)?;
     let report = writer.finish()?;
     drop(scratch);
     Ok(OsmLayersReport {
@@ -703,6 +883,7 @@ struct WaySink<'a> {
     plan: Arc<Plan>,
     store: Arc<NodeLocationStore>,
     writer: &'a mut VectorWriter,
+    originals: &'a mut Originals,
     members: Arc<HashSet<i64>>,
     member_nodes: HashMap<i64, Vec<i64>>,
     incomplete_ways: u64,
@@ -743,7 +924,7 @@ impl WaySink<'_> {
                         // says so.
                         let polygon = polygon && (!line || area_tags(&way.tags));
                         let layer = if polygon { POLYGONS } else { LINES };
-                        if let Some(&layer) = plan.layer_of.get(layer) {
+                        if plan.layer_of.contains_key(layer) {
                             let line = LineString::new(coords);
                             let geometry = if polygon {
                                 Geometry::Polygon(geo_types::Polygon::new(line, vec![]))
@@ -755,10 +936,15 @@ impl WaySink<'_> {
                                 .as_ref()
                                 .is_none_or(|area| area.intersects(&geometry))
                             {
-                                self.writer.write(
+                                self.originals.write(
+                                    self.writer,
+                                    plan,
                                     layer,
+                                    "way",
+                                    way.way_id,
+                                    &way.tags,
                                     &geometry,
-                                    &plan.values("way", way.way_id, &way.tags),
+                                    Some(&way.node_ids),
                                 )?;
                             }
                         }

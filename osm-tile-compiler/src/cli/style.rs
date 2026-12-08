@@ -27,6 +27,9 @@ pub(super) struct StyleArgs {
     schema: Option<StyleSchema>,
     json: bool,
     relief: Relief,
+    schema_file: Option<PathBuf>,
+    layer_styles: Option<PathBuf>,
+    layer_styles_archive: Option<String>,
 }
 
 pub(super) fn parse_fetch_sources(args: &[OsString]) -> Result<Command, String> {
@@ -64,6 +67,9 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
     let mut schema = None;
     let mut json = false;
     let mut relief = Relief::default();
+    let mut schema_file = None;
+    let mut layer_styles = None;
+    let mut layer_styles_archive = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let Some(flag) = option(arg) else {
@@ -117,6 +123,12 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
                 })?);
             }
             "--json" => json = true,
+            "--schema-file" => schema_file = Some(PathBuf::from(value(&mut args, &flag)?)),
+            "--layer-styles" => layer_styles = Some(PathBuf::from(value(&mut args, &flag)?)),
+            "--layer-styles-archive" => {
+                layer_styles_archive =
+                    Some(value(&mut args, &flag)?.to_string_lossy().into_owned());
+            }
             "--hillshade" | "--terrain" => {
                 if relief.dem_url.is_some() {
                     return Err("give one of --hillshade and --terrain".into());
@@ -155,6 +167,9 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
             (output.is_some(), "--output"),
             (schema.is_some(), "--schema"),
             (json, "--json"),
+            (schema_file.is_some(), "--schema-file"),
+            (layer_styles.is_some(), "--layer-styles"),
+            (layer_styles_archive.is_some(), "--layer-styles-archive"),
         ] {
             if given {
                 return Err(format!(
@@ -184,10 +199,13 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
             }
         }
     }
+    if layer_styles_archive.is_some() && layer_styles.is_none() {
+        return Err("--layer-styles-archive needs --layer-styles".into());
+    }
     if relief.contours_url.is_none() && relief.contour_layer != "contour" {
         return Err("--contour-layer needs --contours".into());
     }
-    Ok(Command::Style(StyleArgs {
+    Ok(Command::Style(Box::new(StyleArgs {
         archive: archive.ok_or("style needs an archive URL")?,
         glyphs,
         sprite,
@@ -202,7 +220,10 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
         schema,
         json,
         relief,
-    }))
+        schema_file,
+        layer_styles,
+        layer_styles_archive,
+    })))
 }
 
 /// Fetches every dataset into `directory`, reporting each on `status`.
@@ -281,6 +302,9 @@ pub(super) fn style(args: StyleArgs) -> Result<(), String> {
         request.tile_format = args.tile_format;
         request.schema = args.schema;
         request.relief = args.relief;
+        request.custom_schema = args.schema_file;
+        request.layer_styles = args.layer_styles;
+        request.layer_styles_archive = args.layer_styles_archive;
         let report = run_style(&request, &mut |_, _, _| {}, &|| false)
             .map_err(|e| e.message().to_string())?;
         if args.json {
@@ -292,20 +316,25 @@ pub(super) fn style(args: StyleArgs) -> Result<(), String> {
             print!("{style}");
         } else if let Some(output) = &report.output {
             eprintln!(
-                "Wrote {}: the {} style for {}{}, {} styles, {}",
+                "Wrote {}: the {} style for {}{}{}, {} styles, {}",
                 output.display(),
                 match report.format {
                     StyleFormat::Qml => "QGIS",
                     _ => "MapLibre",
                 },
-                match report.schema {
-                    StyleSchema::Shortbread => "Shortbread",
+                match (report.basemap, report.schema) {
+                    (false, _) => "style blocks only",
+                    (true, StyleSchema::Shortbread) => "Shortbread",
                     _ => "OpenMapTiles",
                 },
                 if report.sar {
                     " with the sar layer"
                 } else {
                     ""
+                },
+                match (report.basemap, report.block_styles) {
+                    (true, n) if n > 0 => format!(" and {n} from style blocks"),
+                    _ => String::new(),
                 },
                 report.styles,
                 kib(report.bytes)

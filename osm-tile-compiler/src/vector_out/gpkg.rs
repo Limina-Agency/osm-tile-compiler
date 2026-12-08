@@ -218,6 +218,8 @@ fn hilbert(mut x: u32, mut y: u32) -> u64 {
 pub(super) struct GpkgWriter {
     db: Connection,
     tables: Vec<Table>,
+    /// The plain tables' insert statements.
+    plain: Vec<String>,
     names: Vec<String>,
     blob: Vec<u8>,
 }
@@ -297,9 +299,58 @@ impl GpkgWriter {
         Ok(Self {
             db,
             tables,
+            plain: Vec::new(),
             names: layers.iter().map(|l| l.name.clone()).collect(),
             blob: Vec::new(),
         })
+    }
+
+    pub(super) fn add_table(
+        &mut self,
+        name: &str,
+        columns: &[super::Column],
+        primary_key: Option<&str>,
+    ) -> Result<(), String> {
+        let definitions = columns
+            .iter()
+            .map(|c| {
+                let key = if Some(c.name.as_str()) == primary_key {
+                    " PRIMARY KEY"
+                } else {
+                    ""
+                };
+                format!("{} {}{key}", quote(&c.name), c.kind.sql())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.db
+            .execute_batch(&format!("CREATE TABLE {} ({definitions});", quote(name)))
+            .map_err(|e| e.to_string())?;
+        let names = columns
+            .iter()
+            .map(|c| quote(&c.name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let placeholders = (1..=columns.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.plain.push(format!(
+            "INSERT INTO {} ({names}) VALUES ({placeholders})",
+            quote(name)
+        ));
+        Ok(())
+    }
+
+    pub(super) fn write_row(&mut self, table: usize, values: &[Value]) -> Result<(), String> {
+        let mut insert = self
+            .db
+            .prepare_cached(&self.plain[table])
+            .map_err(|e| e.to_string())?;
+        insert
+            .execute(params_from_iter(values.iter().map(Param::Value)))
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub(super) fn write(
@@ -467,6 +518,7 @@ impl rusqlite::ToSql for Param<'_> {
             Param::Value(Value::Real(v)) => ValueRef::Real(*v),
             Param::Value(Value::Text(v)) => ValueRef::Text(v.as_bytes()),
             Param::Value(Value::Boolean(v)) => ValueRef::Integer(i64::from(*v)),
+            Param::Value(Value::Blob(v)) => ValueRef::Blob(v),
         }))
     }
 }

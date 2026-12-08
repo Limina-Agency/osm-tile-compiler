@@ -71,9 +71,11 @@
 //! ([`write_style_pack`]), and serves archives and a pack over HTTP for a
 //! preview ([`TileServer`]). For GIS applications it writes the objects of a
 //! PBF that match tag filters as GeoPackage or GeoJSON layers
-//! ([`run_osm_layers`], with the writer in [`vector_out`]) and counts its
-//! tags ([`run_osm_tag_census`]). It also tiles data layers without an OSM
-//! extract ([`run_compile_data_layers`]), writes a QGIS style or the
+//! ([`run_osm_layers`], with the writer in [`vector_out`]), applies the
+//! edits made to those layers back to the PBF ([`run_osm_edits`]) and counts
+//! its tags ([`run_osm_tag_census`]). It also tiles data layers without an OSM
+//! extract ([`run_compile_data_layers`]) or adds them to an archive that is
+//! already compiled ([`run_append_layers`]), writes a QGIS style or the
 //! MapLibre one to a file ([`run_style`]) and a GeoJSON grid of an
 //! archive's tile sizes ([`run_tile_size_grid`]). [`jobs`] runs each of
 //! these from a JSON request, for the C ABI and the binary's worker.
@@ -89,6 +91,7 @@ pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
         .unwrap_or("no message")
 }
 
+mod append_layers;
 pub mod archive;
 mod basemap;
 mod building_levels;
@@ -109,11 +112,14 @@ pub mod martin;
 mod memory;
 mod mlt;
 mod omt;
+mod osm_edits;
 mod osm_layers;
 mod output;
 mod pbf_tools;
 mod profiling;
 mod qml_style;
+#[cfg(feature = "raster")]
+mod raster_jobs;
 mod request;
 mod resources;
 mod resume;
@@ -122,6 +128,7 @@ mod serve;
 mod sources;
 pub mod stage_profile;
 mod style;
+mod style_blocks;
 mod style_pack;
 mod tile_geometry;
 mod tile_list;
@@ -131,6 +138,9 @@ mod tile_stats;
 mod updates;
 pub mod vector_out;
 
+pub use append_layers::{
+    AppendDataLayer, AppendLayersReport, AppendLayersRequest, run_append_layers,
+};
 pub use basemap::{
     BasemapOutput, BasemapRequest, MANIFEST_FORMAT, MANIFEST_VERSION, SourcesPolicy,
     checkpoint_directory, compile_basemap, discard_checkpoint, pbf_bounds,
@@ -158,16 +168,26 @@ pub use omt::{
     SAR_LAYER, SAR_SCHEMA_VERSION, merge_cache_path,
     schema::{ExampleResult, Schema, TileSchema, shortbread},
 };
+pub use osm_edits::{
+    LOCAL_ID_BASE, OsmEditConflict, OsmEditIssue, OsmEditsReport, OsmEditsRequest, OsmObjectCounts,
+    run_osm_edits,
+};
 pub use osm_layers::{
-    OsmGeometry, OsmKeyCount, OsmLayerCount, OsmLayersReport, OsmLayersRequest, OsmTagCensusReport,
-    OsmTagCensusRequest, OsmValueCount, TagFilter, TagFilters, parse_tag_filter, run_osm_layers,
-    run_osm_tag_census,
+    OSM_EDITS_TABLES_VERSION, OsmGeometry, OsmKeyCount, OsmLayerCount, OsmLayersReport,
+    OsmLayersRequest, OsmTagCensusReport, OsmTagCensusRequest, OsmValueCount, TagFilter,
+    TagFilters, parse_tag_filter, run_osm_layers, run_osm_tag_census,
 };
 pub use output::{OutputFormat, TileCompression, TileFormat};
 pub use pbf_tools::{
     ChangedAreaReport, ChangedAreaRequest, ChangedTilesSummary, PbfClipReport, PbfClipRequest,
     PbfInfoReport, PbfInfoRequest, PbfMergeReport, PbfMergeRequest, PbfReferences,
     run_changed_area, run_pbf_clip, run_pbf_info, run_pbf_merge,
+};
+#[cfg(feature = "raster")]
+pub use raster_jobs::{
+    ContourInterval, ContoursReport, ContoursRequest, DemReport, DemRequest, NumberOr,
+    RasterMosaicReport, RasterMosaicRequest, RasterSource, RasterSourceReport, VerticalDatum,
+    run_contours, run_dem, run_raster_mosaic,
 };
 pub use request::{Area, AreaPolygon, LayerName, LayerSelection, ReadScope, ZoomRange};
 pub use resources::{ResourcePlan, ShardPlan};

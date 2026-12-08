@@ -76,6 +76,15 @@ installed compiler does not offer" setting hides them instead.
 | Merge extracts | `pbf_merge` |
 | Clip extract to PBF | `pbf_clip` |
 | Extract info | `pbf_info` |
+| Package for teams | `compile_basemap`, `compile_data_layers`, `write_style_pack`, `style` (and `osm_edits`, `dem`, `contours`, `pbf_info`, `fetch_extract` when used) |
+| DEM to terrain tiles | `dem` |
+| Contours from DEM | `contours` |
+| Merge DEMs | `raster_mosaic` |
+| Append layers to archive | `append_layers` |
+| Set field status | none |
+| Apply OSM edits | `osm_edits` |
+| New job from template | none |
+| Draw statistical rings | none |
 
 Compile OSM basemap takes a `.osm.pbf` or a Geofabrik region's name, an
 extent (from the canvas, a layer or drawn) and/or a polygon layer, zooms,
@@ -99,6 +108,124 @@ The tag filters of Extract OSM layers and Clip extract to PBF are one per
 line, each an AND of comma-separated terms: `key`, `key=value`,
 `key=v1|v2`, `key!=value`, `!key`, `key=*`; the lines are OR'ed.
 
+### Package for teams
+
+Package for teams writes one folder a field team takes offline:
+
+| File | What it is |
+|---|---|
+| `basemap.pmtiles` | OSM for the area, with the team's edits (`osm_edits` on the edit GeoPackages that Extract OSM layers wrote), the `sar` layer and the "basemap" project layers |
+| `overlay.pmtiles` | The "overlay" project layers: what changes often (sectors, assignments) |
+| `terrain.pmtiles`, `contours.pmtiles` | Raster-dem tiles and contour lines from the elevation rasters |
+| `style/` | An offline MapLibre style pack: hillshade, contours and the layer styles; the overlay's layers draw from an `overlay` source |
+| `qgis/` | MBTiles copies of the vector archives with QML styles, for QGIS and QField |
+| `layer-styles.yml`, `area.geojson` | The layer styles file and the area polygon used |
+| `manifest.json`, `README.txt` | Job name, area, the extract's date, edit counts, build time, the files and their sizes |
+
+The MBTiles copies are made by copying the PMTiles archives' tiles (no
+compiler job converts an archive to MBTiles); "Compile them again" runs
+the compiles a second time with MBTiles outputs, which takes as long as
+the first. The terrain tiles stay PMTiles: QGIS reads them as heights
+through "Show terrain tiles".
+
+The manifest records what each part (basemap, overlay, terrain) was made
+from. A re-run into the same folder keeps a part whose inputs did not
+change, so changing only the overlay layers rebuilds `overlay.pmtiles`, the
+styles and the manifest. "Overlay only" keeps the basemap and terrain even
+when their inputs changed. Everything is built in `.building/` and moved
+into place when every step succeeded, so a failed or cancelled run leaves
+the previous package as it was.
+
+Layer styles come from a layer styles YAML file, or, with "convert the
+layers' QGIS styles", from the layers' QGIS styles when the plugin has the
+converter.
+
+### Terrain
+
+DEM to terrain tiles, Contours from DEM and Merge DEMs take elevation
+rasters (GeoTIFF or COG files, or raster layers of the project) in priority
+order: where they overlap, the first wins. "Heights are above the WGS84
+ellipsoid" (or one vertical datum per raster, `orthometric` or
+`ellipsoidal`) moves GNSS and lidar heights to sea level, and the seam
+blend width feathers the edge where a raster meets the next. Terrain tiles
+open as a raster layer of heights (one float32 band) through `serve` and
+QGIS's XYZ provider with `interpretation=terrariumterrain` (Terrarium) or
+`interpretation=maptilerterrain` (Mapbox Terrain-RGB), so identify,
+profiles and 3D views read elevations. Merge DEMs writes one Cloud
+Optimized GeoTIFF and opens it.
+## Field teams
+
+**Editing OSM locally.** Extract OSM layers always writes the field tags
+(`field:status`, `field:checked`, `field:note`, `field:team`) as columns of
+their own, with every tag in the `tags` JSON column, so edits land in
+columns. When a layer of a GeoPackage written by Extract OSM layers (it has
+an `otc_source` table) is added to the project, the plugin sets it up once:
+a value map for `field:status` (`open`, `closed`, `blocked`, `flooded`,
+`damaged`, `destroyed`), a date for `field:checked`, text for the note and
+the team, read-only `osm_id` and `osm_type`, and a rule-based style with a
+colour per status. A field tag column the file lacks is added, filled from
+the `tags` JSON. Edit OSM tags in the `tags` JSON or in their own columns; a
+feature with an empty `osm_id` is new.
+
+*Set field status* sets the field tags of the selected features in the
+layer's edit session, so Undo takes it back and saving keeps it. *Apply OSM
+edits* runs `osm_edits` on the saved GeoPackages and the extract they came
+from: it writes an edited `.osm.pbf` (with the field tags, to compile from),
+optionally the change as an `.osc`, and the change to upload with JOSM
+(without field tags). Before it runs it refuses layers with unsaved edits,
+warns when the extract's size or time differs from the one recorded at
+extraction, and lists features without a geometry or with an invalid one
+(an invalid geometry that came from OSM unchanged is not listed) and layers
+without `osm_type`/`osm_id`; it stops unless you tell it to apply anyway.
+The log shows what was created, modified, deleted and skipped, and the
+conflicts between files.
+
+**Job templates.** *New job from template* makes a GeoPackage with the QGIS
+API (the plugin ships no data files), adds its layers to the project in a
+group, and writes a layer styles file (`<name>-styles.yml`) beside it, which
+the package step uses to draw the layers the same way on devices. Each table
+has a form with lists of values and a style, saved in the GeoPackage as its
+default. All tables are in EPSG:4326.
+
+| Template | Table | Geometry | Columns |
+|---|---|---|---|
+| SAR incident | `ipp` | point | `kind` (ipp, lkp, pls), `time`, `note` |
+| | `clues` | point | `kind` (footprint, clothing, equipment, scent, sighting, witness, other), `time`, `team`, `note` |
+| | `hazards_points` | point | `kind` (water, cliff, unstable_ground, animal, power_line, traffic, other), `note` |
+| | `tracks` | line | `team`, `time` |
+| | `hazards_lines` | line | `kind`, `note` |
+| | `assignments_lines` | line | `team`, `task`, `start`, `end` |
+| | `assignments_areas` | polygon | `team`, `task`, `start`, `end` |
+| | `segments` | polygon | `name`, `status` (assigned, active, searched, cleared), `team`, `pod` (0 to 100), `priority` (1 to 5) |
+| | `rings` | polygon | `percent` |
+| Disaster response | `damage` | point | `grade` (none, minor, major, destroyed), `kind` (building, road, bridge, utility, vehicle, other), `note`, `photo` |
+| | `sites` | point | `kind` (camp, distribution, medical, water), `capacity`, `note` |
+| | `road_status` | line | `status` (the `field:status` values), `note` |
+| | `access` | polygon | `status` (open, restricted, closed) |
+
+`time`, `start` and `end` are date-times; `photo` holds a file path, shown
+as a picture. *Draw statistical rings* draws rings around the first point
+of a layer (the IPP) from the distances, in kilometres, within which 25, 50,
+75 and 95% of lost persons were found: enter the numbers from the
+statistics you use, as the plugin has none built in. The first ring is a
+disc, each next one the band out to its distance, and they can also be
+added to a SAR job's `rings` layer.
+
+**Layer styles.** `osm_tile_compiler_qgis.styles.write_layer_styles(layers,
+path)` writes the style blocks of vector layers as a layer styles file and
+returns a report of what it could not convert. It converts single symbols
+(simple fill, line and marker: colour, width, outline, opacity, dash),
+categorized renderers (`match`; categories that differ in more than colour
+become rules), graduated renderers (`steps` of the colours), rule-based
+renderers whose filters compare attributes with values (`"a" = 'v'`,
+`"a" IN (...)`, joined by AND, or OR over one attribute) as `when`, scale
+ranges as `minzoom`/`maxzoom`, and labels of a field or of fields joined
+with text (`||`, `+` or `concat`) with their size, colour, buffer (halo) and
+placement. Other symbol layers, renderers, filters and label expressions
+fall back to a default, with a warning naming the layer. Sizes in
+millimetres or points are converted to pixels at 96 DPI; dashes are in line
+widths. Layer ids are the tile layer names the data layer step uses.
+
 ## Dock panel
 
 *Plugins > OSM Tile Compiler* (or the toolbar button) opens the panel:
@@ -112,6 +239,9 @@ line, each an AND of comma-separated terms: `key`, `key=value`,
   open on a phone. Anyone on the network can reach it while it is on; Stop
   ends it, and so does closing QGIS.
 - **Show PMTiles in QGIS**: shows a PMTiles archive through a local server.
+- **Field teams**: "Package for teams…" opens the Processing dialog with the
+  canvas extent as the area; "Show terrain tiles" adds a terrain archive as
+  an elevation layer.
 
 ## Offline place search
 
@@ -154,7 +284,8 @@ QT_QPA_PLATFORM=offscreen python3 -m pytest  # with QGIS's Python bindings
 
 `tests/fake_cli.py` stands in for the compiler (run as
 `sys.executable fake_cli.py`): it speaks `capabilities`, the envelope and its
-events, the old commands, `serve`, `style` and `search`, and can be slow,
+events (writing `osm_layers` GeoPackages with `otc_source` and `otc_original`
+and an `osm_edits` report), the old commands, `serve`, `style` and `search`, and can be slow,
 fail or crash on request. The headless QGIS tests load the plugin with a
 mocked `QgisInterface`, check that every algorithm's parameters validate,
 run the tools against the fake compiler, and drive the dock and the

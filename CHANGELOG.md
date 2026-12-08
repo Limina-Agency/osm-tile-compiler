@@ -4,6 +4,51 @@
 
 ### New
 
+- The QGIS plugin edits OSM layers locally: layers of a GeoPackage written
+  by Extract OSM layers get a form for the field tags and a style showing
+  `field:status`; Set field status sets them on the selected features; Apply
+  OSM edits runs `osm_edits` after checking the layers and the extract. New
+  job from template makes a SAR incident or disaster response GeoPackage
+  with forms, styles and a layer styles file, and Draw statistical rings
+  draws rings around an IPP. `styles.write_layer_styles` converts QGIS
+  renderers and labels into style blocks ([qgis/README.md](qgis/README.md)).
+- Schemas read files of your own: `sources` of type `geojson`,
+  `geopackage` (every table, or one with `table`), `shapefile`,
+  `flatgeobuf`, `geoparquet` and `csv` read their `local_path` (relative to
+  the schema) with the data layer readers, and their features go through
+  the feature rules as OSM elements do, with their attributes as tags and
+  the GeoPackage table as `feature.source_layer`. A file that cannot be read
+  fails the compile before the OSM extract is read (`docs/schemas.md`).
+- Style blocks (`docs/styles.md`): a schema layer's `style` key, or a layer
+  styles file, says how a tile layer is drawn (fill, line, circle and label,
+  with colours by category or range, attribute filters and zooms). `style
+  --schema-file FILE` and `--layer-styles FILE` (the style job's
+  `customSchema` and `layerStyles`) draw them after the basemap in the
+  MapLibre style and the QML, or alone for an archive without the basemap's
+  layers; `--layer-styles-archive` (`layerStylesArchive`) puts an overlay
+  archive's layers on a source of their own. The style report adds
+  `basemap` and `blockStyles`. A schema with `style` keys or non-Planetiler
+  sources no longer runs in Planetiler.
+- `osm-edits` (`run_osm_edits`, `docs/osm-edits.md`) applies the edits made
+  in QGIS to `osm-layers` GeoPackages to the extract they came from: tag
+  edits, moved points, reshaped ways (the nodes of unchanged vertices kept,
+  vertices snapped onto other ways joining them), new points, lines,
+  polygons and multipolygons, and deleted features (with the nodes nothing
+  else uses). It writes the edited extract with osm-pbf-ingest's
+  `apply_changes`, as `update` does, and with `--change` and
+  `--upload-change` OsmChange files, the second for JOSM without the
+  team's `field:*` tags or the objects whose only changes were those.
+  Several teams' files are merged; an object two files change differently
+  is reported as a conflict and left alone, and edits that cannot apply
+  (relation geometry, members of relations deleted) are reported as
+  skipped with the reason.
+- `osm-layers` GeoPackages hold two more tables for `osm-edits`:
+  `otc_source` (what they were extracted from) and `otc_original` (each
+  feature's object as written, with way node ids), plain tables outside
+  `gpkg_contents` (`docs/osm-layers.md`, version 1 in `docs/formats.md`). The layers, and GeoJSON output, are unchanged.
+- `vector_out::VectorWriter` writes plain attribute tables beside the
+  layers (`add_table`, `write_row`) and blob values.
+
 - The worker (`osm-tile-compiler [--parent-stdin] --request req.json`) runs
   every job kind of the C ABI: a request file holding the C ABI's envelope
   `{"abiVersion": 1, "kind": "...", "request": {...}}` runs that kind, with
@@ -63,6 +108,15 @@
   envelope (falling back to the commands of 0.6), or the Python wheel, hides
   or disables tools whose kind `capabilities` lacks, and never downloads
   programs. `qgis/build_plugin.py` builds the plugin zip.
+- The QGIS plugin packages for field teams: "Package for teams" writes one
+  folder with the basemap (OSM with the team's edits, the `sar` layer and
+  data layers), an overlay, terrain and contour tiles, an offline MapLibre
+  style pack with relief and layer styles, MBTiles copies with QML styles
+  for QGIS and QField, `manifest.json` and a README, and rebuilds only what
+  changed on a re-run. "DEM to terrain tiles", "Contours from DEM", "Merge
+  DEMs" and "Append layers to archive" run `dem`, `contours`,
+  `raster_mosaic` and `append_layers`, and the dock shows terrain tiles as an
+  elevation layer through QGIS's Terrarium and Terrain-RGB interpretations.
 - `data-tiles` tiles data layers (`--data`, `--data-layers`) into an archive
   of their own, without an OSM extract. It writes PMTiles or MBTiles, with
   MVT or MLT tiles, as an overlay for any basemap
@@ -99,6 +153,50 @@
 - Python: `fetch_sources`, `fetch_extract`, `write_search_index` and
   `SearchIndex`, `write_building_levels`, `style`, `write_style_pack`,
   `write_martin_config` and `TileServer`, which mirror their commands.
+- `append-layers ARCHIVE --data ... --output OUT` adds data layers to an
+  archive that is already compiled, without the extract, as Tippecanoe's
+  `tile-join` does: PMTiles or MBTiles of MVT or MLT tiles. The layers are
+  tiled as `data-tiles` tiles them and added to the tiles they reach, whose
+  own layers keep their bytes; tiles the archive lacks are created and the
+  others are copied byte for byte. A layer name the archive has is refused
+  unless the layer says `merge`. The metadata lists the new layers, their
+  files and credits, and bounds grow to hold them
+  ([docs/data-layers.md](docs/data-layers.md)). From Rust, use
+  `run_append_layers` with an `AppendLayersRequest`.
+
+### Changed
+
+- The `sar` layer's schema is at version 2 (`"sar_schema": 2`,
+  `SAR_SCHEMA_VERSION`). It adds the class `status`: ways with `highway=*`
+  or `bridge=*` that a field team marked with `field:status` (`open`,
+  `closed`, `blocked`, `flooded`, `damaged`, `destroyed`) as lines from zoom
+  10, nodes with one as points from zoom 12, each with `checked`, `note` and
+  `team` from `field:checked`, `field:note` and `field:team`, and `highway`,
+  `bridge` and `name`; and anything with `obstacle=*` as subclass
+  `obstacle`. Every status feature is kept. `style --sar` and `style
+  --format qml --sar` draw status lines above the roads, coloured by status
+  and dashed where closed or blocked, and status points as labelled
+  circles. The OpenMapTiles layers and the other `sar` classes are
+  unchanged ([docs/sar.md](docs/sar.md)).
+- `dem`, `contours` and `reproject` merge sources with more control
+  (`docs/raster.md`). A source argument can carry keys, as `compile --data`
+  values do: `vertical=ellipsoid` moves heights above the WGS84 ellipsoid
+  (GNSS-referenced drone and LiDAR surveys) onto the geoid, `offset=<M>`
+  adds metres, and `priority=<N>` puts a source above those listed before
+  it. The geoid is a bundled 15-minute EGM2008 grid (GLO-30's geoid; 0.07 m
+  RMS from the full grid), or `--geoid egm96` or a GeoTIFF of undulations;
+  both bundled grids are public domain NGA data (`osm-raster/data/NOTICE`).
+  `--blend <M>` feathers seams: where a source ends (its edge or its
+  nodata) over another, the two are mixed over that many metres, so
+  hillshade shows no steps. Without it, output is unchanged. Reports list
+  each source with its system, size, resolution, datum, offset and
+  priority.
+- Raster jobs for hosts such as the QGIS plugin: `run_dem`, `run_contours`
+  and `run_raster_mosaic` (sources mosaicked into one float32 COG, the raster
+  form of `reproject`) follow the `run_foo(request, progress, cancelled)`
+  convention, with requests that mirror the commands' options in camelCase
+  and source entries as paths or `{"path", "verticalDatum",
+  "verticalOffset", "priority"}` objects.
 
 ## 0.6.0 (2026-12-02)
 
@@ -132,6 +230,9 @@
 
 ### Fixed
 
+- `compile` with a configured schema asks only for the supplemental datasets
+  it reads: a schema without the water polygons no longer needs
+  `--omit-sources` beside a `--sources` directory missing the others.
 - `--area` finds a Geofabrik extract that covers several countries by any of
   its ISO codes: the index joins them with a comma (`"PS,IL"`).
 

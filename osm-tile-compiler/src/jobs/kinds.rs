@@ -56,6 +56,14 @@ pub const KINDS: &[&str] = &[
     "compile_data_layers",
     "style",
     "tile_size_grid",
+    "append_layers",
+    "osm_edits",
+    #[cfg(feature = "raster")]
+    "dem",
+    #[cfg(feature = "raster")]
+    "contours",
+    #[cfg(feature = "raster")]
+    "raster_mosaic",
 ];
 
 /// Parses an envelope and its request: the kind and the work to run.
@@ -144,6 +152,29 @@ pub fn parse(json: &str) -> Result<(&'static str, Work), JobError> {
                 envelope.request,
                 crate::run_tile_size_grid,
             )?,
+        )),
+        "append_layers" => Ok((
+            "append_layers",
+            super::convention_work("append_layers", envelope.request, crate::run_append_layers)?,
+        )),
+        "osm_edits" => Ok((
+            "osm_edits",
+            super::convention_work("osm_edits", envelope.request, crate::run_osm_edits)?,
+        )),
+        #[cfg(feature = "raster")]
+        "dem" => Ok((
+            "dem",
+            super::convention_work("dem", envelope.request, crate::run_dem)?,
+        )),
+        #[cfg(feature = "raster")]
+        "contours" => Ok((
+            "contours",
+            super::convention_work("contours", envelope.request, crate::run_contours)?,
+        )),
+        #[cfg(feature = "raster")]
+        "raster_mosaic" => Ok((
+            "raster_mosaic",
+            super::convention_work("raster_mosaic", envelope.request, crate::run_raster_mosaic)?,
         )),
         other => Err(JobError::invalid_request(format!(
             "Unknown request kind '{other}'; this library runs: {}",

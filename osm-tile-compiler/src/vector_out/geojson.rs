@@ -40,7 +40,7 @@ impl GeoJsonWriter {
         line.push_str("{\"type\":\"Feature\",\"properties\":{");
         let mut first = true;
         for (column, value) in layer.columns.iter().zip(values) {
-            if matches!(value, Value::Null) {
+            if matches!(value, Value::Null | Value::Blob(_)) {
                 continue;
             }
             if !first {
@@ -50,7 +50,7 @@ impl GeoJsonWriter {
             json_string(line, &column.name);
             line.push(':');
             match value {
-                Value::Null => unreachable!(),
+                Value::Null | Value::Blob(_) => unreachable!(),
                 Value::Integer(v) => {
                     let _ = write!(line, "{v}");
                 }

@@ -173,7 +173,7 @@ pub(super) fn parse_osm_tags(args: &[OsString]) -> Result<Command, String> {
 }
 
 /// Progress lines: one per stage, transient updates within it.
-fn reporter(status: &mut Status) -> impl FnMut(&str, &str, Option<f64>) + '_ {
+pub(super) fn reporter(status: &mut Status) -> impl FnMut(&str, &str, Option<f64>) + '_ {
     let mut last_stage = String::new();
     move |stage: &str, message: &str, fraction: Option<f64>| {
         if stage != last_stage {
@@ -185,7 +185,7 @@ fn reporter(status: &mut Status) -> impl FnMut(&str, &str, Option<f64>) + '_ {
     }
 }
 
-fn cancelled_message(error: CompileError, what: &str) -> String {
+pub(super) fn cancelled_message(error: CompileError, what: &str) -> String {
     match error {
         CompileError::Cancelled => format!("cancelled; {what}"),
         error => error.to_string(),

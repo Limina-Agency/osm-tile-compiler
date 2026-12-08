@@ -91,7 +91,10 @@ Data layers work with any schema ([schemas.md](schemas.md)). With Shortbread
 or a YAML schema, "the profile's layers" are that schema's: a data layer named
 like one of them adds to it, and OpenMapTiles' post-processing (point density
 and geometry merging) applies to no layer, data layers included. The
-attribution is the schema's, followed by each data layer's.
+attribution is the schema's, followed by each data layer's. A YAML schema
+can also read the same files as sources of its own, through its feature
+rules ([schemas.md](schemas.md#file-sources)). `style --layer-styles`
+draws data layers with [style blocks](styles.md).
 
 The archive's metadata lists each data layer in `vector_layers` with its
 fields, as it lists the profile's, and under `data_layers` with the file
@@ -185,6 +188,93 @@ dropped. The metadata says `"type": "overlay"`. It lists the layers in
 and in `data_layers` as a compile does. A run that finds no features, or
 that is cancelled, leaves no archive. From Rust, the
 `run_compile_data_layers` job takes a `CompileDataLayersRequest`.
+
+## Into an archive already compiled: append-layers
+
+`append-layers` adds data layers to an existing archive without the OSM
+extract and without compiling again, as Tippecanoe's `tile-join` adds
+layers. It is for a team in the field that has only the `.pmtiles`:
+
+```sh
+osm-tile-compiler append-layers krakow.pmtiles \
+  --data "sectors=sectors.gpkg,attributes=name|team|status" \
+  --data "found=finds.csv,zoom=12-14" \
+  --output krakow-field.pmtiles
+```
+
+The archive may be PMTiles or MBTiles (by its extension), of MVT or MLT
+tiles, gzipped or, in PMTiles, uncompressed; it is only read. The output is
+a new file, PMTiles or MBTiles by its extension, which must not exist yet
+and must not be the archive. It keeps the archive's tile encoding,
+compression, zooms and center. The options:
+
+- `--data` and `--data-layers` give the layers as for `data-tiles`. A layer
+  is tiled exactly as `data-tiles` and `compile --data` tile it: the same
+  readers, attributes, simplification, dropping of features under a pixel
+  below the top zoom, and 4-pixel buffer, within the new features' extent.
+- `--min-zoom` and `--max-zoom` set the zooms the layers are added at,
+  within the archive's [default: the archive's]. Each layer's own zooms
+  narrow them.
+- A layer name the archive already has is refused, unless the layer says
+  `merge=true` (`"merge": true` in JSON). Its features are then appended to
+  that layer in the tiles they reach, after the layer's own.
+
+Each tile the new features reach is decompressed, the new layers are added
+after its own layers, which keep their bytes, and it is compressed again. A
+layer that merges is decoded and written again with the new features after
+its own. A tile the new features reach that the archive lacks is created
+with only the new layers; every other tile is copied byte for byte. The
+metadata is the archive's, with the new layers in `vector_layers` (with
+their fields typed; a merged layer's zooms and fields grow), in
+`data_layers`, their credits after the `attribution`, and the bounds grown
+if the new features reach beyond them. A run that is cancelled or fails
+leaves no output.
+
+From Rust, `run_append_layers` takes an `AppendLayersRequest`. As JSON, for
+the job kind `append_layers`:
+
+```json
+{
+  "archive": "krakow.pmtiles",
+  "data": [
+    {"layer": "sectors", "source": {"path": "sectors.gpkg"}, "attributes": ["name", "team"]},
+    {"layer": "poi", "source": {"path": "finds.csv"}, "minZoom": 12, "merge": true}
+  ],
+  "output": "krakow-field.pmtiles",
+  "minZoom": 10,
+  "maxZoom": 14
+}
+```
+
+`minZoom` and `maxZoom` are optional. The report (also what `--json`
+prints), here for 2,000 points and 200 polygons added to a Berlin basemap:
+
+```json
+{
+  "archive": "berlin.pmtiles",
+  "output": "berlin-field.pmtiles",
+  "format": "pmtiles",
+  "tileFormat": "mvt",
+  "minZoom": 0,
+  "maxZoom": 14,
+  "bounds": {"north": 52.6783, "south": 52.33446, "east": 13.762245, "west": 13.08283},
+  "layers": ["field"],
+  "mergedLayers": [],
+  "tiles": 1075,
+  "tilesCopied": 95,
+  "tilesChanged": 843,
+  "tilesCreated": 137,
+  "bytes": 42310671,
+  "dataLayers": [{"layer": "field", "file": "berlin-field.geojson", "format": "geojson", "features": 2200, "outside_bounds": 0, "without_geometry": 0, "crs": "EPSG:4326"}],
+  "warnings": [],
+  "seconds": 0.59
+}
+```
+
+That took 0.6 s, against 14 s to compile Berlin again. On a Małopolskie
+basemap of 11,264 tiles (52 s to compile), 110 features in one valley took
+0.65 s (84 tiles changed), and 22,000 features over the whole region 4.9 s
+(8,925 tiles changed, 1,084 created).
 
 ## Rust
 

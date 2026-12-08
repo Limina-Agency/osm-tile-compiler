@@ -1,12 +1,13 @@
 //! The human command line: `compile`, `building-levels`, `search-index`,
-//! `search`, `fetch-sources`, `style`, `data-tiles`, `tile-sizes`, `features`, `inspect`,
-//! `verify`, `extract`, `diff`, `apply`, `update`, `pbf-info`, `pbf-merge`, `pbf-clip`,
-//! `changed-area`, `serve`, `martin-config`, `osm-layers`, `osm-tags`, `dem`, `contours`,
-//! `reproject`, `keygen`, `sign`, `verify-signature`, `capabilities`, `completions`, `help`,
-//! `--version`.
+//! `search`, `fetch-sources`, `style`, `data-tiles`, `append-layers`, `tile-sizes`, `features`,
+//! `inspect`, `verify`, `extract`, `diff`, `apply`, `update`, `pbf-info`, `pbf-merge`, `pbf-clip`,
+//! `changed-area`, `serve`, `martin-config`, `osm-layers`, `osm-edits`, `osm-tags`, `dem`,
+//! `contours`, `reproject`, `keygen`, `sign`, `verify-signature`, `capabilities`, `completions`,
+//! `help`, `--version`.
 //! Progress goes to stderr; stdout carries only what was asked for (help,
 //! the version, `--json`). Usage errors exit with 2, failures with 1, and
 //! a command stopped by Ctrl-C with 130 (see `interrupt`).
+mod append_layers;
 mod archive;
 mod args;
 mod building_levels;
@@ -17,6 +18,7 @@ mod data_tiles;
 mod features;
 mod help;
 mod martin;
+mod osm_edits;
 mod osm_layers;
 mod pbf_tools;
 #[cfg(feature = "raster")]
@@ -71,7 +73,7 @@ enum Command {
         json: bool,
     },
     SchemaLayers(osm_tile_compiler::TileSchema),
-    Style(StyleArgs),
+    Style(Box<StyleArgs>),
     Inspect {
         archive: PathBuf,
         json: bool,
@@ -81,6 +83,7 @@ enum Command {
         json: bool,
     },
     DataTiles(Box<data_tiles::DataTilesArgs>),
+    AppendLayers(Box<append_layers::AppendLayersArgs>),
     TileSizes(tile_sizes::TileSizesArgs),
     Verify {
         archive: PathBuf,
@@ -94,6 +97,7 @@ enum Command {
     Serve(serve::ServeArgs),
     MartinConfig(martin::MartinArgs),
     OsmLayers(osm_layers::OsmLayersArgs),
+    OsmEdits(Box<osm_edits::OsmEditsArgs>),
     OsmTags(osm_layers::OsmTagsArgs),
     #[cfg(feature = "raster")]
     Dem(Box<raster::DemArgs>),
@@ -157,10 +161,11 @@ pub fn main(args: Vec<OsString>) -> i32 {
             }
             Ok(())
         }
-        Command::Style(args) => style(args),
+        Command::Style(args) => style(*args),
         Command::Inspect { archive, json } => inspect(&archive, json),
         Command::DataInfo { spec, json } => data_layers::info(&spec, json),
         Command::DataTiles(args) => data_tiles::run(*args),
+        Command::AppendLayers(args) => append_layers::run(*args),
         Command::TileSizes(args) => tile_sizes::run(args),
         Command::Verify { archive, json } => verify(&archive, json),
         Command::Extract(args) => extract(*args),
@@ -171,6 +176,7 @@ pub fn main(args: Vec<OsString>) -> i32 {
         Command::Serve(args) => serve::run(args),
         Command::MartinConfig(args) => martin::run(args),
         Command::OsmLayers(args) => osm_layers::osm_layers(args),
+        Command::OsmEdits(args) => osm_edits::osm_edits(*args),
         Command::OsmTags(args) => osm_layers::osm_tags(args),
         #[cfg(feature = "raster")]
         Command::Dem(args) => raster::dem(*args),
@@ -232,6 +238,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         Some(name @ ("inspect" | "verify")) => parse_archive_command(name, rest),
         Some("data-info") => parse_data_info(rest),
         Some("data-tiles") => data_tiles::parse(rest),
+        Some("append-layers") => append_layers::parse(rest),
         Some("tile-sizes") => tile_sizes::parse(rest),
         Some("extract") => parse_extract(rest),
         Some(name @ ("diff" | "apply")) => parse_delta_command(name, rest),
@@ -243,6 +250,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         Some("serve") => serve::parse(rest),
         Some("martin-config") => martin::parse(rest),
         Some("osm-layers") => osm_layers::parse_osm_layers(rest),
+        Some("osm-edits") => osm_edits::parse_osm_edits(rest),
         Some("osm-tags") => osm_layers::parse_osm_tags(rest),
         #[cfg(feature = "raster")]
         Some("dem") => raster::parse_dem(rest),
