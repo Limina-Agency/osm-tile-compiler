@@ -8,22 +8,22 @@ name: Splitter speed on Europe
 
 on:
   push:
-    branches: [experiment/splitter-speed-europe]
+    branches: [experiment/splitter-speed-europe-2]
 
 permissions:
   contents: read
 
 concurrency:
-  group: splitter-speed
+  group: splitter-speed-2
   cancel-in-progress: true
 
 env:
   AREA: europe
   SHARDS: "64"
   BASE_REF: 3cfe0492343e16483288151d1e9f91bfe6bc0748
-  NEW_REF: perf/splitter-speed
+  NEW_REF: f954058
   # label:binary:limit:hash, in order.
-  RUNS: base:base:max:hash new:new:max:hash new6:new:6G:no new5:new:5G:no
+  RUNS: base:base:max:hash new:new:max:hash new5:new:5G:no new45:new:4500M:no
   DATA: /data
   LOGS: ${{ github.workspace }}/logs
   CARGO_TERM_COLOR: never
@@ -56,7 +56,7 @@ jobs:
           mkdir -p "$LOGS" bin
           [ -x /usr/bin/time ] || sudo apt-get install -y -q time
           cd ingest && rustup toolchain install
-          for pair in base:$BASE_REF new:origin/$NEW_REF; do
+          for pair in base:$BASE_REF new:$NEW_REF; do
             label=${pair%%:*}; ref=${pair#*:}
             git fetch -q origin "+refs/heads/*:refs/remotes/origin/*"
             git checkout -q --detach "$ref"
@@ -146,5 +146,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: splitter-speed
+          name: splitter-speed-2
           path: logs
