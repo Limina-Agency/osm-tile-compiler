@@ -209,15 +209,167 @@
     }
   },
   {
+    "id": "sar-status-line",
+    "type": "line",
+    "source": "openmaptiles",
+    "source-layer": "sar",
+    "minzoom": 10,
+    "filter": [
+      "all",
+      [
+        "==",
+        "class",
+        "status"
+      ],
+      [
+        "==",
+        "$type",
+        "LineString"
+      ],
+      [
+        "!in",
+        "subclass",
+        "closed",
+        "blocked"
+      ]
+    ],
+    "layout": {
+      "line-cap": "round",
+      "line-join": "round"
+    },
+    "paint": {
+      "line-color": [
+        "match",
+        [
+          "get",
+          "subclass"
+        ],
+        "open",
+        "#1a9641",
+        "closed",
+        "#d7191c",
+        "blocked",
+        "#d7191c",
+        "destroyed",
+        "#7f0000",
+        "flooded",
+        "#2c7bb6",
+        "damaged",
+        "#fd8d3c",
+        "obstacle",
+        "#7b3294",
+        "#000000"
+      ],
+      "line-width": [
+        "interpolate",
+        [
+          "linear"
+        ],
+        [
+          "zoom"
+        ],
+        10,
+        2,
+        14,
+        4,
+        18,
+        10
+      ],
+      "line-opacity": 0.85
+    }
+  },
+  {
+    "id": "sar-status-line-closed",
+    "type": "line",
+    "source": "openmaptiles",
+    "source-layer": "sar",
+    "minzoom": 10,
+    "filter": [
+      "all",
+      [
+        "==",
+        "class",
+        "status"
+      ],
+      [
+        "==",
+        "$type",
+        "LineString"
+      ],
+      [
+        "in",
+        "subclass",
+        "closed",
+        "blocked"
+      ]
+    ],
+    "layout": {
+      "line-cap": "butt",
+      "line-join": "round"
+    },
+    "paint": {
+      "line-color": [
+        "match",
+        [
+          "get",
+          "subclass"
+        ],
+        "open",
+        "#1a9641",
+        "closed",
+        "#d7191c",
+        "blocked",
+        "#d7191c",
+        "destroyed",
+        "#7f0000",
+        "flooded",
+        "#2c7bb6",
+        "damaged",
+        "#fd8d3c",
+        "obstacle",
+        "#7b3294",
+        "#000000"
+      ],
+      "line-width": [
+        "interpolate",
+        [
+          "linear"
+        ],
+        [
+          "zoom"
+        ],
+        10,
+        2,
+        14,
+        4,
+        18,
+        10
+      ],
+      "line-opacity": 0.9,
+      "line-dasharray": [
+        2,
+        1
+      ]
+    }
+  },
+  {
     "id": "sar-point",
     "type": "circle",
     "source": "openmaptiles",
     "source-layer": "sar",
     "minzoom": 10,
     "filter": [
-      "==",
-      "$type",
-      "Point"
+      "all",
+      [
+        "!=",
+        "class",
+        "status"
+      ],
+      [
+        "==",
+        "$type",
+        "Point"
+      ]
     ],
     "paint": {
       "circle-radius": [
@@ -263,6 +415,11 @@
     "minzoom": 12,
     "filter": [
       "all",
+      [
+        "!=",
+        "class",
+        "status"
+      ],
       [
         "==",
         "$type",
@@ -322,6 +479,139 @@
         "hazard",
         "#4d4d4d",
         "#000"
+      ],
+      "text-halo-color": "rgba(255,255,255,0.9)",
+      "text-halo-width": 1.5
+    }
+  },
+  {
+    "id": "sar-status-point",
+    "type": "circle",
+    "source": "openmaptiles",
+    "source-layer": "sar",
+    "minzoom": 12,
+    "filter": [
+      "all",
+      [
+        "==",
+        "class",
+        "status"
+      ],
+      [
+        "==",
+        "$type",
+        "Point"
+      ]
+    ],
+    "paint": {
+      "circle-radius": [
+        "interpolate",
+        [
+          "linear"
+        ],
+        [
+          "zoom"
+        ],
+        12,
+        4,
+        16,
+        8
+      ],
+      "circle-color": [
+        "match",
+        [
+          "get",
+          "subclass"
+        ],
+        "open",
+        "#1a9641",
+        "closed",
+        "#d7191c",
+        "blocked",
+        "#d7191c",
+        "destroyed",
+        "#7f0000",
+        "flooded",
+        "#2c7bb6",
+        "damaged",
+        "#fd8d3c",
+        "obstacle",
+        "#7b3294",
+        "#000000"
+      ],
+      "circle-stroke-color": "#ffffff",
+      "circle-stroke-width": 1.5
+    }
+  },
+  {
+    "id": "sar-status-label",
+    "type": "symbol",
+    "source": "openmaptiles",
+    "source-layer": "sar",
+    "minzoom": 13,
+    "filter": [
+      "all",
+      [
+        "==",
+        "class",
+        "status"
+      ],
+      [
+        "==",
+        "$type",
+        "Point"
+      ]
+    ],
+    "layout": {
+      "text-field": [
+        "coalesce",
+        [
+          "get",
+          "name"
+        ],
+        [
+          "get",
+          "obstacle"
+        ],
+        [
+          "get",
+          "subclass"
+        ]
+      ],
+      "text-font": [
+        "Noto Sans Regular"
+      ],
+      "text-size": 11,
+      "text-anchor": "top",
+      "text-offset": [
+        0,
+        0.9
+      ],
+      "text-max-width": 8,
+      "text-optional": true
+    },
+    "paint": {
+      "text-color": [
+        "match",
+        [
+          "get",
+          "subclass"
+        ],
+        "open",
+        "#1a9641",
+        "closed",
+        "#d7191c",
+        "blocked",
+        "#d7191c",
+        "destroyed",
+        "#7f0000",
+        "flooded",
+        "#2c7bb6",
+        "damaged",
+        "#fd8d3c",
+        "obstacle",
+        "#7b3294",
+        "#000000"
       ],
       "text-halo-color": "rgba(255,255,255,0.9)",
       "text-halo-width": 1.5

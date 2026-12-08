@@ -1,0 +1,18 @@
+# winget installer manifest template; scripts/fill-packaging.py fills it in.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+PackageIdentifier: LiminaAgency.OsmTileCompiler
+PackageVersion: "@VERSION@"
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: osm-tile-compiler-@VERSION@-x86_64-pc-windows-msvc\osm-tile-compiler.exe
+    PortableCommandAlias: osm-tile-compiler
+Commands:
+  - osm-tile-compiler
+ReleaseDate: "@RELEASE_DATE@"
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Limina-Agency/osm-tile-compiler/releases/download/v@VERSION@/osm-tile-compiler-@VERSION@-x86_64-pc-windows-msvc.zip
+    InstallerSha256: "@SHA256_X86_64_PC_WINDOWS_MSVC@"
+ManifestType: installer
+ManifestVersion: 1.9.0

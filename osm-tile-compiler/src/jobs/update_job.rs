@@ -2,12 +2,10 @@
 //! files and replication diffs, as the command line's `update` does, through
 //! `osm_tile_compiler::update_extract`.
 
-use crate::archive_jobs::{new_output, request};
-use crate::job::{JobError, Progress, Work};
-use crate::kinds::BoundsJson;
-use osm_tile_compiler::{
-    ClipTo, DEFAULT_MAX_DIFFS, Replication, UpdateEvent, UpdateRequest, update_extract,
-};
+use super::archive_jobs::new_output;
+use super::kinds::BoundsJson;
+use super::{JobError, Progress, Work, request};
+use crate::{ClipTo, DEFAULT_MAX_DIFFS, Replication, UpdateEvent, UpdateRequest, update_extract};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -73,9 +71,9 @@ fn update_request(request: Value) -> Result<UpdateRequest, JobError> {
 pub fn update_work(request: Value) -> Result<Work, JobError> {
     let request = update_request(request)?;
     Ok(Box::new(move |reporter| {
-        let report = |stage, message, fraction: Option<f64>, overall| {
+        let report = |stage: &'static str, message, fraction: Option<f64>, overall| {
             reporter.report(Progress {
-                stage: Some(stage),
+                stage: Some(stage.into()),
                 message,
                 fraction,
                 overall: Some(overall),

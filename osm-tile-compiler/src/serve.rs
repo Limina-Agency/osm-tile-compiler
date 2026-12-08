@@ -18,6 +18,13 @@
 //! /sprite.json, /sprite.png, ...      the style pack's sprite
 //! ```
 //!
+//! With [`ServeRequest::mlt_as_mvt`], MapLibre Tiles archives are served as
+//! MVT: each tile is decoded and written again as a Mapbox Vector Tile, so
+//! that viewers that read only MVT, such as QGIS, can show them. QGIS adds
+//! a served archive as a Vector Tiles connection of type XYZ with the URL
+//! `http://127.0.0.1:8080/tiles/<name>/{z}/{x}/{y}.mvt` and the style URL
+//! `http://127.0.0.1:8080/styles/<name>.json`.
+//!
 //! An archive's name is its file name without the extension. The styles
 //! point at the server with absolute URLs, built from the `Host` the client
 //! asked for, so a phone that loads `http://192.168.1.20:8080/styles/x.json`
@@ -46,6 +53,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Leaf directories of one PMTiles archive kept in memory.
 const LEAF_CACHE: usize = 256;
+/// MLT tiles transcoded to MVT kept in memory, per archive.
+const TRANSCODED_CACHE: usize = 512;
 /// The MapLibre GL JS release the preview page loads.
 const MAPLIBRE_GL: &str = "https://unpkg.com/maplibre-gl@6.14.0/dist";
 /// The sprite files a style pack may hold.
@@ -70,6 +79,12 @@ pub struct ServeRequest {
     /// The address to listen on, such as `127.0.0.1:8080`; `0.0.0.0:8080`
     /// for other devices on the network too. Port 0 picks a free port.
     pub address: String,
+    /// Serves MapLibre Tiles archives as MVT: each tile is decoded and
+    /// encoded again as a Mapbox Vector Tile with the same features, the
+    /// tile URLs end in `.mvt`, the TileJSON says `"format": "pbf"` and the
+    /// style has no `"encoding": "mlt"`. For viewers that read only MVT,
+    /// such as QGIS. Archives of MVT tiles are served as they are.
+    pub mlt_as_mvt: bool,
 }
 
 impl ServeRequest {
@@ -78,6 +93,7 @@ impl ServeRequest {
             archives,
             style_pack: None,
             address: address.into(),
+            mlt_as_mvt: false,
         }
     }
 }
@@ -94,6 +110,9 @@ pub struct ServedArchive {
     pub format: &'static str,
     pub min_zoom: u8,
     pub max_zoom: u8,
+    /// The extension of its tile URLs, such as `mvt` or `mlt`: tiles are
+    /// at `/tiles/<name>/{z}/{x}/{y}.<extension>`.
+    pub extension: &'static str,
 }
 
 /// A bound server; [`TileServer::run`] serves until asked to stop.
@@ -125,6 +144,15 @@ struct Archive {
     /// Whether the archive holds the `sar` layer.
     sar: bool,
     source: Source,
+    /// MLT tiles served as MVT, with the tiles transcoded so far.
+    transcode: Option<Mutex<TranscodedTiles>>,
+}
+
+/// MLT tiles already transcoded to gzipped MVT, the oldest dropped first.
+#[derive(Default)]
+struct TranscodedTiles {
+    tiles: HashMap<(u8, u32, u32), Arc<Vec<u8>>>,
+    order: std::collections::VecDeque<(u8, u32, u32)>,
 }
 
 /// A tile's stored bytes and their `Content-Encoding`.
@@ -153,7 +181,10 @@ impl TileServer {
         }
         let mut archives: Vec<Archive> = Vec::new();
         for path in &request.archives {
-            let archive = Archive::open(path).map_err(invalid)?;
+            let mut archive = Archive::open(path).map_err(invalid)?;
+            if request.mlt_as_mvt {
+                archive.serve_as_mvt();
+            }
             if let Some(other) = archives.iter().find(|a| a.info.name == archive.info.name) {
                 return Err(invalid(format!(
                     "{} and {} would both be served as '{}'; rename one",
@@ -327,6 +358,59 @@ impl Archive {
         }
     }
 
+    /// Serves an archive of MapLibre Tiles as MVT; any other as it is.
+    fn serve_as_mvt(&mut self) {
+        if self.extension != "mlt" {
+            return;
+        }
+        (self.extension, self.content_type) = tile_type(1);
+        self.info.extension = self.extension;
+        self.tilejson["format"] = "pbf".into();
+        self.transcode = Some(Mutex::new(TranscodedTiles::default()));
+    }
+
+    /// The tile as gzipped MVT, transcoded from the stored MLT tile.
+    fn transcoded_tile(
+        &self,
+        cache: &Mutex<TranscodedTiles>,
+        z: u8,
+        x: u32,
+        y: u32,
+    ) -> Result<Option<Arc<Vec<u8>>>, String> {
+        let key = (z, x, y);
+        if let Some(tile) = cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .tiles
+            .get(&key)
+        {
+            return Ok(Some(Arc::clone(tile)));
+        }
+        let Some((bytes, encoding)) = self.tile(z, x, y)? else {
+            return Ok(None);
+        };
+        let mlt = match encoding {
+            None => bytes,
+            Some("gzip") => crate::archive::decompress_gzip(&bytes)?,
+            Some(other) => return Err(format!("{other}-compressed tiles cannot be transcoded")),
+        };
+        let mvt = crate::mlt::to_mvt(&mlt)?;
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::with_capacity(mvt.len() / 2), Default::default());
+        encoder.write_all(&mvt).map_err(|e| e.to_string())?;
+        let tile = Arc::new(encoder.finish().map_err(|e| e.to_string())?);
+        let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.tiles.insert(key, Arc::clone(&tile)).is_none() {
+            cache.order.push_back(key);
+            while cache.order.len() > TRANSCODED_CACHE {
+                if let Some(oldest) = cache.order.pop_front() {
+                    cache.tiles.remove(&oldest);
+                }
+            }
+        }
+        Ok(Some(tile))
+    }
+
     fn open_pmtiles(path: &Path, name: String) -> Result<Self, String> {
         let mut reader = ArchiveReader::open(path)?;
         let header = reader.header.clone();
@@ -363,6 +447,7 @@ impl Archive {
                 format: "pmtiles",
                 min_zoom: header.min_zoom,
                 max_zoom: header.max_zoom,
+                extension,
             },
             tilejson,
             extension,
@@ -373,6 +458,7 @@ impl Archive {
                 4 => Some("zstd"),
                 _ => None,
             },
+            transcode: None,
             source: Source::PmTiles(Box::new(Mutex::new(PmTiles {
                 reader,
                 root: Arc::new(root.into_iter().map(|(entry, _)| entry).collect()),
@@ -436,7 +522,15 @@ impl Archive {
             .and_then(|j| serde_json::from_str::<Value>(j).ok())
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
-        for key in ["name", "description", "attribution", "version"] {
+        for key in [
+            "name",
+            "description",
+            "attribution",
+            "version",
+            "format",
+            "encoding",
+            "tileSize",
+        ] {
             if let Some(value) = rows.get(key) {
                 metadata[key] = Value::from(value.as_str());
             }
@@ -457,12 +551,14 @@ impl Archive {
                 format: "mbtiles",
                 min_zoom,
                 max_zoom,
+                extension,
             },
             tilejson,
             extension,
             content_type,
             // MBTiles stores vector tiles gzipped; each tile is checked.
             encoding: None,
+            transcode: None,
             source: Source::MbTiles(Mutex::new(db)),
         })
     }
@@ -607,7 +703,11 @@ fn tilejson(
         "description",
         "attribution",
         "version",
+        "format",
         "vector_layers",
+        // Raster-dem archives: how heights are coloured, and the tile size.
+        "encoding",
+        "tileSize",
     ] {
         if let Some(value) = metadata.get(key) {
             tilejson[key] = value.clone();
@@ -1044,7 +1144,13 @@ fn tile(archive: &Archive, z: u8, x: u32, y: u32, accepts_gzip: bool) -> Respons
     if z < archive.info.min_zoom || z > archive.info.max_zoom {
         return Response::new(204, archive.content_type, Vec::new());
     }
-    match archive.tile(z, x, y) {
+    let stored = match &archive.transcode {
+        Some(cache) => archive
+            .transcoded_tile(cache, z, x, y)
+            .map(|tile| tile.map(|tile| (tile.as_ref().clone(), Some("gzip")))),
+        None => archive.tile(z, x, y),
+    };
+    match stored {
         Ok(Some((bytes, Some("gzip")))) if !accepts_gzip => {
             match crate::archive::decompress_gzip(&bytes) {
                 Ok(bytes) => Response::new(200, archive.content_type, bytes),
@@ -1073,6 +1179,9 @@ fn tile(archive: &Archive, z: u8, x: u32, y: u32, accepts_gzip: bool) -> Respons
 /// layer and the style lacks them, and the view starting at the archive's
 /// center.
 fn style(state: &State, archive: &Archive, origin: &str) -> Value {
+    if matches!(archive.extension, "png" | "jpg" | "webp" | "avif") {
+        return raster_style(archive, origin);
+    }
     let mut style = match &state.style_pack {
         Some(pack) => pack.style.clone(),
         None => serde_json::from_str(&crate::maplibre_style("unused", None, None))
@@ -1112,6 +1221,49 @@ fn style(state: &State, archive: &Archive, origin: &str) -> Value {
         style["zoom"] = json!(zoom);
     }
     style
+}
+
+/// The style of a raster archive: hillshade over 3D terrain for elevation
+/// tiles (those whose metadata names a raster-dem `encoding`), otherwise
+/// the images themselves.
+fn raster_style(archive: &Archive, origin: &str) -> Value {
+    let tilejson = &archive.tilejson;
+    let url = format!("{origin}/tiles/{}.json", percent_encode(&archive.info.name));
+    // MBTiles metadata holds text.
+    let tile_size = tilejson["tileSize"]
+        .as_u64()
+        .or_else(|| tilejson["tileSize"].as_str()?.parse().ok())
+        .unwrap_or(256);
+    let center = &tilejson["center"];
+    let view = json!([center[0], center[1]]);
+    let zoom = center[2].clone();
+    match tilejson["encoding"].as_str() {
+        Some(encoding @ ("terrarium" | "mapbox")) => {
+            let source = json!({ "type": "raster-dem", "url": url, "tileSize": tile_size, "encoding": encoding });
+            json!({
+                "version": 8,
+                "name": archive.info.name,
+                "center": view,
+                "zoom": zoom,
+                "pitch": 60,
+                "sources": { "hillshade": source, "terrain": source },
+                "layers": [
+                    { "id": "background", "type": "background", "paint": { "background-color": "#f2efe9" } },
+                    { "id": "hillshade", "type": "hillshade", "source": "hillshade",
+                      "paint": { "hillshade-exaggeration": 0.5 } }
+                ],
+                "terrain": { "source": "terrain", "exaggeration": 1.0 }
+            })
+        }
+        _ => json!({
+            "version": 8,
+            "name": archive.info.name,
+            "center": view,
+            "zoom": zoom,
+            "sources": { "raster": { "type": "raster", "url": url, "tileSize": tile_size } },
+            "layers": [{ "id": "raster", "type": "raster", "source": "raster" }]
+        }),
+    }
 }
 
 /// A glyph range of the pack. MapLibre asks for a comma-separated font stack

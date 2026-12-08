@@ -162,6 +162,13 @@ pub struct BasemapRequest {
     /// metadata lists them under `vector_layers` like the profile's, and
     /// under `data_layers` with the file each came from.
     pub data_layers: Vec<crate::DataLayer>,
+    /// Also write the features the compile makes as GeoParquet, one file per
+    /// layer, for GIS tools [default: none]. They are the features before
+    /// any tile is cut: each OSM object (or supplemental record) once, in
+    /// its full geometry, with the attributes the tiles give it and the
+    /// zooms it is shown at. Not with [`resume`](Self::resume). Needs the
+    /// `geoparquet` feature. See `docs/features.md`.
+    pub features: Option<crate::features::FeatureExport>,
 }
 
 impl BasemapRequest {
@@ -205,6 +212,7 @@ impl BasemapRequest {
             resume: false,
             schema: crate::TileSchema::OpenMapTiles,
             data_layers: Vec::new(),
+            features: None,
         }
     }
 
@@ -314,6 +322,22 @@ impl BasemapRequest {
                 )));
             }
         }
+        if let Some(export) = &self.features {
+            if !cfg!(feature = "geoparquet") {
+                return Err(invalid(crate::features::WITHOUT_GEOPARQUET.into()));
+            }
+            if self.resume {
+                return Err(invalid(
+                    "a resumable compile writes no features: leave resume off".into(),
+                ));
+            }
+            if export.directory.exists() {
+                return Err(invalid(format!(
+                    "refusing to replace existing {}",
+                    export.directory.display()
+                )));
+            }
+        }
         if self.area.read == ReadScope::NearArea && !self.area.is_limited() {
             return Err(invalid(
                 "reading only near the area needs bounds or a polygon".into(),
@@ -373,6 +397,7 @@ impl BasemapRequest {
         if self.merge_cache.write || self.merge_cache.reuse_from.is_some() {
             return refuse("merge caches");
         }
+        schema.check_files().map_err(CompileError::InvalidRequest)?;
         let all = schema.layers();
         let known = |names: &[crate::LayerName]| {
             for layer in names {
@@ -587,6 +612,7 @@ fn compile(
         merge_cache: request.merge_cache.clone(),
         schema: request.schema.configured(),
         data_layers: request.data_layers.clone(),
+        features: request.features.clone(),
     };
     omt::validate(&compile_request)?;
     let used = request.used_sources();
@@ -677,10 +703,35 @@ fn compile(
             }
         };
     }
+    // A schema's own files are read before the OSM extract, so that one
+    // that cannot be read fails the compile at once.
+    let mut file_reads = Vec::new();
+    if let Some(schema) = &compile_request.schema
+        && schema.reads_files()
+        && matches!(resumed, None | Some(ResumePoint::ReadSources))
+    {
+        let bounds = crate::omt::schema::files::read_bounds(
+            compile_request.bounds.normalized(),
+            compile_request.max_zoom,
+        );
+        file_reads = schema
+            .load_files(Some(bounds), &|| control.is_cancelled())
+            .map_err(|e| match control.check() {
+                Err(cancelled) => cancelled,
+                Ok(()) => e,
+            })?;
+        control.check()?;
+    }
     // The archive is moved into place only when complete; it and the
     // levels are removed again if a later step fails or is cancelled,
     // unless a checkpoint keeps them for the next attempt.
     let archive_guard = (!request.resume).then(|| RemoveOnDrop::file(request.output.clone()));
+    // The features are written beside their directory and moved into place
+    // with the other outputs, at the end.
+    let features_guard = request
+        .features
+        .as_ref()
+        .map(|export| RemoveOnDrop::directory(export.partial()));
     let previous = checkpoints
         .as_ref()
         .and_then(|c| c.archive_result(&request.output));
@@ -706,6 +757,14 @@ fn compile(
             }
         },
     };
+    for read in file_reads.iter().filter(|read| read.features == 0) {
+        result.warnings.push(format!(
+            "schema source {} ({} in {}) has no features within the compile's bounds",
+            read.source,
+            read.layer,
+            read.file.display()
+        ));
+    }
     if discarded {
         result.warnings.push(format!(
             "discarded the checkpoint in {}: it was left by a compile of another request or of \
@@ -747,6 +806,12 @@ fn compile(
         search_index = Some((path, report));
     }
     control.check()?;
+    if let Some(export) = &request.features {
+        crate::features::persist(export)?;
+    }
+    if let Some(guard) = features_guard {
+        guard.keep();
+    }
     if let Some(checkpoints) = checkpoints {
         checkpoints.finish();
         scratch.resumable = false;

@@ -1,16 +1,16 @@
 //! The request envelope and the request kinds it dispatches to. Each kind
 //! parses its request when the job starts, so a malformed one fails
-//! `otc_job_start` at once, and returns the work the job runs.
+//! `otc_job_start` (or the worker) at once, and returns the work the job runs.
 //!
 //! The `compile_basemap` request below is a JSON mirror of
-//! `osm_tile_compiler::BasemapRequest`, mapped onto it field by field and
+//! `crate::BasemapRequest`, mapped onto it field by field and
 //! checked with `BasemapRequest::validate` before the job starts. Once the
 //! request types get serde support with these names (roadmap item A9), the
 //! mirror can go.
 
-use crate::job::{JobError, Progress, Work};
-use crate::{archive_jobs, fetch_jobs, update_job};
-use osm_tile_compiler::{
+use super::{JobError, Progress, Work};
+use super::{archive_jobs, fetch_jobs, update_job};
+use crate::{
     ArchiveCenter, Area, AreaPolygon, BasemapRequest, CompileBounds, CompileError, LayerSelection,
     OutputFormat, ReadScope, Schema, SourcesPolicy, StylePackEvent, StylePackRequest,
     SupplementalDataset, TileSchema, ZoomRange, compile_basemap, write_style_pack,
@@ -24,7 +24,7 @@ use std::path::PathBuf;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Envelope {
     /// The C ABI version the host was written against; it must be
-    /// [`crate::ABI_VERSION`].
+    /// [`super::ABI_VERSION`].
     abi_version: u32,
     /// What to run, such as `compile_basemap`.
     kind: String,
@@ -46,17 +46,35 @@ pub const KINDS: &[&str] = &[
     "verify_delta",
     "fetch_sources",
     "fetch_extract",
+    "capabilities",
+    "osm_layers",
+    "osm_tag_census",
+    "pbf_info",
+    "pbf_merge",
+    "pbf_clip",
+    "changed_area",
+    "compile_data_layers",
+    "style",
+    "tile_size_grid",
+    "append_layers",
+    "osm_edits",
+    #[cfg(feature = "raster")]
+    "dem",
+    #[cfg(feature = "raster")]
+    "contours",
+    #[cfg(feature = "raster")]
+    "raster_mosaic",
 ];
 
 /// Parses an envelope and its request: the kind and the work to run.
 pub fn parse(json: &str) -> Result<(&'static str, Work), JobError> {
     let envelope: Envelope = serde_json::from_str(json)
         .map_err(|e| JobError::invalid_request(format!("Invalid request envelope: {e}")))?;
-    if envelope.abi_version != crate::ABI_VERSION {
+    if envelope.abi_version != super::ABI_VERSION {
         return Err(JobError::invalid_request(format!(
             "The request is for C ABI version {}; this library speaks version {}",
             envelope.abi_version,
-            crate::ABI_VERSION
+            super::ABI_VERSION
         )));
     }
     match envelope.kind.as_str() {
@@ -85,6 +103,78 @@ pub fn parse(json: &str) -> Result<(&'static str, Work), JobError> {
         "fetch_extract" => Ok((
             "fetch_extract",
             fetch_jobs::fetch_extract_work(envelope.request)?,
+        )),
+        "capabilities" => Ok(("capabilities", capabilities_work(envelope.request)?)),
+        "osm_layers" => Ok((
+            "osm_layers",
+            super::convention_work("osm_layers", envelope.request, crate::run_osm_layers)?,
+        )),
+        "osm_tag_census" => Ok((
+            "osm_tag_census",
+            super::convention_work(
+                "osm_tag_census",
+                envelope.request,
+                crate::run_osm_tag_census,
+            )?,
+        )),
+        "pbf_info" => Ok((
+            "pbf_info",
+            super::convention_work("pbf_info", envelope.request, crate::run_pbf_info)?,
+        )),
+        "pbf_merge" => Ok((
+            "pbf_merge",
+            super::convention_work("pbf_merge", envelope.request, crate::run_pbf_merge)?,
+        )),
+        "pbf_clip" => Ok((
+            "pbf_clip",
+            super::convention_work("pbf_clip", envelope.request, crate::run_pbf_clip)?,
+        )),
+        "changed_area" => Ok((
+            "changed_area",
+            super::convention_work("changed_area", envelope.request, crate::run_changed_area)?,
+        )),
+        "compile_data_layers" => Ok((
+            "compile_data_layers",
+            super::convention_work(
+                "compile_data_layers",
+                envelope.request,
+                crate::run_compile_data_layers,
+            )?,
+        )),
+        "style" => Ok((
+            "style",
+            super::convention_work("style", envelope.request, crate::run_style)?,
+        )),
+        "tile_size_grid" => Ok((
+            "tile_size_grid",
+            super::convention_work(
+                "tile_size_grid",
+                envelope.request,
+                crate::run_tile_size_grid,
+            )?,
+        )),
+        "append_layers" => Ok((
+            "append_layers",
+            super::convention_work("append_layers", envelope.request, crate::run_append_layers)?,
+        )),
+        "osm_edits" => Ok((
+            "osm_edits",
+            super::convention_work("osm_edits", envelope.request, crate::run_osm_edits)?,
+        )),
+        #[cfg(feature = "raster")]
+        "dem" => Ok((
+            "dem",
+            super::convention_work("dem", envelope.request, crate::run_dem)?,
+        )),
+        #[cfg(feature = "raster")]
+        "contours" => Ok((
+            "contours",
+            super::convention_work("contours", envelope.request, crate::run_contours)?,
+        )),
+        #[cfg(feature = "raster")]
+        "raster_mosaic" => Ok((
+            "raster_mosaic",
+            super::convention_work("raster_mosaic", envelope.request, crate::run_raster_mosaic)?,
         )),
         other => Err(JobError::invalid_request(format!(
             "Unknown request kind '{other}'; this library runs: {}",
@@ -263,13 +353,16 @@ struct CompileBasemapJson {
     /// `attributes`, `excludeAttributes`, `renameAttributes` and
     /// `attribution`.
     #[serde(default)]
-    data_layers: Vec<osm_tile_compiler::DataLayer>,
+    data_layers: Vec<crate::DataLayer>,
     /// The tile schema [default: OpenMapTiles].
     schema: Option<SchemaJson>,
+    /// A directory to also write the features into as GeoParquet, one file
+    /// per layer (`BasemapRequest::features`) [default: none].
+    features: Option<PathBuf>,
 }
 
-fn tile_format(id: &str) -> Result<osm_tile_compiler::TileFormat, JobError> {
-    osm_tile_compiler::TileFormat::from_id(id).ok_or_else(|| {
+fn tile_format(id: &str) -> Result<crate::TileFormat, JobError> {
+    crate::TileFormat::from_id(id).ok_or_else(|| {
         JobError::invalid_request(format!("Unknown tile format '{id}': it is mvt or mlt"))
     })
 }
@@ -346,6 +439,7 @@ fn compile_basemap_request(request: Value) -> Result<BasemapRequest, JobError> {
     request.sar = json.sar;
     request.resume = json.resume;
     request.data_layers = json.data_layers;
+    request.features = json.features.map(crate::features::FeatureExport::new);
     request.schema = match json.schema {
         None => TileSchema::OpenMapTiles,
         Some(SchemaJson::NameOrPath(name)) => TileSchema::from_name_or_path(&name)
@@ -367,7 +461,7 @@ fn compile_basemap_work(request: Value) -> Result<Work, JobError> {
             &request,
             |progress| {
                 reporter.report(Progress {
-                    stage: Some(progress.stage.id()),
+                    stage: Some(progress.stage.id().into()),
                     message: progress.message.clone(),
                     fraction: progress.fraction,
                     overall: Some(progress.overall),
@@ -392,7 +486,7 @@ fn compile_basemap_work(request: Value) -> Result<Work, JobError> {
 }
 
 /// `write_style_pack`'s request, a mirror of
-/// `osm_tile_compiler::StylePackRequest`. Only `directory` and `archiveUrl`
+/// `crate::StylePackRequest`. Only `directory` and `archiveUrl`
 /// are required.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -460,6 +554,18 @@ fn write_style_pack_work(request: Value) -> Result<Work, JobError> {
     }))
 }
 
+/// `capabilities`' request: nothing, `{}` or `null`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CapabilitiesJson {}
+
+fn capabilities_work(request: Value) -> Result<Work, JobError> {
+    if !request.is_null() {
+        let CapabilitiesJson {} = super::request("capabilities", request)?;
+    }
+    Ok(Box::new(|_| Ok(super::capabilities())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,9 +623,14 @@ mod tests {
             "buildingLevels": true,
             "sar": true,
             "tileFormat": "mlt",
+            "features": "/features",
         }))
         .unwrap();
         assert_eq!(request.input_pbf, PathBuf::from("/in.osm.pbf"));
+        assert_eq!(
+            request.features.as_ref().map(|f| f.directory.clone()),
+            Some(PathBuf::from("/features"))
+        );
         assert_eq!(request.sources_policy, SourcesPolicy::FetchMissing);
         assert_eq!(
             request.omit_sources,
@@ -535,10 +646,7 @@ mod tests {
         assert_eq!(request.languages, Some(vec!["en".to_string()]));
         assert!(request.building_levels);
         assert!(request.sar);
-        assert_eq!(
-            request.archive.tile_format,
-            osm_tile_compiler::TileFormat::Mlt
-        );
+        assert_eq!(request.archive.tile_format, crate::TileFormat::Mlt);
     }
 
     #[test]
@@ -591,11 +699,11 @@ mod tests {
             "tileFormat": "mlt",
         }))
         .unwrap();
-        assert_eq!(request.tile_format, osm_tile_compiler::TileFormat::Mlt);
+        assert_eq!(request.tile_format, crate::TileFormat::Mlt);
         assert_eq!(request.directory, PathBuf::from("/nowhere/pack"));
         assert_eq!(request.languages, Some(vec!["uk".to_string()]));
         assert_eq!(request.base_url.as_deref(), Some("asset://pack"));
-        assert_eq!(request.sprite, osm_tile_compiler::DEFAULT_SPRITE_URL);
+        assert_eq!(request.sprite, crate::DEFAULT_SPRITE_URL);
         let refused = |request: Value| style_pack_request(request).unwrap_err().message;
         assert!(refused(json!({"directory": "/x"})).contains("archiveUrl"));
         assert!(

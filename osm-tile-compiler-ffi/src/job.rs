@@ -1,9 +1,10 @@
 //! A job: work that runs on a thread of its own while the host polls its
 //! progress, asks it to stop, and collects its outcome. Nothing here knows
-//! what the work is; the request kinds in [`crate::kinds`] supply it.
+//! what the work is; the request kinds in `osm_tile_compiler::jobs` supply
+//! it, and `osm_tile_compiler::jobs::run` runs it.
 
+pub use osm_tile_compiler::jobs::{JobError, Progress, Work};
 use serde_json::{Value, json};
-use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -29,80 +30,12 @@ impl JobState {
     }
 }
 
-/// Why a job, or a request to start one, did not succeed. `kind` is one of
-/// `osm_tile_compiler::CompileError::kind`'s identifiers, or `internal` for
-/// a fault of this library (a crash, a thread that could not start).
-#[derive(Debug, Clone, PartialEq)]
-pub struct JobError {
-    pub kind: &'static str,
-    pub message: String,
-    /// The compile stage it happened in, if one had started.
-    pub stage: Option<&'static str>,
+/// Reports progress into a job's shared state.
+fn report(shared: &Shared, progress: Progress) {
+    let mut inner = shared.lock();
+    inner.progress = progress;
+    inner.updates += 1;
 }
-
-impl JobError {
-    pub fn invalid_request(message: impl Into<String>) -> Self {
-        Self {
-            kind: "invalid_request",
-            message: message.into(),
-            stage: None,
-        }
-    }
-
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self {
-            kind: "internal",
-            message: message.into(),
-            stage: None,
-        }
-    }
-
-    pub fn cancelled() -> Self {
-        Self {
-            kind: "cancelled",
-            message: "The job was cancelled".into(),
-            stage: None,
-        }
-    }
-
-    pub fn to_json(&self) -> Value {
-        json!({ "kind": self.kind, "message": self.message, "stage": self.stage })
-    }
-}
-
-/// One progress report, as the work gives it.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Progress {
-    /// A stable stage identifier, such as `read_osm`.
-    pub stage: Option<&'static str>,
-    /// What is happening, in words fit to show.
-    pub message: String,
-    /// How much of the stage is done, 0 to 1, when it can be told.
-    pub fraction: Option<f64>,
-    /// How much of the whole job is done, 0 to 1, when it can be told.
-    pub overall: Option<f64>,
-}
-
-/// What the work may do while it runs: report progress and check for a
-/// cancel.
-pub struct Reporter<'a> {
-    shared: &'a Shared,
-}
-
-impl Reporter<'_> {
-    pub fn report(&self, progress: Progress) {
-        let mut inner = self.shared.lock();
-        inner.progress = progress;
-        inner.updates += 1;
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.shared.cancel.load(Ordering::Relaxed)
-    }
-}
-
-/// The work of a job: runs once, on the job's thread.
-pub type Work = Box<dyn FnOnce(&Reporter) -> Result<Value, JobError> + Send>;
 
 struct Inner {
     progress: Progress,
@@ -214,18 +147,10 @@ pub fn spawn(kind: &'static str, work: Work) -> Result<Arc<Shared>, JobError> {
         .name(format!("otc-job-{kind}"))
         .spawn(move || {
             let shared = &*thread_shared;
-            let reporter = Reporter { shared };
-            let mut outcome = std::panic::catch_unwind(AssertUnwindSafe(|| work(&reporter)))
-                .unwrap_or_else(|payload| {
-                    Err(JobError::internal(format!(
-                        "The job crashed: {}",
-                        osm_tile_compiler::panic_message(&*payload)
-                    )))
+            let outcome =
+                osm_tile_compiler::jobs::run(work, &|progress| report(shared, progress), &|| {
+                    shared.cancel.load(Ordering::Relaxed)
                 });
-            // Work that fails after a cancel was cancelled, whatever it says.
-            if outcome.is_err() && reporter.is_cancelled() {
-                outcome = Err(JobError::cancelled());
-            }
             shared.lock().outcome = Some(outcome);
             shared.finished.notify_all();
         })
@@ -247,7 +172,7 @@ mod tests {
             "test",
             Box::new(|reporter| {
                 reporter.report(Progress {
-                    stage: Some("one"),
+                    stage: Some("one".into()),
                     message: "Halfway".into(),
                     fraction: Some(0.5),
                     overall: Some(0.5),

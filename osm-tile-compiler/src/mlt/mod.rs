@@ -175,7 +175,9 @@ pub(crate) fn to_mvt(tile: &[u8]) -> Result<Vec<u8>, String> {
             for (key, value) in &feature.properties {
                 let value = match value {
                     Value::Bool(v) => MvtValueRef::Bool(*v),
-                    Value::Int(v) => MvtValueRef::Int(*v),
+                    // Signed integers as the compiler writes them in MVT,
+                    // so that a transcoded tile reads back the same.
+                    Value::Int(v) => MvtValueRef::SInt(*v),
                     Value::UInt(v) => MvtValueRef::UInt(*v),
                     Value::Float(v) => MvtValueRef::Float(*v),
                     Value::Double(v) => MvtValueRef::Double(*v),

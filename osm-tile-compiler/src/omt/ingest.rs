@@ -318,13 +318,23 @@ impl<'a> SortedProbe<'a> {
     }
 }
 
+/// Which views of a way the read stage makes: a polygon when it is closed,
+/// has at least four nodes and is not tagged `area=no`, and a line unless it
+/// is a polygon tagged `area=yes`. `area` is the way's `area` tag, `""`
+/// without one. A closed way that is neither is both: each layer then
+/// decides. Shared with `osm_layers`.
+pub(crate) fn way_area_views(closed: bool, coords: usize, area: &str) -> (bool, bool) {
+    let polygon = closed && coords >= 4 && area != "no";
+    let line = area != "yes" || !polygon;
+    (polygon, line)
+}
+
 /// Preserve polygon-first dispatch, cloning only when both views are emitted.
 fn way_views(mut source: Source, closed: bool) -> [Option<Source>; 2] {
     let Geometry::LineString(line) = &source.geometry else {
         unreachable!()
     };
-    let polygon = closed && line.0.len() >= 4 && source.tag("area") != "no";
-    let line = source.tag("area") != "yes" || !polygon;
+    let (polygon, line) = way_area_views(closed, line.0.len(), source.tag("area"));
     if !polygon {
         return [None, Some(source)];
     }
@@ -1083,15 +1093,6 @@ impl Index {
             })
             .collect()
     }
-    fn coordinates(&self, ids: &[i64]) -> Option<Vec<Coord<f64>>> {
-        let mut located = Vec::new();
-        self.prepared.node_store.get_many(ids, &mut located);
-        way_coordinates(&located)
-    }
-    fn try_close_ring(&self, ring: &mut [i64]) -> bool {
-        let mut nodes = self.prepared.node_store.cursor();
-        try_close_ring(ring, |id| nodes.get(id))
-    }
 
     /// One way's sources are `base + 2 * position + view`.
     fn ways(
@@ -1238,31 +1239,14 @@ impl Index {
         if way_ids.is_empty() || !self.relation_in_area(&way_ids, member_ways) {
             return Ok(None);
         }
-        let segments = relation_segments_in_order(way_ids, |id| member_ways.nodes(id));
-        let mut complete = true;
-        let Some(rings) = connect_ring_candidates(segments, true) else {
+        let Some(geometry) = assemble_area(
+            way_ids,
+            |id| member_ways.nodes(id),
+            &self.prepared.node_store,
+        ) else {
             self.missing_relations.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
-        let mut polygons = Vec::new();
-        for mut ring in rings {
-            if ring.first() != ring.last() && !self.try_close_ring(&mut ring) {
-                continue;
-            }
-            let Some(coords) = self.coordinates(&ring) else {
-                complete = false;
-                break;
-            };
-            let p = Polygon::new(LineString::new(coords), vec![]);
-            if p.unsigned_area() > 0.0 {
-                polygons.push(p);
-            }
-        }
-        if !complete || polygons.is_empty() {
-            self.missing_relations.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
-        }
-        let geometry = nest_rings(polygons);
         Ok(Some(Source {
             id: encoded_id(relation.relation_id, SourceKind::Relation)?,
             osm_id: relation.relation_id,
@@ -1273,6 +1257,40 @@ impl Index {
             relations: vec![],
         }))
     }
+}
+
+/// The area of a multipolygon or boundary relation whose member ways, in
+/// member order, are `way_ids`: their rings joined by node identity, closed
+/// when their ends lie within 10 cm, and nested by containment, as
+/// Planetiler's OsmMultipolygon does. `way_nodes` gives a member way's node
+/// IDs, `None` for a way the extract lacks; a ring with a node the store
+/// lacks fails the relation. `None` when no ring could be assembled.
+/// Shared with `osm_layers`.
+pub(crate) fn assemble_area(
+    way_ids: Vec<i64>,
+    way_nodes: impl Fn(i64) -> Option<Vec<i64>>,
+    store: &osm_pbf_ingest::node_store::NodeLocationStore,
+) -> Option<Geometry<f64>> {
+    let segments = relation_segments_in_order(way_ids, way_nodes);
+    let rings = connect_ring_candidates(segments, true)?;
+    let mut polygons = Vec::new();
+    let mut located = Vec::new();
+    for mut ring in rings {
+        if ring.first() != ring.last() {
+            let mut nodes = store.cursor();
+            if !try_close_ring(&mut ring, |id| nodes.get(id)) {
+                continue;
+            }
+        }
+        located.clear();
+        store.get_many(&ring, &mut located);
+        let coords = way_coordinates(&located)?;
+        let p = Polygon::new(LineString::new(coords), vec![]);
+        if p.unsigned_area() > 0.0 {
+            polygons.push(p);
+        }
+    }
+    (!polygons.is_empty()).then(|| nest_rings(polygons))
 }
 
 // OsmReader.computeWorldGeometry walks relation.members() in PBF order and

@@ -132,6 +132,10 @@ pub(crate) struct OpenMapTilesRequest {
     /// The schema to compile with, or `None` for OpenMapTiles. `layers` are
     /// its layers then, and `languages` must be `None`.
     pub schema: Option<Arc<schema::Schema>>,
+    /// Where to write the features as GeoParquet, beside the archive. They
+    /// are written to the export's `.part` directory; the caller moves it
+    /// into place.
+    pub features: Option<crate::features::FeatureExport>,
 }
 /// Whether a compile with these options is one the parity measurement covers
 /// (docs/parity.md): Planetiler's default languages, every supplemental
@@ -313,6 +317,10 @@ pub struct CompileResult {
     /// What each of the request's data layers read, in the request's order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data_layers: Vec<crate::DataLayerReport>,
+    /// The features written as GeoParquet, when the request asked for them
+    /// (`BasemapRequest::features`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<crate::features::FeatureExportReport>,
 }
 
 /// The OpenMapTiles profile's state. Supplements fill it serially;
@@ -690,6 +698,7 @@ pub(crate) fn compile(
         osm_seconds,
         osm_data,
         data_layers,
+        features,
         ..
     } = rendered;
     let finish_start = Instant::now();
@@ -798,6 +807,7 @@ pub(crate) fn compile(
         merge_cache,
         osm_data,
         data_layers,
+        features,
     })
 }
 
@@ -895,6 +905,10 @@ fn render<P: profile::Profile>(
         (request.min_zoom, request.max_zoom),
         filter,
         control.flag(),
+        request
+            .features
+            .as_ref()
+            .map(|_| request.temp_dir.join("feature-spill")),
     )?;
     let mut sources_processed = 0;
     let mut profile_features = 0;
@@ -1107,6 +1121,15 @@ fn render<P: profile::Profile>(
     profile_features += totals.features;
     drop(pipeline);
     drop(drain_stage);
+    let features = match &request.features {
+        Some(export) => {
+            progress("Writing the features as GeoParquet");
+            Some(crate::features::write(export, totals.spills, &|| {
+                control.check()
+            })?)
+        }
+        None => None,
+    };
     Ok(crate::resume::Rendered {
         sort: Default::default(),
         sources_processed,
@@ -1119,6 +1142,7 @@ fn render<P: profile::Profile>(
             .map(OsmDataInfo::from_header)
             .unwrap_or_default(),
         data_layers,
+        features,
     })
 }
 
