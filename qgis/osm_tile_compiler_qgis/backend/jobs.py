@@ -40,6 +40,11 @@ KINDS = {
     "compile_data_layers": "Vector tiles from data layers",
     "style": "A style for an archive",
     "tile_size_grid": "Tile sizes as a grid",
+    "osm_edits": "Apply edited OSM layers to an extract",
+    "append_layers": "Add data layers to an archive",
+    "dem": "Elevation rasters to terrain tiles",
+    "contours": "Contour lines from elevation rasters",
+    "raster_mosaic": "Merge elevation rasters into one",
 }
 
 #: Supplemental dataset ids and the file each is kept in under the sources
@@ -380,6 +385,230 @@ def style_pack_request(directory, archive_url, archive_file=None, languages=None
         "languages": list(languages) if languages else None,
         "sar": True if sar else None,
         "tileFormat": tile_format if tile_format and tile_format != "mvt" else None,
+    }
+
+
+# --------------------------------------------------------------------------
+# Team packages and terrain (field teams)
+
+
+def osm_edits_request(extract, edits, output, change_output=None, upload_change_output=None, dry_run=False):
+    """``osm_edits``: the edits in GeoPackages written by ``osm_layers``
+    applied to the extract they came from, written as a new extract (with
+    the ``field:*`` tags), and optionally as change files: ``changeOutput``
+    with everything, ``uploadChangeOutput`` without the ``field:*`` tags."""
+    return {
+        "extract": str(extract),
+        "edits": [str(path) for path in edits],
+        "output": str(output),
+        "changeOutput": str(change_output) if change_output else None,
+        "uploadChangeOutput": str(upload_change_output) if upload_change_output else None,
+        "dryRun": True if dry_run else None,
+    }
+
+
+def append_layers_request(archive, data_layers, output, min_zoom=None, max_zoom=None):
+    """``append_layers``: an archive's tiles with data layers added, written
+    to ``output`` (``append-layers ARCHIVE --data ... --output``)."""
+    return {
+        "archive": str(archive),
+        "dataLayers": list(data_layers),
+        "output": str(output),
+        "minZoom": int(min_zoom) if min_zoom is not None else None,
+        "maxZoom": int(max_zoom) if max_zoom is not None else None,
+    }
+
+
+#: Vertical datums a DEM source may be in: heights above the geoid (sea
+#: level, what most national DEMs give) or above the WGS84 ellipsoid (GNSS,
+#: some lidar and satellite DEMs), which the compiler moves to the geoid.
+VERTICAL_DATUMS = ("orthometric", "ellipsoidal")
+_DATUM_ALIASES = {
+    "": None,
+    "orthometric": "orthometric",
+    "geoid": "orthometric",
+    "msl": "orthometric",
+    "sea": "orthometric",
+    "ellipsoidal": "ellipsoidal",
+    "ellipsoid": "ellipsoidal",
+    "wgs84": "ellipsoidal",
+    "gnss": "ellipsoidal",
+}
+
+
+def vertical_datum(text):
+    """``orthometric``, ``ellipsoidal`` or None (the default) for a word the
+    user typed; raises ValueError for anything else."""
+    key = str(text or "").strip().lower()
+    if key not in _DATUM_ALIASES:
+        raise ValueError(f"vertical datum is orthometric or ellipsoidal, got '{text}'")
+    return _DATUM_ALIASES[key]
+
+
+def raster_source(path, vertical_datum=None, crs=None, nodata=None, band=None):
+    """One entry of a raster job's ``sources`` list (``dem``, ``contours``,
+    ``raster_mosaic``): ``{"path", "verticalDatum"?, "crs"?, "nodata"?,
+    "band"?}``. The list is in priority order: where sources overlap, the
+    first wins."""
+    return {
+        "path": str(path),
+        "verticalDatum": vertical_datum if vertical_datum and vertical_datum != "orthometric" else None,
+        "crs": crs or None,
+        "nodata": float(nodata) if nodata is not None else None,
+        "band": int(band) if band else None,
+    }
+
+
+def raster_sources(paths, datums=None, ellipsoidal=False):
+    """``sources`` for ``paths`` in priority order; ``datums`` gives one
+    vertical datum per path (blank for the default), ``ellipsoidal`` the
+    default for all."""
+    datums = list(datums or [])
+    if len(datums) > len(paths):
+        raise ValueError(f"{len(datums)} vertical datums for {len(paths)} sources")
+    default = "ellipsoidal" if ellipsoidal else None
+    sources = []
+    for index, path in enumerate(paths):
+        datum = vertical_datum(datums[index]) if index < len(datums) else None
+        sources.append(raster_source(path, datum or default))
+    return sources
+
+
+def _blend(blend_width):
+    return float(blend_width) if blend_width else None
+
+
+def dem_request(
+    sources,
+    output,
+    encoding="terrarium",
+    image_format=None,
+    tile_size=None,
+    min_zoom=None,
+    max_zoom=None,
+    area_bounds=None,
+    blend_width=None,
+    resampling=None,
+    nodata_height=None,
+    precision=None,
+    name=None,
+    attribution=None,
+):
+    """``dem``: raster-dem tiles (Terrarium or Mapbox Terrain-RGB) from
+    elevation rasters, as the ``dem`` command makes them. ``sources`` from
+    ``raster_sources``; ``blendWidth`` (metres) feathers the seams where a
+    source of higher priority ends over one of lower priority."""
+    return {
+        "sources": list(sources),
+        "output": str(output),
+        "encoding": encoding if encoding and encoding != "terrarium" else None,
+        "format": image_format if image_format and image_format != "png" else None,
+        "tileSize": int(tile_size) if tile_size and int(tile_size) != 512 else None,
+        "minZoom": int(min_zoom) if min_zoom is not None else None,
+        "maxZoom": int(max_zoom) if max_zoom is not None else None,
+        "bounds": area_bounds,
+        "blendWidth": _blend(blend_width),
+        "resampling": resampling or None,
+        "nodataHeight": float(nodata_height) if nodata_height is not None else None,
+        "precision": precision if precision not in (None, "", "auto") else None,
+        "name": name or None,
+        "attribution": attribution or None,
+    }
+
+
+def contours_request(
+    sources,
+    output,
+    interval=None,
+    min_zoom=None,
+    max_zoom=None,
+    layer=None,
+    simplify=None,
+    area_bounds=None,
+    blend_width=None,
+    name=None,
+    attribution=None,
+):
+    """``contours``: contour lines (``ele`` in metres, ``level`` 1 on major
+    lines) traced from elevation rasters into a vector tile archive.
+    ``interval`` is ``auto``, a minor interval in metres or ``MINOR:MAJOR``."""
+    interval = str(interval).strip() if interval not in (None, "") else None
+    return {
+        "sources": list(sources),
+        "output": str(output),
+        "interval": interval if interval and interval != "auto" else None,
+        "minZoom": int(min_zoom) if min_zoom is not None else None,
+        "maxZoom": int(max_zoom) if max_zoom is not None else None,
+        "layer": layer if layer and layer != "contour" else None,
+        "simplify": float(simplify) if simplify is not None else None,
+        "bounds": area_bounds,
+        "blendWidth": _blend(blend_width),
+        "name": name or None,
+        "attribution": attribution or None,
+    }
+
+
+def raster_mosaic_request(
+    sources, output, crs=None, resolution=None, area_bounds=None, blend_width=None, resampling=None
+):
+    """``raster_mosaic``: elevation rasters merged into one Cloud Optimized
+    GeoTIFF (float32, NaN where none has data), first source winning where
+    they overlap (``reproject RASTERS... --output merged.tif``)."""
+    return {
+        "sources": list(sources),
+        "output": str(output),
+        "to": crs or None,
+        "resolution": float(resolution) if resolution else None,
+        "bounds": area_bounds,
+        "blendWidth": _blend(blend_width),
+        "resampling": resampling or None,
+    }
+
+
+def relief(dem_url=None, encoding="terrarium", tile_size=512, terrain=False, contours_url=None, contour_layer=None):
+    """``style``'s ``relief``: hillshade (and 3D terrain) from a raster-dem
+    archive and contour lines from a contour archive; None when neither."""
+    if not dem_url and not contours_url:
+        return None
+    return {
+        "demUrl": dem_url or None,
+        "encoding": encoding or "terrarium",
+        "tileSize": int(tile_size or 512),
+        "terrain": bool(terrain),
+        "contoursUrl": contours_url or None,
+        "contourLayer": contour_layer or "contour",
+    }
+
+
+def style_request(
+    archive,
+    output=None,
+    style_format="maplibre",
+    glyphs=None,
+    sprite=None,
+    sar=False,
+    tile_format=None,
+    schema=None,
+    relief=None,
+    custom_schema=None,
+    layer_styles=None,
+):
+    """``style``: the MapLibre style (or QGIS QML, ``style_format="qml"``)
+    for an archive. ``relief`` from ``relief()``; ``customSchema`` is a
+    YAML schema file whose layers' ``style:`` blocks are drawn,
+    ``layerStyles`` a layer styles file for data layers and overlays."""
+    return {
+        "archive": str(archive),
+        "format": style_format if style_format and style_format != "maplibre" else None,
+        "output": str(output) if output else None,
+        "glyphs": glyphs or None,
+        "sprite": sprite or None,
+        "sar": True if sar else None,
+        "tileFormat": tile_format if tile_format and tile_format != "mvt" else None,
+        "schema": schema or None,
+        "relief": relief or None,
+        "customSchema": str(custom_schema) if custom_schema else None,
+        "layerStyles": str(layer_styles) if layer_styles else None,
     }
 
 
