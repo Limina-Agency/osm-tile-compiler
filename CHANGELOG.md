@@ -39,6 +39,19 @@
   without writing the updated PBF. Outputs are written beside the target
   and moved into place, so a failed or cancelled run leaves none;
   `--overwrite` replaces an existing one.
+- `osm-layers` writes the points, lines, polygons and routes of a PBF that
+  match tag filters (`--filter "amenity=shelter|hut,access!=private"`),
+  within a box or polygon, as a GeoPackage 1.3 with an R-tree index or as
+  GeoJSON, for QGIS and other GIS applications. Objects that intersect the
+  area are kept whole; multipolygons are assembled as the compile
+  assembles them. Tags go into columns of their own (`--tags`) or one JSON
+  column (`--all-tags`). From Rust, `run_osm_layers`; the filter syntax is
+  `parse_tag_filter`'s. See `docs/osm-layers.md`.
+- `osm-tags` counts the tags of a PBF or an area of it: tagged nodes, ways
+  and relations, and per key its count and most common values
+  (`run_osm_tag_census`).
+- `vector_out` writes vector layers as a GeoPackage or GeoJSON file, with
+  no partial file left on an error or a cancel.
 
 ## 0.6.0 (2026-12-02)
 

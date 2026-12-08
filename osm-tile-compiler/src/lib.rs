@@ -71,6 +71,10 @@
 //! ([`write_style_pack`]), and serves archives and a pack over HTTP for a
 //! preview ([`TileServer`]). [`jobs`] runs each of these from a JSON request,
 //! for the C ABI and the binary's worker.
+//! preview ([`TileServer`]). For GIS applications it writes the objects of a
+//! PBF that match tag filters as GeoPackage or GeoJSON layers
+//! ([`run_osm_layers`], with the writer in [`vector_out`]) and counts its
+//! tags ([`run_osm_tag_census`]).
 
 /// The message a panic was raised with, for errors that report a caught
 /// panic. Shared with the binary.
@@ -101,6 +105,7 @@ pub mod martin;
 mod memory;
 mod mlt;
 mod omt;
+mod osm_layers;
 mod output;
 mod pbf_tools;
 mod profiling;
@@ -117,6 +122,7 @@ mod tile_list;
 mod tile_slicer;
 mod tile_stats;
 mod updates;
+pub mod vector_out;
 
 pub use basemap::{
     BasemapOutput, BasemapRequest, MANIFEST_FORMAT, MANIFEST_VERSION, SourcesPolicy,
@@ -143,6 +149,11 @@ pub use omt::{
     MergeCacheStats, OMT_SCHEMA_VERSION, OsmDataInfo, PROFILE_REVISION as OMT_PROFILE_REVISION,
     SAR_LAYER, SAR_SCHEMA_VERSION, merge_cache_path,
     schema::{ExampleResult, Schema, TileSchema, shortbread},
+};
+pub use osm_layers::{
+    OsmGeometry, OsmKeyCount, OsmLayerCount, OsmLayersReport, OsmLayersRequest, OsmTagCensusReport,
+    OsmTagCensusRequest, OsmValueCount, TagFilter, TagFilters, parse_tag_filter, run_osm_layers,
+    run_osm_tag_census,
 };
 pub use output::{OutputFormat, TileCompression, TileFormat};
 pub use pbf_tools::{

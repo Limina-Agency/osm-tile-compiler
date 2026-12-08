@@ -34,6 +34,7 @@ const TILE_COMPRESSIONS: &[&str] = &["gzip", "none"];
 const DATASETS: &[&str] = &["water_polygons", "natural_earth", "lake_centerlines", "all"];
 const REPLICATION: &[&str] = &["header", "minute", "hour", "day"];
 const REFERENCES: &[&str] = &["none", "way-nodes", "multipolygons"];
+const GEOMETRIES: &[&str] = &["point", "line", "polygon", "none"];
 pub(crate) const SHELLS: &[&str] = &["bash", "zsh", "fish"];
 
 /// The layer names `--layers` and `--exclude-layers` take.
@@ -94,6 +95,39 @@ pub(crate) const COMMANDS: &[Command] = &[
             ("--resume", Flag),
             ("--data", Text),
             ("--data-layers", File),
+        ],
+    },
+    Command {
+        name: "osm-layers",
+        about: "Write tag-filtered OSM layers as a GeoPackage or GeoJSON",
+        arguments: File,
+        options: &[
+            ("--output", File),
+            ("--filter", Text),
+            ("--bounds", Text),
+            ("--polygon", File),
+            ("--tags", Text),
+            ("--all-tags", Flag),
+            ("--geometry", Words(GEOMETRIES)),
+            ("--routes", Text),
+            ("--threads", Text),
+            ("--temp-dir", Dir),
+            ("--overwrite", Flag),
+            ("--json", Flag),
+        ],
+    },
+    Command {
+        name: "osm-tags",
+        about: "Count the tags of a PBF or an area of it",
+        arguments: File,
+        options: &[
+            ("--bounds", Text),
+            ("--polygon", File),
+            ("--key", Text),
+            ("--top", Text),
+            ("--threads", Text),
+            ("--temp-dir", Dir),
+            ("--json", Flag),
         ],
     },
     Command {

@@ -424,6 +424,29 @@ osm-tile-compiler search tatras.pmtiles murowaniec --near 20.00 49.24
 From Rust, `SearchIndex::open` and `SearchIndex::search`. How it matches
 and its file format are in [docs/search.md](docs/search.md).
 
+## OSM layers for QGIS
+
+`osm-layers` writes the objects of a PBF that match tag filters, within an
+area, as GIS layers: points, lines, polygons (with multipolygons assembled
+as the compile assembles them) and, if asked, routes merged into lines, in
+a GeoPackage with a spatial index or a GeoJSON file. It needs no network and
+no database, and on the Berlin extract it writes its roads in 3 s, where
+`ogr2ogr` takes 5.5 s, and the buildings of the city centre in under a
+second. `osm-tags` counts the tags of the file or the area, to see what to
+filter for:
+
+```sh
+osm-tile-compiler osm-layers berlin.osm.pbf --output roads.gpkg --filter highway --tags highway,name
+osm-tile-compiler osm-layers malopolskie.osm.pbf --output huts.gpkg \
+  --filter "tourism=alpine_hut|wilderness_hut" --filter "amenity=shelter,access!=private" \
+  --routes hiking --bounds 19.7 49.15 20.3 49.35
+osm-tile-compiler osm-tags berlin.osm.pbf --key amenity
+```
+
+Objects that intersect the area are kept whole. From Rust,
+`run_osm_layers` and `run_osm_tag_census`. Filters, layers and attributes
+are in [docs/osm-layers.md](docs/osm-layers.md).
+
 ## Checking archives
 
 ```sh

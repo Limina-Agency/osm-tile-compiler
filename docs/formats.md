@@ -27,6 +27,7 @@ they don't know. Note every bump in `CHANGELOG.md`.
 | Tile lists | `update --changed-tiles`, `diff --changed-tiles` and `changed-area --tiles`: one `z/x/y` per line, rows counted from the north, as osm2pgsql's expire lists are written (`src/tile_list.rs`) | none: the format is osm2pgsql's | | `src/tile_list.rs` |
 | Changed-area boxes | `changed-area --output`: a GeoJSON FeatureCollection of WGS84 polygons with `id` and `point` or `line` properties (`docs/pbf-tools.md`) | none: fields are only added | | `tests/pbf_tools.rs` |
 | PBF tool requests | The JSON requests of `pbf_info`, `pbf_merge`, `pbf_clip` and `changed_area` (`docs/pbf-tools.md`) | none yet: fields are only added, and unknown ones are refused | `PbfInfoRequest`, `PbfMergeRequest`, `PbfClipRequest`, `ChangedAreaRequest` (`src/pbf_tools/`) | `tests/pbf_tools.rs` |
+| OSM layers | The GeoPackage or GeoJSON file `osm-layers` writes: layers `points`, `lines`, `polygons` and `routes`, each with `osm_id`, `osm_type`, the `--tags` columns and, with `--all-tags`, `tags` as a JSON object (`docs/osm-layers.md`) | none yet: layers and columns are only added | | `tests/osm_layers.rs` |
 | Merge caches (experimental) | `<NAME>.merge-cache` beside an archive compiled with `--merge-cache`: the magic `OTCMRGC1` (its version), the build's code fingerprint, the gzip level, the archive's length and header, then a zstd stream of tile entries (`src/omt/merge_cache.rs`). An index from another build is ignored with a warning, so the fingerprint stands in for a version | `OTCMRGC1` | `MAGIC`, `FINGERPRINT` (`src/omt/merge_cache.rs`) | `tests/cli.rs` |
 | Supplemental caches | `<sources>/.extracted/<archive>/.complete` and `<database>.geometry-counts`, each led by a stamp `v<version> <size> <mtime-ns>` | 1 | `CACHE_VERSION` (`src/omt/supplements.rs`) | its unit test |
 | Benchmark reports | `format_version` in the harness's JSON reports and manifests | 1 | in each script | none (internal tooling) |
@@ -76,6 +77,7 @@ returns the same:
 New kinds and formats are added to its lists without a version change.
 
 The command line's `--json` output (`compile`, `inspect`, `verify`) carries
+The command line's `--json` output (`compile`, `inspect`, `verify`, `osm-layers`, `osm-tags`) carries
 no version. It follows the crate's semantic versioning.
 
 Scratch directories (`.osm-tile-compiler-scratch`) are removed after every
@@ -93,6 +95,8 @@ These belong to other projects and follow them:
 | OSM replication | the extract's header | written as `osm_data_timestamp` (RFC 3339, UTC), `osm_replication_sequence` and `osm_replication_url` when the header gives them, in basemaps and building-level archives alike (and by other tools through `OsmDataInfo::of_extract` and `with_metadata`), so that archives compiled from one extract can be told to belong together |
 | Planetiler (comparison) | 0.10.2 | `benchmarks/compiler-parity/` |
 | PMTiles | specification v3 | the archive header; tile compression gzip (2), or none (1) with `--tile-compression none` (`tileCompression: "none"` in the worker request) |
+| GeoPackage | 1.3.0 | `application_id` 0x47504B47 and `user_version` 10300 of the files `osm-layers` (`vector_out`) writes, EPSG:4326, with the `gpkg_rtree_index` extension |
+| GeoJSON | RFC 7946 | `.geojson` outputs of `osm-layers` (`vector_out`): one feature collection, exterior rings counterclockwise |
 | MBTiles | specification 1.3 | `application_id` 0x4d504258 and the `metadata` table of `--format mbtiles` archives |
 | Mapbox Vector Tiles | specification 2.1 | every tile, unless the compile asks for MLT |
 | MapLibre Tiles | specification v1, frame tag `0x01` | every tile of a `--tile-format mlt` compile (`tileFormat: "mlt"` in the worker request and the C ABI, `tile_format="mlt"` in Python): PMTiles tile type 6, metadata `format` `mlt`. Written by our own encoder (`src/mlt/`) from each finished MVT layer, so the features are the MVT ones, in the plain encodings only. Checked against the specification's fixtures and, in CI, decoded by mlt-core, @maplibre/mlt and MapLibre Native's C++ decoder ([mlt.md](mlt.md)) |
