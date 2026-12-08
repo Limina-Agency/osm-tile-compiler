@@ -118,6 +118,8 @@ mod output;
 mod pbf_tools;
 mod profiling;
 mod qml_style;
+#[cfg(feature = "raster")]
+mod raster_jobs;
 mod request;
 mod resources;
 mod resume;
@@ -180,6 +182,12 @@ pub use pbf_tools::{
     ChangedAreaReport, ChangedAreaRequest, ChangedTilesSummary, PbfClipReport, PbfClipRequest,
     PbfInfoReport, PbfInfoRequest, PbfMergeReport, PbfMergeRequest, PbfReferences,
     run_changed_area, run_pbf_clip, run_pbf_info, run_pbf_merge,
+};
+#[cfg(feature = "raster")]
+pub use raster_jobs::{
+    ContourInterval, ContoursReport, ContoursRequest, DemReport, DemRequest, NumberOr,
+    RasterMosaicReport, RasterMosaicRequest, RasterSource, RasterSourceReport, VerticalDatum,
+    run_contours, run_dem, run_raster_mosaic,
 };
 pub use request::{Area, AreaPolygon, LayerName, LayerSelection, ReadScope, ZoomRange};
 pub use resources::{ResourcePlan, ShardPlan};

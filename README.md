@@ -553,7 +553,17 @@ osm-tile-compiler reproject 426857.988 5427937.523 --from EPSG:32634 --to EPSG:4
 osm-tile-compiler reproject utm34.tif -o dem-3857.tif --align web-mercator
 ```
 
-No GDAL or PROJ is needed. Options, sizes and the GDAL comparison are in
+Several sources merge into one DEM: a drone or LiDAR survey over a national
+DEM over GLO-30, each source with a priority and the datum its heights are
+measured from (ellipsoidal heights are moved onto the EGM2008 geoid, bundled),
+and `--blend` feathers the seams so that hillshade shows no steps:
+
+```sh
+osm-tile-compiler dem "drone.tif,vertical=ellipsoid,offset=-1.5" glo30/ -o terrain.pmtiles --blend 50
+```
+
+No GDAL or PROJ is needed. Options, sizes, the GDAL comparison and the job
+kinds (`dem`, `contours`, `raster_mosaic`) are in
 [docs/raster.md](docs/raster.md).
 
 ## Checking archives

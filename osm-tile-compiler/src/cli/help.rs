@@ -599,13 +599,26 @@ OSM edits options:
   without its feature is a delete. See docs/osm-edits.md.
 
 DEM options:
-  DEM.tif|DIR|URL|LIST.txt
+  DEM.tif|DIR|URL|LIST.txt[,<KEY>=<VALUE>...]
                         Elevation rasters: GeoTIFF or COG files, directories
                         of them (searched for .tif and .tiff), http:// or
                         https:// URLs of COGs (read by range requests, so only
                         the blocks the tiles need are downloaded), or .txt
                         files listing any of these one per line. Where they
-                        overlap, the first given wins
+                        overlap, the first given wins. Keys:
+                        vertical=geoid|ellipsoid (ellipsoidal heights, as
+                        from GNSS-referenced drone or LiDAR surveys, are moved
+                        onto the geoid that GLO-30 and national DEMs use),
+                        offset=<M> (metres added to every height) and
+                        priority=<N> (higher wins, before the order given)
+  --blend <M>           Where a source ends (its edge or its nodata) over
+                        another, fade between them over this many metres
+                        instead of switching at once [default: 0]
+  --geoid <NAME|FILE>   The geoid vertical=ellipsoid sources are moved onto:
+                        egm2008 (GLO-30's) or egm96 (SRTM's), bundled as 15'
+                        grids, or a GeoTIFF of undulations in metres, such as
+                        PROJ's full us_nga_egm08_25.tif or a national model
+                        [default: egm2008]
   --output <FILE>       Archive to write; replaced if it exists
   --archive <FORMAT>    pmtiles or mbtiles [default: mbtiles for a .mbtiles
                         --output, otherwise pmtiles]
@@ -651,9 +664,10 @@ Contours options:
   --simplify <PX>       Douglas-Peucker tolerance in 256 px tile pixels; 0
                         keeps every vertex [default: 0.5]
   --bounds <W S E N>, --resampling <R>, --band <N>, --source-crs <CRS>,
-  --source-nodata <V>, --cache <SIZE>, --threads <N>, --scratch <DIR>,
-  --archive <FORMAT>, --name <TEXT>, --attribution <HTML>, --json
-                        As for dem
+  --source-nodata <V>, --blend <M>, --geoid <G>, --cache <SIZE>,
+  --threads <N>, --scratch <DIR>, --archive <FORMAT>, --name <TEXT>,
+  --attribution <HTML>, --json
+                        As for dem; sources take the same keys
   Each tile's grid is warped from the sources (no archive of heights is
   needed) and traced with marching squares. Lines carry ele (metres, an
   integer) and level (1 on major lines, 0 on minor ones); they stop where
@@ -684,8 +698,8 @@ Reproject options:
   --block-size <N>      Rasters: 256 or 512 pixel blocks [default: 256]
   --no-overviews        Rasters: write no overviews [default: halve until one
                         block holds the image]
-  --band <N>, --source-nodata <V>, --cache <SIZE>, --threads <N>
-                        Rasters: as for dem
+  --band <N>, --source-nodata <V>, --blend <M>, --geoid <G>, --cache <SIZE>,
+  --threads <N>         Rasters: as for dem; sources take the same keys
   --json                Print the report as JSON on stdout (files only)
   Coordinates are the first two fields of each line, split by commas, tabs
   or spaces; other lines (headers) and fields pass through unchanged. Vector

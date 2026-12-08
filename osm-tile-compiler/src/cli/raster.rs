@@ -8,6 +8,7 @@ use osm_raster::archive::ArchiveFormat;
 use osm_raster::contour::{self, ContourOptions, Intervals};
 use osm_raster::dem::{DemOptions, DemProgress, run};
 use osm_raster::encode::{DemEncoding, ImageFormat, Precision};
+use osm_raster::source::SourceSpec;
 use osm_raster::warp::Resampling;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -36,7 +37,7 @@ pub(super) fn parse_dem(args: &[OsString]) -> Result<Command, String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let Some(flag) = option(arg) else {
-            options.sources.push(arg.to_string_lossy().into_owned());
+            options.sources.push(source_arg(arg)?);
             continue;
         };
         match flag.as_str() {
@@ -119,6 +120,10 @@ pub(super) fn parse_dem(args: &[OsString]) -> Result<Command, String> {
             "--source-nodata" => {
                 options.source.nodata = Some(number(value(&mut args, &flag)?, &flag)?)
             }
+            "--blend" => options.source.blend = blend(value(&mut args, &flag)?, &flag)?,
+            "--geoid" => {
+                options.source.geoid = Some(value(&mut args, &flag)?.to_string_lossy().into_owned())
+            }
             "--cache" => {
                 let text = value(&mut args, &flag)?.to_string_lossy().into_owned();
                 let bytes = super::args::parse_memory(&text).ok_or_else(|| {
@@ -162,6 +167,24 @@ pub(super) fn parse_dem(args: &[OsString]) -> Result<Command, String> {
         ));
     }
     Ok(Command::Dem(Box::new(DemArgs { options, json })))
+}
+
+/// A source argument: a path, directory, URL or list, optionally followed
+/// by `,vertical=geoid|ellipsoid`, `,offset=<metres>` and
+/// `,priority=<integer>`.
+pub(super) fn source_arg(arg: &OsString) -> Result<String, String> {
+    let text = arg.to_string_lossy().into_owned();
+    SourceSpec::parse(&text).map_err(|e| e.to_string())?;
+    Ok(text)
+}
+
+/// `--blend <METRES>`: 0 or more.
+pub(super) fn blend(arg: &OsString, flag: &str) -> Result<f64, String> {
+    let metres: f64 = number(arg, flag)?;
+    if !(metres.is_finite() && metres >= 0.0) {
+        return Err(format!("{flag} takes 0 or more metres"));
+    }
+    Ok(metres)
 }
 
 fn zoom(arg: &OsString, flag: &str) -> Result<u8, String> {
@@ -235,6 +258,7 @@ pub(super) fn dem(args: DemArgs) -> Result<(), String> {
             megabytes(report.http_bytes)
         ));
     }
+    source_lines(&mut status, &report.source_info, report.blend);
     Ok(())
 }
 
@@ -252,7 +276,7 @@ pub(super) fn parse_contours(args: &[OsString]) -> Result<Command, String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let Some(flag) = option(arg) else {
-            options.sources.push(arg.to_string_lossy().into_owned());
+            options.sources.push(source_arg(arg)?);
             continue;
         };
         let text = |args: &mut std::slice::Iter<'_, OsString>| {
@@ -313,6 +337,8 @@ pub(super) fn parse_contours(args: &[OsString]) -> Result<Command, String> {
             "--source-nodata" => {
                 options.source.nodata = Some(number(value(&mut args, &flag)?, &flag)?)
             }
+            "--blend" => options.source.blend = blend(value(&mut args, &flag)?, &flag)?,
+            "--geoid" => options.source.geoid = Some(text(&mut args)?),
             "--cache" => {
                 let text = text(&mut args)?;
                 let bytes = super::args::parse_memory(&text).ok_or_else(|| {
@@ -410,5 +436,34 @@ pub(super) fn contours(args: ContourArgs) -> Result<(), String> {
             megabytes(report.http_bytes)
         ));
     }
+    source_lines(&mut status, &report.source_info, report.blend);
     Ok(())
+}
+
+/// One line per source that changes heights, and the blend width.
+pub(super) fn source_lines(
+    status: &mut Status,
+    sources: &[osm_raster::source::SourceInfo],
+    blend: f64,
+) {
+    for source in sources {
+        let mut changes = Vec::new();
+        if let Some(geoid) = &source.geoid {
+            changes.push(format!(
+                "ellipsoidal heights moved onto the geoid with {geoid}"
+            ));
+        }
+        if source.vertical_offset != 0.0 {
+            changes.push(format!("{:+} m", source.vertical_offset));
+        }
+        if source.priority != 0 {
+            changes.push(format!("priority {}", source.priority));
+        }
+        if !changes.is_empty() {
+            status.line(&format!("  {}: {}", source.location, changes.join(", ")));
+        }
+    }
+    if blend > 0.0 {
+        status.line(&format!("  Seams blended over {blend} m"));
+    }
 }

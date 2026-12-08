@@ -31,7 +31,9 @@ Native (iOS, Android) and Mapbox draw hillshade and 3D terrain from:
   any EPSG code, PROJ string or WKT proj4rs can express, so geographic
   grids, UTM zones and national grids all work. Their nodata value comes
   from the `GDAL_NODATA` tag (`--source-nodata` overrides it). Where sources
-  overlap, the first wins.
+  overlap, the first wins, unless priorities or `--blend` say otherwise;
+  each source can also say what its heights are measured from (see
+  [Merging sources](#merging-sources-priorities-datums-and-seams)).
 - **Warp:** only the highest zoom is warped from the sources, choosing each
   source's overview as gdalwarp does and transforming coordinates on a
   lattice refined until it is within an eighth of a source pixel (gdalwarp's
@@ -52,7 +54,9 @@ Native (iOS, Android) and Mapbox draw hillshade and 3D terrain from:
   this build uses, PNG is about 35% smaller than WebP for elevation tiles.
 - **Archive:** PMTiles (default) or MBTiles (`.mbtiles` or `--archive`),
   in tile-id order, with identical tiles stored once. The metadata records
-  `encoding`, `tileSize`, the sources, the resampling and the precision.
+  `encoding`, `tileSize`, the sources, the resampling and the precision,
+  and when used, the blend width (`raster.blend_m`) and each source's
+  datum, offset, priority and geoid (`raster.sources`).
 
 The style needs a `raster-dem` source with the same `encoding` and
 `tileSize`:
@@ -164,7 +168,8 @@ osm-tile-compiler reproject utm34.tif -o dem-3857.tif --align web-mercator
   or `--from`), written as a GeoJSON FeatureCollection with a `crs` member,
   or one feature a line for `.geojsonl`.
 - **Rasters:** one band (`--band`) of GeoTIFFs, COGs, directories or URLs,
-  mosaicked first wins, becomes a float32 COG: NaN where no source has data,
+  mosaicked as `dem` mosaics them (priorities, datums, `--blend`), becomes
+  a float32 COG: NaN where no source has data,
   DEFLATE with the floating-point predictor, average overviews until one
   block holds the image. The target needs an EPSG code (the GeoTIFF names its
   system by one). `--align pixels` (default) puts pixel edges on multiples
@@ -190,11 +195,193 @@ difference is a design choice, not a bug: when it shrinks a raster (here
 `reproject` does not. The overviews differ more, because GDAL's COG
 driver makes them with another resampling.
 
+## Merging sources: priorities, datums and seams
+
+Field teams fly drones and borrow LiDAR over the places that matter, and
+want them merged with a national DEM and Copernicus GLO-30 into one DEM and
+one elevation archive. `dem`, `contours` and `reproject` all take several
+sources, and each source argument can carry keys after it, separated by
+commas, as `compile --data` does:
+
+```sh
+# A drone survey (ellipsoidal heights, 1.5 m too high on the checkpoints) over
+# a national DEM and GLO-30, with 50 m seams
+osm-tile-compiler dem "drone.tif,vertical=ellipsoid,offset=-1.5" nmt-pl/ glo30/ \
+  -o terrain.pmtiles --blend 50
+
+# The same mosaic as one float32 COG in the national grid
+osm-tile-compiler reproject "drone.tif,vertical=ellipsoid,offset=-1.5" nmt-pl/ glo30/ \
+  --to EPSG:2180 --resolution 1 --blend 50 -o merged.tif
+```
+
+- **`priority=<N>`:** where sources overlap, the higher priority wins; equal
+  priorities (0 by default) keep the order given, the first winning. A
+  directory or list file passes its keys to every file in it, and a line of
+  a list file may carry keys of its own.
+- **`vertical=geoid|ellipsoid`:** what the heights are measured from.
+  GLO-30 and most national DEMs give heights above the geoid (roughly mean
+  sea level, or a national height system close to it); this is the
+  default, and such heights are kept. Drone photogrammetry and LiDAR
+  referenced to GNSS often give heights above the WGS84 ellipsoid instead,
+  which are higher by the geoid undulation N: from -107 to +86 m worldwide,
+  about +40 m over southern Poland. With `vertical=ellipsoid`, N is
+  subtracted at each pixel, `H = h - N`.
+- **`offset=<M>`:** metres added to every height, after the datum change:
+  a known bias, or the difference between the geoid and a national height
+  system.
+- **`--geoid <NAME|FILE>`:** the geoid model `vertical=ellipsoid` uses.
+  `egm2008` (the default) is the model GLO-30's heights refer to; `egm96` is
+  SRTM's. Both are bundled as 15-minute grids (0.74 and 0.58 MB in the
+  binary), public domain data from the US National Geospatial-Intelligence
+  Agency, by way of PROJ's grids (`osm-raster/data/NOTICE`). A GeoTIFF of
+  undulations in metres also works: PROJ's full 2.5-minute
+  `us_nga_egm08_25.tif` (80 MB, from `https://cdn.proj.org/`) or a national
+  geoid model. Grids are interpolated bilinearly. Where a grid has no value,
+  the source's pixels count as nodata.
+- **`--blend <M>`:** by default the first source wins up to its edge, which
+  leaves a step wherever two surveys disagree, and hillshade draws every
+  step as a line. With `--blend`, where a source ends (its edge, or a hole of
+  nodata) over a source below it, the two are mixed over that many metres
+  of ground: the weight of the upper source is a smoothstep of the distance
+  to its boundary divided by the blend width, 0 at the boundary and 1 a
+  blend width inside. Heights stay the upper source's beyond the band, and
+  the lower source's outside it; where nothing lies below, the upper source
+  is kept to its edge. The band is measured on a grid widened by the blend
+  width, so it continues across tile and block edges. 0 (the default)
+  writes exactly what earlier versions wrote. Widths over 1024 pixels at the
+  warped resolution are narrowed to that.
+
+Accuracy of the datum change:
+
+| Geoid | Against | RMS | 99% of points | Worst |
+| --- | --- | ---: | ---: | ---: |
+| bundled EGM96, bilinear | NGA's EGM96 test points (spherical harmonics) | | | 0.06 m |
+| bundled EGM2008, bilinear | the full 2.5' EGM2008 grid, within 80° | 0.07 m | 0.31 m | 2.7 m |
+| bundled EGM96 | the full 2.5' EGM2008 grid, within 80° | 0.64 m | 2.8 m | 12 m |
+| bundled EGM96 | the same, over Poland | 0.24 m | | 0.85 m |
+
+The worst cases of the 15-minute grids are in high mountains, where the
+geoid has detail finer than 28 km: in the Tatras the bundled EGM2008 misses
+0.3 m. GLO-30's own vertical accuracy is a few metres, so the bundled grid
+is enough to merge with it; give the full grid with `--geoid` for
+centimetre work. The tests check the six EGM96 test values NGA publishes
+with its F477 program, and EGM2008 against the full grid at Kraków,
+Zakopane and Rysy.
+
+A test with GLO-30 itself, near Zakopane: one GLO-30 tile copied to a 10 m
+UTM raster 40 m higher, as an ellipsoidal survey would be, mosaicked over
+GLO-30 (`reproject`, 10 m pixels, 4.4 by 4.5 km of survey):
+
+| Mosaic | Inside the survey, against GLO-30 | Step at its edge |
+| --- | ---: | ---: |
+| first wins | +40.00 m | 40.00 m |
+| `--blend 150` | +40.00 m | 0.13 m |
+| `vertical=ellipsoid` (bundled EGM2008) | -2.46 m | 2.46 m |
+| `vertical=ellipsoid --blend 150` | -2.46 m | 0.008 m |
+| `vertical=ellipsoid --geoid us_nga_egm08_25.tif` | -2.44 m | 2.43 m |
+| `vertical=ellipsoid --geoid egm96` | -2.06 m | 2.06 m |
+
+EGM2008's N is about 42.4 m there, not the flat 40 m the copy added, hence
+the -2.4 m; with real ellipsoidal heights the remainder is the two surveys'
+disagreement. Over the survey the bundled EGM2008 grid stays within 0.07 m
+of the full one (0.035 m RMS).
+
+Blending costs time only where sources meet: each tile or block there warps
+every source over the widened grid instead of stopping at the first that
+covers it.
+
+## Job API
+
+The QGIS plugin and other hosts run the raster commands as job kinds of the
+worker protocol and the C ABI, through the library's convention functions:
+`run_dem` (kind `dem`), `run_contours` (kind `contours`) and
+`run_raster_mosaic` (kind `raster_mosaic`, the raster form of `reproject`).
+Each takes a JSON request mirroring the command's options in camelCase,
+reports progress as stages (`open`, then `tiles` or `blocks`, then `write`)
+with fractions, stops when cancelled (returning `cancelled`, with no output
+left behind), and returns a report with what the command prints.
+
+`sources` entries are strings (a path, directory, URL or `.txt` list, as
+on the command line, without keys) or objects:
+
+```json
+{"path": "drone.tif", "verticalDatum": "ellipsoid", "verticalOffset": -1.5, "priority": 1}
+```
+
+Every kind also takes `band`, `sourceCrs`, `sourceNodata`, `cache` (`"2G"`,
+`"512M"` or a number of MiB), `threads`, `blend` (metres) and `geoid`
+(`"egm2008"`, `"egm96"` or a GeoTIFF path). `bounds` is
+`{"north", "south", "east", "west"}` and cannot cross the antimeridian.
+
+`dem`:
+
+```json
+{
+  "sources": [{"path": "drone.tif", "verticalDatum": "ellipsoid", "priority": 1}, "glo30/"],
+  "output": "terrain.pmtiles",
+  "archive": "pmtiles", "encoding": "terrarium", "format": "png",
+  "precision": "auto", "tileSize": 512, "minZoom": 0, "maxZoom": "auto",
+  "bounds": {"north": 49.4, "south": 49.1, "east": 20.3, "west": 19.7},
+  "resampling": "bilinear", "nodataHeight": 0, "blend": 50,
+  "name": "Terrain", "description": "...", "attribution": "..."
+}
+```
+
+Its report, here for the survey test above (`drone.tif` over one GLO-30
+tile, zooms 10 to auto, `blend` 150; the second source shortened):
+
+```json
+{
+  "output": "terrain.pmtiles", "archive": "pmtiles", "encoding": "terrarium",
+  "format": "png", "precision": "auto", "tileSize": 512, "minZoom": 10, "maxZoom": 13,
+  "bounds": {"north": 49.3, "south": 49.24, "east": 19.98, "west": 19.88},
+  "tiles": 16, "bytes": 1659688, "warpedTiles": 9, "sourcePixelsRead": 434612,
+  "httpRequests": 0, "httpBytes": 0, "blend": 150.0, "seconds": 0.20,
+  "sources": [
+    {
+      "path": "drone.tif", "crs": "EPSG:32634", "width": 444, "height": 452,
+      "overviews": 0, "sampleType": "Float32", "nodata": null, "resolution": 9.98,
+      "bounds": {"north": 49.2906, "south": 49.2494, "east": 19.9609, "west": 19.8990},
+      "verticalDatum": "ellipsoid", "verticalOffset": 0.0, "priority": 1,
+      "geoid": "EGM2008 (15' grid)"
+    },
+    {"path": "glo30/Copernicus_DSM_COG_10_N49_00_E019_00_DEM.tif", "crs": "EPSG:4326",
+     "verticalDatum": "geoid", "priority": 0, "geoid": null, "...": "..."}
+  ]
+}
+```
+
+`resolution` is the ground size of a pixel's shorter side at the source's
+centre, in metres.
+
+`contours` takes `sources`, `output`, `archive`, `minZoom` (9), `maxZoom`
+(14), `bounds`, `interval` (`"auto"`, a number of metres or
+`"MINOR:MAJOR"`), `simplify` (0.5), `layer` (`"contour"`), `resampling`,
+`name` and `attribution`, with the shared keys. Its report has `output`,
+`archive`, `layer`, `minZoom`, `maxZoom`, `intervals` (`[{"zoom", "minor",
+"major"}]`), `bounds`, `tiles`, `tilesChecked`, `lines`, `bytes`,
+`httpRequests`, `httpBytes`, `blend`, `seconds` and `sources`.
+
+`raster_mosaic` takes `sources`, `output` (a `.tif`), `to` (the target, an
+EPSG code; `EPSG:3857` by default), `align` (`pixels` or `web-mercator`),
+`zoom` (with `web-mercator`: a zoom or `"auto"`), `resolution` (with
+`pixels`), `bounds`, `resampling`, `blockSize` (256 or 512) and `overviews`
+(true), with the shared keys. Its report has `output`, `crs`, `width`,
+`height`, `resolution`, `extent` (`[min x, min y, max x, max y]` in the
+target), `zoom`, `overviews` (the factors), `blockSize`, `blocks`,
+`emptyBlocks`, `bytes`, `httpRequests`, `httpBytes`, `blend`, `seconds` and
+`sources`.
+
+Requests are checked before any work starts: unknown keys, bad choices,
+zooms beyond 24, a missing output directory or geoid grid fail as
+`invalid_request`, and so does a source that cannot be opened.
+
 ### Default data: Copernicus GLO-30
 
 The examples and tests use the Copernicus GLO-30 DEM: global, 30 m, free to
 use with attribution, and published as COGs on AWS open data
 (`s3://copernicus-dem-30m/`, `https://copernicus-dem-30m.s3.amazonaws.com/`).
-Its heights are orthometric (EGM2008). Credit it with `--attribution`, for
+Its heights are orthometric (EGM2008), the default geoid of
+`vertical=ellipsoid`. Credit it with `--attribution`, for
 example `© DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018
 provided under COPERNICUS by the European Union and ESA`.

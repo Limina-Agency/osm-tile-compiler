@@ -11,7 +11,8 @@ use crate::archive::{ArchiveFormat, ArchiveInfo, TileSink};
 use crate::crs::Crs;
 use crate::encode::{DemEncoding, ImageFormat, Precision, encode_dem, quantize};
 use crate::mercator::{self, Tile, bounds_from_lonlat, bounds_to_lonlat, tile_range};
-use crate::source::{RasterSource, SourceOptions, is_url};
+use crate::source::{RasterSource, SourceInfo, SourceOptions, SourceSpec, is_url};
+use crate::vertical::{Geoid, VerticalDatum};
 use crate::warp::{Grid, Resampling, WarpOptions, WarpStats, warp};
 use crate::{RasterError, Result};
 use rayon::prelude::*;
@@ -30,8 +31,10 @@ const CACHE_BUDGET_MIB: usize = 1024;
 #[derive(Debug, Clone)]
 pub struct DemOptions {
     /// GeoTIFF paths, directories of them, `http(s)://` URLs, or `.txt`
-    /// files listing any of those one per line. Where sources overlap, the
-    /// first listed wins.
+    /// files listing any of those one per line, each optionally followed by
+    /// `,vertical=...`, `,offset=...` and `,priority=...` as
+    /// [`SourceSpec::parse`] reads them. Where sources overlap, the higher
+    /// priority wins, then the first listed.
     pub sources: Vec<String>,
     pub output: PathBuf,
     /// The archive format; from the output's extension when `None`.
@@ -128,14 +131,31 @@ pub struct DemReport {
     pub http_requests: u64,
     pub http_bytes: u64,
     pub seconds: f64,
+    /// The blend width, in metres; 0 when sources switch at once.
+    pub blend: f64,
+    /// Each source opened, in priority order.
+    pub source_info: Vec<SourceInfo>,
 }
 
-/// Expands paths, directories, URLs and list files into source locations.
-pub fn expand_sources(inputs: &[String]) -> Result<Vec<String>> {
+/// Expands paths, directories, URLs and list files, each with its options
+/// (see [`SourceSpec::parse`]), into one spec per GeoTIFF, highest priority
+/// first and otherwise in the order given. Files found in a directory or a
+/// list take the options given with it; a list's line may carry its own.
+pub fn expand_sources(inputs: &[String]) -> Result<Vec<SourceSpec>> {
+    let specs = inputs
+        .iter()
+        .map(|input| SourceSpec::parse(input))
+        .collect::<Result<Vec<_>>>()?;
+    expand_specs(&specs)
+}
+
+/// [`expand_sources`] for specs already parsed.
+pub fn expand_specs(specs: &[SourceSpec]) -> Result<Vec<SourceSpec>> {
     let mut out = Vec::new();
-    for input in inputs {
+    for spec in specs {
+        let input = &spec.location;
         if is_url(input) {
-            out.push(input.clone());
+            out.push(spec.clone());
             continue;
         }
         let path = Path::new(input);
@@ -148,7 +168,11 @@ pub fn expand_sources(inputs: &[String]) -> Result<Vec<String>> {
                 )));
             }
             found.sort();
-            out.extend(found.into_iter().map(|p| p.to_string_lossy().into_owned()));
+            out.extend(
+                found
+                    .into_iter()
+                    .map(|p| spec.with_location(p.to_string_lossy().into_owned())),
+            );
         } else if path
             .extension()
             .and_then(|e| e.to_str())
@@ -161,19 +185,27 @@ pub fn expand_sources(inputs: &[String]) -> Result<Vec<String>> {
                 if line.is_empty() || line.starts_with('#') {
                     continue;
                 }
-                if is_url(line) || Path::new(line).is_absolute() {
-                    out.push(line.to_string());
+                let entry =
+                    SourceSpec::parse(line).map_err(|e| RasterError(format!("{input}: {e}")))?;
+                let mut entry = if entry.has_options() {
+                    entry
                 } else {
-                    out.push(base.join(line).to_string_lossy().into_owned());
+                    spec.with_location(entry.location)
+                };
+                if !is_url(&entry.location) && !Path::new(&entry.location).is_absolute() {
+                    entry.location = base.join(&entry.location).to_string_lossy().into_owned();
                 }
+                out.push(entry);
             }
         } else {
-            out.push(input.clone());
+            out.push(spec.clone());
         }
     }
     if out.is_empty() {
         return Err("no sources given".into());
     }
+    // Stable: equal priorities keep their order.
+    out.sort_by_key(|spec| std::cmp::Reverse(spec.priority));
     Ok(out)
 }
 
@@ -197,21 +229,46 @@ fn collect_tiffs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Opens every source, in parallel (remote ones take a round trip each).
+/// Opens every source, in parallel (remote ones take a round trip each),
+/// and applies each spec's datum, offset and priority. The geoid grid is
+/// loaded when a source has ellipsoidal heights: `options.geoid`, or the
+/// bundled EGM2008.
 pub fn open_sources(
-    locations: &[String],
+    specs: &[SourceSpec],
     options: &SourceOptions,
     cache_mib: usize,
     progress: &(dyn Fn(DemProgress) + Sync),
 ) -> Result<Vec<RasterSource>> {
+    if !(options.blend.is_finite() && options.blend >= 0.0) {
+        return Err(RasterError(format!(
+            "the blend width must be 0 or more metres, got {}",
+            options.blend
+        )));
+    }
+    let geoid = if specs
+        .iter()
+        .any(|s| s.vertical_datum == VerticalDatum::Ellipsoid)
+    {
+        Some(match &options.geoid {
+            Some(name) => {
+                Geoid::named(name).map_err(|e| RasterError(format!("geoid grid: {e}")))?
+            }
+            None => Geoid::egm2008(),
+        })
+    } else {
+        None
+    };
     let mut options = options.clone();
-    options.block_cache_mib = (cache_mib / locations.len().max(1)).max(16);
+    options.block_cache_mib = (cache_mib / specs.len().max(1)).max(16);
     let opened = AtomicU64::new(0);
-    let total = locations.len();
-    locations
+    let total = specs.len();
+    specs
         .par_iter()
-        .map(|location| {
-            let source = RasterSource::open(location, &options);
+        .map(|spec| {
+            let source = RasterSource::open(&spec.location, &options).map(|mut source| {
+                source.set_spec(spec, geoid.clone());
+                source
+            });
             let done = opened.fetch_add(1, Ordering::Relaxed) + 1;
             progress(DemProgress::Opening {
                 opened: done as usize,
@@ -220,6 +277,32 @@ pub fn open_sources(
             source
         })
         .collect()
+}
+
+/// The `raster` metadata keys for blending and vertical datums, added only
+/// when used so that other archives stay as they were.
+pub(crate) fn mosaic_metadata(
+    metadata: &mut serde_json::Value,
+    sources: &[RasterSource],
+    blend: f64,
+) {
+    if blend > 0.0 {
+        metadata["blend_m"] = blend.into();
+    }
+    if sources.iter().any(|s| s.spec().has_options()) {
+        metadata["sources"] = sources
+            .iter()
+            .map(|s| {
+                let info = s.info();
+                serde_json::json!({
+                    "vertical_datum": info.vertical_datum,
+                    "vertical_offset": info.vertical_offset,
+                    "priority": info.priority,
+                    "geoid": info.geoid,
+                })
+            })
+            .collect();
+    }
 }
 
 /// Finds the sources that may cover a tile.
@@ -575,6 +658,7 @@ fn run_inner(
         nodata_height: options.nodata_height,
         warp: WarpOptions {
             resampling: options.resampling,
+            blend: options.source.blend,
             ..WarpOptions::default()
         },
         sink: Mutex::new(TileSink::new(&scratch)?),
@@ -651,6 +735,7 @@ fn run_inner(
             "vertical_crs": vertical.map(|code| format!("EPSG:{code}")),
         },
     });
+    mosaic_metadata(&mut metadata["raster"], &sources, options.source.blend);
     if let Some(attribution) = &options.attribution {
         metadata["attribution"] = attribution.clone().into();
     }
@@ -685,6 +770,8 @@ fn run_inner(
         http_requests,
         http_bytes,
         seconds: started.elapsed().as_secs_f64(),
+        blend: options.source.blend,
+        source_info: sources.iter().map(RasterSource::info).collect(),
     })
 }
 
