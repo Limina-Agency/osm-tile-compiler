@@ -33,6 +33,7 @@ const TILE_FORMATS: &[&str] = &["mvt", "mlt"];
 const TILE_COMPRESSIONS: &[&str] = &["gzip", "none"];
 const DATASETS: &[&str] = &["water_polygons", "natural_earth", "lake_centerlines", "all"];
 const REPLICATION: &[&str] = &["header", "minute", "hour", "day"];
+const REFERENCES: &[&str] = &["none", "way-nodes", "multipolygons"];
 pub(crate) const SHELLS: &[&str] = &["bash", "zsh", "fish"];
 
 /// The layer names `--layers` and `--exclude-layers` take.
@@ -214,6 +215,58 @@ pub(crate) const COMMANDS: &[Command] = &[
             ("--changed-tiles", File),
             ("--min-zoom", Text),
             ("--max-zoom", Text),
+            ("--json", Flag),
+        ],
+    },
+    Command {
+        name: "pbf-info",
+        about: "Describe a PBF from its header",
+        arguments: File,
+        options: &[("--json", Flag)],
+    },
+    Command {
+        name: "pbf-merge",
+        about: "Merge sorted PBFs into one",
+        arguments: File,
+        options: &[
+            ("--output", File),
+            ("--overwrite", Flag),
+            ("--threads", Text),
+            ("--json", Flag),
+        ],
+    },
+    Command {
+        name: "pbf-clip",
+        about: "Cut a box or polygon out of a PBF, optionally by tags",
+        arguments: File,
+        options: &[
+            ("--output", File),
+            ("--bounds", Text),
+            ("--polygon", File),
+            ("--filter", Text),
+            ("--references", Words(REFERENCES)),
+            ("--overwrite", Flag),
+            ("--threads", Text),
+            ("--json", Flag),
+        ],
+    },
+    Command {
+        name: "changed-area",
+        about: "Write where change files change the map",
+        arguments: File,
+        options: &[
+            ("--changes", File),
+            ("--replication", Words(REPLICATION)),
+            ("--until", Text),
+            ("--max-diffs", Text),
+            ("--bounds", Text),
+            ("--no-clip", Flag),
+            ("--output", File),
+            ("--tiles", File),
+            ("--zoom", Text),
+            ("--min-zoom", Text),
+            ("--overwrite", Flag),
+            ("--threads", Text),
             ("--json", Flag),
         ],
     },

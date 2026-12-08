@@ -64,7 +64,9 @@
 //! [`fetch_extract`]), writes building levels for an archive
 //! ([`write_building_levels`]) and a search index of its names
 //! ([`write_search_index`], queried with [`SearchIndex`]), inspects, cuts, diffs and patches archives
-//! ([`archive`]), and writes the MapLibre style for an archive
+//! ([`archive`]), inspects, merges and clips PBFs and finds where change files
+//! change the map ([`run_pbf_info`], [`run_pbf_merge`], [`run_pbf_clip`],
+//! [`run_changed_area`]), and writes the MapLibre style for an archive
 //! ([`maplibre_style`]) or an offline pack of it with its fonts and icons
 //! ([`write_style_pack`]), and serves archives and a pack over HTTP for a
 //! preview ([`TileServer`]).
@@ -98,6 +100,7 @@ mod memory;
 mod mlt;
 mod omt;
 mod output;
+mod pbf_tools;
 mod profiling;
 mod request;
 mod resources;
@@ -140,6 +143,11 @@ pub use omt::{
     schema::{ExampleResult, Schema, TileSchema, shortbread},
 };
 pub use output::{OutputFormat, TileCompression, TileFormat};
+pub use pbf_tools::{
+    ChangedAreaReport, ChangedAreaRequest, ChangedTilesSummary, PbfClipReport, PbfClipRequest,
+    PbfInfoReport, PbfInfoRequest, PbfMergeReport, PbfMergeRequest, PbfReferences,
+    run_changed_area, run_pbf_clip, run_pbf_info, run_pbf_merge,
+};
 pub use request::{Area, AreaPolygon, LayerName, LayerSelection, ReadScope, ZoomRange};
 pub use resources::{ResourcePlan, ShardPlan};
 pub use search::{

@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- PBF tools (`docs/pbf-tools.md`), each a command and a library function
+  with a JSON request, progress and cancel: `pbf-info` (`run_pbf_info`)
+  prints a PBF's header box, data timestamp, replication sequence and
+  server, features, writing program, sort order and block count, without
+  decompressing any data block; `pbf-merge` (`run_pbf_merge`) merges sorted
+  extracts as `osmium merge` does; `pbf-clip` (`run_pbf_clip`) cuts a box or
+  polygon out of a PBF with whole ways, and with `--filter` keeps only the
+  objects whose tags match, as `osmium extract --strategy complete_ways` and
+  `osmium tags-filter` do (on a 20 by 20 km box of Małopolskie, 3.4 s
+  against osmium's 5.8 s, the same objects); `changed-area`
+  (`run_changed_area`) writes where change files or replication diffs change
+  the map as GeoJSON boxes, and optionally the `z/x/y` tiles they reach,
+  without writing the updated PBF. Outputs are written beside the target
+  and moved into place, so a failed or cancelled run leaves none;
+  `--overwrite` replaces an existing one.
+
 ## 0.6.0 (2026-12-02)
 
 ### Changed

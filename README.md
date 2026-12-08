@@ -550,6 +550,37 @@ cloud VM, without the supplemental datasets). The rest of the compile (reading
 the extract, rendering and sorting) is unchanged. The index is 1.9 MB beside
 a 153 MB archive.
 
+## Inspecting, merging and cutting PBFs
+
+Four commands do what would otherwise need osmium (`docs/pbf-tools.md`):
+
+```sh
+# The header: bounds, data timestamp, replication sequence and server, features
+osm-tile-compiler pbf-info malopolskie.osm.pbf
+# Two extracts as one sorted file, as osmium merge writes it
+osm-tile-compiler pbf-merge malopolskie.osm.pbf slaskie.osm.pbf --output south.osm.pbf
+# A box with whole ways, as osmium extract --strategy complete_ways cuts it
+osm-tile-compiler pbf-clip malopolskie.osm.pbf --output krakow.osm.pbf --bounds 19.80 49.97 20.08 50.15
+# Only roads and huts, as osmium tags-filter keeps them
+osm-tile-compiler pbf-clip malopolskie.osm.pbf --output roads.osm.pbf --filter highway --filter 'amenity=hut|shelter'
+# Where change files change the map, as GeoJSON boxes and a z/x/y list
+osm-tile-compiler changed-area malopolskie.osm.pbf --changes 124335.osc.gz --output changed.geojson \
+  --tiles changed-tiles.txt --zoom 14
+```
+
+`pbf-info` reads only the header and block framing, so it is instant on any
+file. `pbf-clip` keeps the nodes in a box or polygon, every way that reaches
+into it with all its nodes, and the relations with a member there; `--filter`
+keeps only the objects whose tags match (`key`, `key=value`, `key=v1|v2`,
+`key!=value`, `!key`, comma-separated terms all matching, repeated filters
+any). The clip's header carries its box and the input's replication fields.
+Cutting a 20 by 20 km box around Kraków out of Małopolskie takes 3.4 s on 4
+threads, against 5.8 s for osmium, which writes the same objects.
+`changed-area` reads and clips change files as `update` does and writes the
+boxes `update --changed-tiles` turns into tiles, without updating the PBF.
+From Rust, the same are `run_pbf_info`, `run_pbf_merge`, `run_pbf_clip` and
+`run_changed_area`.
+
 ## Updating archives in the field (experimental)
 
 A device that already holds an archive can update to a newer compile by
