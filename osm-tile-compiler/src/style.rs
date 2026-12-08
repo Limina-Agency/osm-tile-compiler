@@ -59,7 +59,7 @@ pub struct StyleRequest {
     /// prepended unless present), or a path on this machine. A QML style
     /// reads a local archive's metadata for its schema and `sar` layer.
     pub archive: String,
-    /// `maplibre` [default] or `qml`.
+    /// `maplibre` or `qml` [default: maplibre].
     #[serde(default)]
     pub format: StyleFormat,
     /// The file to write; one already there is replaced. Without it the

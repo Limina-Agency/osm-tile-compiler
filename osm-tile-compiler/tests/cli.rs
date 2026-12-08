@@ -1509,11 +1509,18 @@ fn style_writes_a_qgis_style_with_format_qml() {
     for (args, expected) in [
         (&["--format", "svg"][..], "--format must be maplibre or qml"),
         (&["--schema", "shortbread"], "OpenMapTiles"),
-        (&["--format", "qml", "--offline", "pack"], "does not go with --offline"),
+        (
+            &["--format", "qml", "--offline", "pack"],
+            "does not go with --offline",
+        ),
     ] {
         let output = run(["style", "a.pmtiles"].iter().chain(args));
         assert!(!output.status.success(), "{args:?}");
-        assert!(text(&output.stderr).contains(expected), "{args:?}: {}", text(&output.stderr));
+        assert!(
+            text(&output.stderr).contains(expected),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
     }
 }
 

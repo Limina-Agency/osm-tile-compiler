@@ -5,6 +5,7 @@ Usage:
   osm-tile-compiler compile <INPUT.pbf>... --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
   osm-tile-compiler compile --area <NAME> --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
   osm-tile-compiler compile --request <REQUEST.json> [--threads <N>] [--json]
+  osm-tile-compiler data-tiles --data <LAYER>=<FILE>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler building-levels <INPUT.pmtiles> <OUTPUT.pmtiles> [--threads <N>]
   osm-tile-compiler search-index <INPUT.pmtiles> [--output <FILE.idx>] [--threads <N>] [--json]
   osm-tile-compiler search <FILE.idx|FILE.pmtiles> <QUERY>... [--near <LON LAT>] [OPTIONS]
@@ -12,14 +13,16 @@ Usage:
   osm-tile-compiler schema verify <FILE.yml|shortbread> [--json]
   osm-tile-compiler schema layers <FILE.yml|shortbread|openmaptiles>
   osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>]
+  osm-tile-compiler style <ARCHIVE> --format qml [--output <FILE.qml>] [--schema <S>] [--sar] [--json]
   osm-tile-compiler inspect <FILE.pmtiles> [--json]
   osm-tile-compiler data-info <FILE>[,<KEY>=<VALUE>...] [--json]
   osm-tile-compiler verify <FILE.pmtiles> [--json]
+  osm-tile-compiler tile-sizes <FILE.pmtiles|FILE.mbtiles> --output <FILE.geojson> [--zoom <N>]... [--json]
   osm-tile-compiler extract <INPUT.pmtiles|URL> --output <FILE.pmtiles> [--bounds <W S E N>] [--polygon <FILE>] [OPTIONS]
   osm-tile-compiler diff <OLD.pmtiles> <NEW.pmtiles> --output <FILE.delta> [--sign <KEY>] [--changed-tiles <FILE>] [--json]
   osm-tile-compiler apply <OLD.pmtiles> <FILE.delta> (--output <NEW.pmtiles> | --in-place) [--trusted-key <KEY>]... [--json]
   osm-tile-compiler update <INPUT.pbf> [CHANGES.osc...] --output <NEW.pbf> [OPTIONS]
-  osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>]
+  osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>] [--mlt-as-mvt]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler keygen <FILE.key>
   osm-tile-compiler sign <FILE> --key <FILE.key> [--json]
@@ -36,6 +39,7 @@ Usage:
   osm-tile-compiler compile <INPUT.pbf>... --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
   osm-tile-compiler compile --area <NAME> --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
   osm-tile-compiler compile --request <REQUEST.json> [--threads <N>] [--json]
+  osm-tile-compiler data-tiles --data <LAYER>=<FILE>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler building-levels <INPUT.pmtiles> <OUTPUT.pmtiles> [--threads <N>]
   osm-tile-compiler search-index <INPUT.pmtiles> [--output <FILE.idx>] [--threads <N>] [--json]
   osm-tile-compiler search <FILE.idx|FILE.pmtiles> <QUERY>... [--near <LON LAT>] [OPTIONS]
@@ -43,14 +47,16 @@ Usage:
   osm-tile-compiler schema verify <FILE.yml|shortbread> [--json]
   osm-tile-compiler schema layers <FILE.yml|shortbread|openmaptiles>
   osm-tile-compiler style <ARCHIVE_URL> [--glyphs <URL>] [--sprite <URL>] [--offline <DIR>] [--sar] [--tile-format <F>]
+  osm-tile-compiler style <ARCHIVE> --format qml [--output <FILE.qml>] [--schema <S>] [--sar] [--json]
   osm-tile-compiler inspect <FILE.pmtiles> [--json]
   osm-tile-compiler data-info <FILE>[,<KEY>=<VALUE>...] [--json]
   osm-tile-compiler verify <FILE.pmtiles> [--json]
+  osm-tile-compiler tile-sizes <FILE.pmtiles|FILE.mbtiles> --output <FILE.geojson> [--zoom <N>]... [--json]
   osm-tile-compiler extract <INPUT.pmtiles|URL> --output <FILE.pmtiles> [--bounds <W S E N>] [--polygon <FILE>] [OPTIONS]
   osm-tile-compiler diff <OLD.pmtiles> <NEW.pmtiles> --output <FILE.delta> [--sign <KEY>] [--changed-tiles <FILE>] [--json]
   osm-tile-compiler apply <OLD.pmtiles> <FILE.delta> (--output <NEW.pmtiles> | --in-place) [--trusted-key <KEY>]... [--json]
   osm-tile-compiler update <INPUT.pbf> [CHANGES.osc...] --output <NEW.pbf> [OPTIONS]
-  osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>]
+  osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>] [--mlt-as-mvt]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler keygen <FILE.key>
   osm-tile-compiler sign <FILE> --key <FILE.key> [--json]
@@ -63,6 +69,9 @@ Commands:
   compile          Compile INPUT.pbf (several are merged first, for an area
                    across extracts), or the Geofabrik extract of a region,
                    into a new PMTiles archive
+  data-tiles       Tile data layers (--data, --data-layers) alone into a new
+                   archive, without an OSM extract: an overlay to draw over
+                   a basemap
   building-levels  Write the building levels of a compiled archive to a new
                    PMTiles archive: its buildings as boxes for far views
   search-index     Write the search index of a compiled archive beside it, as
@@ -80,7 +89,9 @@ Commands:
   style            Print a MapLibre style (OSM Bright) for an archive that
                    MapLibre loads from ARCHIVE_URL through the PMTiles protocol;
                    'pmtiles://' is prepended unless present. With --offline,
-                   write it to a directory with its fonts and icons instead
+                   write it to a directory with its fonts and icons instead;
+                   with --format qml, write a QGIS style for the archive's
+                   vector tile layer
   inspect          Describe a PMTiles archive: header, metadata, tile sizes per
                    zoom and the largest tiles, and any problems 'verify' finds
   data-info        Describe a vector data file as compile --data reads it:
@@ -88,6 +99,9 @@ Commands:
                    and attributes; takes the same keys as --data
   verify           Check a PMTiles archive's layout and every tile's MVT or
                    MLT encoding; exits with 1 if anything is wrong
+  tile-sizes       Write a GeoJSON grid of an archive's tiles: a polygon
+                   per tile with its bytes and each layer's features and
+                   bytes, to see in a GIS where tiles are large and why
   extract          Cut an area out of a PMTiles archive into a new one: the
                    tiles within a box, a polygon and zooms, copied byte for
                    byte. The archive may be an http:// or https:// URL; it
@@ -279,6 +293,30 @@ Extract options:
   geometry, as in the source. A URL's server must answer range requests,
   as any server PMTiles viewers read from does.
 
+Data tiles options:
+  --data <LAYER>=<FILE>[,<KEY>=<VALUE>...], --data-layers <FILE.json>
+                        The layers to tile, as for compile; at least one
+  --output <FILE>       Archive to write, PMTiles or MBTiles by its
+                        extension; must not exist yet
+  --tile-format <F>     Encode the tiles as mvt or mlt [default: mvt]
+  --min-zoom <N>        Lowest zoom to write [default: 0]
+  --max-zoom <N>        Highest zoom to write, at most 16 [default: 14]; a
+                        layer's own zooms narrow it
+  --bounds <W S E N>    Only the tiles within this box [default: the data's
+                        extent]
+  --name <TEXT>, --description <TEXT>, --attribution <HTML>
+                        The archive's metadata [default: the layers' names,
+                        and their attributions]
+  --json                Print the report as JSON on stdout
+
+Tile sizes options:
+  --output <FILE>       GeoJSON to write; one already there is replaced
+  --zoom <N>            List this zoom; repeat for more [default: every zoom]
+  --json                Print the totals per zoom as JSON on stdout
+  Each feature is a tile's square in longitude and latitude with z, x, y,
+  tile (z/x/y), bytes (stored), raw_bytes (decompressed), features, layers
+  and, for each layer, <LAYER>_features and <LAYER>_bytes.
+
 Diff and apply options:
   --output <FILE>       File to write; must not exist yet
   --sign <FILE.key>     diff: sign the delta with this key (see keygen)
@@ -346,11 +384,16 @@ Serve options:
   --host <ADDR>         Address to listen on; 0.0.0.0 for other devices on the
                         network too [default: 127.0.0.1]
   --port <N>            Port to listen on; 0 picks a free one [default: 8080]
+  --mlt-as-mvt          Serve the tiles of MLT archives as MVT, decoded and
+                        re-encoded on the fly, for clients that read only MVT,
+                        such as QGIS
   Each archive is served under its file name without the extension:
   /styles/<NAME>.json (its style), /tiles/<NAME>.json (TileJSON),
   /tiles/<NAME>/<Z>/<X>/<Y>.mvt (.mlt for MapLibre Tiles) and /maps/<NAME>,
   a page that shows the map (it loads MapLibre GL JS from unpkg.com). Runs
-  until Ctrl-C.
+  until Ctrl-C. In QGIS, add a Vector Tiles connection with the URL
+  http://127.0.0.1:8080/tiles/<NAME>/{z}/{x}/{y}.mvt and, for its style,
+  http://127.0.0.1:8080/styles/<NAME>.json (or load 'style --format qml').
 
 Martin config options (experimental):
   ARCHIVE|DIR...        PMTiles or MBTiles archives, or directories of them.
@@ -415,6 +458,16 @@ Style options:
                         archive compiled with --sar
   --tile-format <F>     The archive's tiles: mvt, or mlt to set encoding mlt
                         on the source [default: mvt]
+  --format <F>          maplibre (the style JSON) or qml (a QGIS layer style:
+                        renderer and labels for a vector tile layer, without
+                        icons; not with --offline) [default: maplibre]
+  --output <FILE>       Write the style to FILE instead of stdout; one already
+                        there is replaced
+  --schema <S>          With --format qml: openmaptiles or shortbread
+                        [default: a local archive's, else openmaptiles]. A
+                        local archive with a sar layer gets its styles too
+  --json                Print what was written as JSON on stdout (with the
+                        style itself when there is no --output)
 
 Layers: {LAYERS}; and sar, only when asked for
 Languages: {LANGUAGES}

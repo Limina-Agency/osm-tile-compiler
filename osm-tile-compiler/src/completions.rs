@@ -33,6 +33,8 @@ const TILE_FORMATS: &[&str] = &["mvt", "mlt"];
 const TILE_COMPRESSIONS: &[&str] = &["gzip", "none"];
 const DATASETS: &[&str] = &["water_polygons", "natural_earth", "lake_centerlines", "all"];
 const REPLICATION: &[&str] = &["header", "minute", "hour", "day"];
+const STYLE_FORMATS: &[&str] = &["maplibre", "qml"];
+const STYLE_SCHEMAS: &[&str] = &["openmaptiles", "shortbread"];
 pub(crate) const SHELLS: &[&str] = &["bash", "zsh", "fish"];
 
 /// The layer names `--layers` and `--exclude-layers` take.
@@ -96,6 +98,24 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
     },
     Command {
+        name: "data-tiles",
+        about: "Tile data layers alone into a PMTiles or MBTiles archive",
+        arguments: Flag,
+        options: &[
+            ("--data", Text),
+            ("--data-layers", File),
+            ("--output", File),
+            ("--tile-format", Words(TILE_FORMATS)),
+            ("--min-zoom", Text),
+            ("--max-zoom", Text),
+            ("--bounds", Text),
+            ("--name", Text),
+            ("--description", Text),
+            ("--attribution", Text),
+            ("--json", Flag),
+        ],
+    },
+    Command {
         name: "building-levels",
         about: "Write the building levels of a compiled archive",
         arguments: File,
@@ -133,7 +153,7 @@ pub(crate) const COMMANDS: &[Command] = &[
     },
     Command {
         name: "style",
-        about: "Print a MapLibre style, or write an offline style pack",
+        about: "Print a MapLibre or QGIS style, or write an offline style pack",
         arguments: File,
         options: &[
             ("--glyphs", Text),
@@ -144,6 +164,10 @@ pub(crate) const COMMANDS: &[Command] = &[
             ("--base-url", Text),
             ("--sar", Flag),
             ("--tile-format", Words(TILE_FORMATS)),
+            ("--format", Words(STYLE_FORMATS)),
+            ("--output", File),
+            ("--schema", Words(STYLE_SCHEMAS)),
+            ("--json", Flag),
         ],
     },
     Command {
@@ -163,6 +187,12 @@ pub(crate) const COMMANDS: &[Command] = &[
         about: "Check a PMTiles archive's layout and tiles",
         arguments: File,
         options: &[("--json", Flag)],
+    },
+    Command {
+        name: "tile-sizes",
+        about: "Write a GeoJSON grid of an archive's tile sizes",
+        arguments: File,
+        options: &[("--output", File), ("--zoom", Text), ("--json", Flag)],
     },
     Command {
         name: "extract",
@@ -221,7 +251,12 @@ pub(crate) const COMMANDS: &[Command] = &[
         name: "serve",
         about: "Serve archives, TileJSON and styles over HTTP",
         arguments: File,
-        options: &[("--style-pack", Dir), ("--host", Text), ("--port", Text)],
+        options: &[
+            ("--style-pack", Dir),
+            ("--host", Text),
+            ("--port", Text),
+            ("--mlt-as-mvt", Flag),
+        ],
     },
     Command {
         name: "martin-config",
