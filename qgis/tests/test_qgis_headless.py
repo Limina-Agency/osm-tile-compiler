@@ -30,6 +30,11 @@ EXPECTED = {
     "extract_info": "pbf_info",
     "data_layers_to_tiles": "compile_data_layers",
     "tile_size_grid": "tile_size_grid",
+    "package_for_teams": "compile_basemap",
+    "dem_to_terrain": "dem",
+    "contours_from_dem": "contours",
+    "merge_dems": "raster_mosaic",
+    "append_layers": "append_layers",
 }
 
 
