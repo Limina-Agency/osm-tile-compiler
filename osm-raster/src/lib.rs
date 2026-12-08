@@ -7,6 +7,8 @@
 //!   written as Terrarium or Mapbox Terrain-RGB raster-dem tiles in PMTiles
 //!   or MBTiles ([`dem`]), with contour lines ([`contour`]), hillshade
 //!   ([`hillshade`]) and reprojection to a Web Mercator COG ([`reproject`]).
+//!   Sources overlap first wins or blended ([`warp`]), and ellipsoidal
+//!   heights move onto the geoid ([`vertical`]).
 //!
 //! Nothing here links GDAL or PROJ.
 
@@ -32,6 +34,8 @@ pub mod mercator;
 pub mod reproject;
 #[cfg(feature = "raster")]
 pub mod source;
+#[cfg(feature = "raster")]
+pub mod vertical;
 #[cfg(feature = "raster")]
 pub mod warp;
 

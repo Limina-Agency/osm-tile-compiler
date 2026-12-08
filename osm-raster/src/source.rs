@@ -10,7 +10,8 @@
 //! remote file can be read through this crate's own HTTP source.
 
 use crate::crs::Crs;
-use crate::mercator::{EXTENT, bounds_from_lonlat};
+use crate::mercator::{EXTENT, bounds_from_lonlat, bounds_to_lonlat};
+use crate::vertical::{HeightAdjust, VerticalDatum};
 use crate::{RasterError, Result};
 use geotiff_core::{CrsInfo, GeoKeyDirectory, GeoTransform, ModelType, RasterType};
 use std::path::Path;
@@ -39,6 +40,13 @@ pub struct SourceOptions {
     pub nodata: Option<f64>,
     /// The decoded blocks kept in memory, in MiB.
     pub block_cache_mib: usize,
+    /// Where a source ends (its edge or its nodata) over one listed after
+    /// it, blend the two over this many metres instead of switching at
+    /// once; 0 keeps the first source's heights up to its edge.
+    pub blend: f64,
+    /// A GeoTIFF of geoid undulations for sources with ellipsoidal
+    /// heights; the bundled EGM96 grid when `None`.
+    pub geoid: Option<String>,
 }
 
 impl Default for SourceOptions {
@@ -48,8 +56,157 @@ impl Default for SourceOptions {
             crs: None,
             nodata: None,
             block_cache_mib: 256,
+            blend: 0.0,
+            geoid: None,
         }
     }
+}
+
+/// One source as given: a path, directory, URL or list file, and what its
+/// heights mean.
+///
+/// As text (the command line's form), the location may be followed by
+/// comma-separated keys: `vertical=geoid|ellipsoid`, `offset=<metres>` and
+/// `priority=<integer>`, as in `drone.tif,vertical=ellipsoid,offset=-1.5`.
+/// A comma not followed by one of these keys belongs to the location.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SourceSpec {
+    pub location: String,
+    pub vertical_datum: VerticalDatum,
+    /// Metres added to every height (after the datum change).
+    pub vertical_offset: f64,
+    /// Sources with a higher priority win where they overlap; equal
+    /// priorities keep their order, the first listed winning. 0 by default.
+    pub priority: i32,
+}
+
+impl SourceSpec {
+    /// The keys the text form takes after the location.
+    pub const KEYS: [&str; 3] = ["vertical", "offset", "priority"];
+
+    pub fn new(location: impl Into<String>) -> Self {
+        Self {
+            location: location.into(),
+            vertical_datum: VerticalDatum::Geoid,
+            vertical_offset: 0.0,
+            priority: 0,
+        }
+    }
+
+    /// Reads `LOCATION[,vertical=...][,offset=...][,priority=...]`.
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut location = String::new();
+        let mut keys: Vec<(&str, &str)> = Vec::new();
+        for (index, token) in text.split(',').enumerate() {
+            match token.split_once('=') {
+                Some((key, value)) if index > 0 && Self::KEYS.contains(&key.trim()) => {
+                    keys.push((key.trim(), value.trim()));
+                }
+                _ if keys.is_empty() => {
+                    if index > 0 {
+                        location.push(',');
+                    }
+                    location.push_str(token);
+                }
+                _ => {
+                    return Err(RasterError(format!(
+                        "{text}: '{token}' is not one of {}=...",
+                        Self::KEYS.join("=..., ")
+                    )));
+                }
+            }
+        }
+        if location.is_empty() {
+            return Err(RasterError(format!("{text}: no source before the options")));
+        }
+        let mut spec = Self::new(location);
+        for (key, value) in keys {
+            match key {
+                "vertical" => {
+                    spec.vertical_datum = VerticalDatum::from_id(value).ok_or_else(|| {
+                        RasterError(format!(
+                            "{text}: vertical takes geoid or ellipsoid, got '{value}'"
+                        ))
+                    })?;
+                }
+                "offset" => {
+                    spec.vertical_offset = value
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or_else(|| {
+                            RasterError(format!(
+                                "{text}: offset takes metres, such as -1.5, got '{value}'"
+                            ))
+                        })?;
+                }
+                _ => {
+                    spec.priority = value.parse().map_err(|_| {
+                        RasterError(format!("{text}: priority takes an integer, got '{value}'"))
+                    })?;
+                }
+            }
+        }
+        Ok(spec)
+    }
+
+    /// Whether any key differs from its default.
+    pub fn has_options(&self) -> bool {
+        self.vertical_datum != VerticalDatum::Geoid
+            || self.vertical_offset != 0.0
+            || self.priority != 0
+    }
+
+    /// The same settings for another location.
+    pub fn with_location(&self, location: impl Into<String>) -> Self {
+        Self {
+            location: location.into(),
+            ..self.clone()
+        }
+    }
+}
+
+impl std::fmt::Display for SourceSpec {
+    /// The text form [`SourceSpec::parse`] reads, with only the keys that
+    /// differ from their defaults.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.location)?;
+        if self.vertical_datum != VerticalDatum::Geoid {
+            write!(f, ",vertical={}", self.vertical_datum.id())?;
+        }
+        if self.vertical_offset != 0.0 {
+            write!(f, ",offset={}", self.vertical_offset)?;
+        }
+        if self.priority != 0 {
+            write!(f, ",priority={}", self.priority)?;
+        }
+        Ok(())
+    }
+}
+
+/// What a report says about one opened source.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SourceInfo {
+    pub location: String,
+    pub crs: String,
+    pub width: u32,
+    pub height: u32,
+    /// Overviews in the file.
+    pub overviews: usize,
+    /// The sample type, such as `Float32`.
+    pub sample_type: &'static str,
+    pub nodata: Option<f64>,
+    /// The ground size of a full-resolution pixel at the source's centre,
+    /// in metres.
+    pub resolution_m: Option<f64>,
+    /// WGS84 `[west, south, east, north]`, clamped to the Web Mercator
+    /// square.
+    pub bounds: [f64; 4],
+    pub vertical_datum: VerticalDatum,
+    pub vertical_offset: f64,
+    pub priority: i32,
+    /// The geoid grid an ellipsoidal source's heights were moved with.
+    pub geoid: Option<String>,
 }
 
 /// One resolution of a source: the full image or an overview.
@@ -147,6 +304,8 @@ pub struct RasterSource {
     mercator_bounds: [f64; 4],
     vertical: Option<u16>,
     http: Option<Arc<crate::http::HttpSource>>,
+    spec: SourceSpec,
+    heights: Option<HeightAdjust>,
 }
 
 impl std::fmt::Debug for RasterSource {
@@ -283,7 +442,6 @@ impl RasterSource {
         let mercator_bounds = mercator_footprint(&crs, bounds)
             .ok_or("the raster's extent does not reproject to Web Mercator")?;
         Ok(Self {
-            location,
             tiff,
             crs,
             levels,
@@ -294,7 +452,10 @@ impl RasterSource {
             bounds,
             mercator_bounds,
             vertical: info.vertical_epsg(),
+            spec: SourceSpec::new(location.clone()),
+            location,
             http,
+            heights: None,
         })
     }
 
@@ -365,6 +526,58 @@ impl RasterSource {
         let dy = ((down.0 - origin.0).powi(2) + (down.1 - origin.1).powi(2)).sqrt();
         let resolution = dx.min(dy);
         (resolution.is_finite() && resolution > 0.0).then_some(resolution)
+    }
+
+    /// Sets what the source's heights mean: its datum, offset and priority,
+    /// and the geoid grid an ellipsoidal source is moved with.
+    pub fn set_spec(&mut self, spec: &SourceSpec, geoid: Option<Arc<crate::vertical::Geoid>>) {
+        self.spec = spec.with_location(self.location.clone());
+        let adjust = HeightAdjust {
+            offset: spec.vertical_offset,
+            geoid: match spec.vertical_datum {
+                VerticalDatum::Ellipsoid => geoid,
+                VerticalDatum::Geoid => None,
+            },
+        };
+        self.heights = (!adjust.is_identity()).then_some(adjust);
+    }
+
+    /// The source's settings: datum, offset and priority.
+    pub fn spec(&self) -> &SourceSpec {
+        &self.spec
+    }
+
+    /// What is added to the heights read, if anything.
+    pub fn heights(&self) -> Option<&HeightAdjust> {
+        self.heights.as_ref()
+    }
+
+    /// What a report says about the source.
+    pub fn info(&self) -> SourceInfo {
+        let bounds = bounds_to_lonlat(self.mercator_bounds);
+        let resolution_m = self.mercator_resolution().map(|r| {
+            let lat = (bounds[1] + bounds[3]) / 2.0;
+            r * lat.to_radians().cos()
+        });
+        SourceInfo {
+            location: self.location.clone(),
+            crs: self.crs.name(),
+            width: self.width(),
+            height: self.height(),
+            overviews: self.levels.len() - 1,
+            sample_type: self.sample.name(),
+            nodata: self.nodata,
+            resolution_m,
+            bounds,
+            vertical_datum: self.spec.vertical_datum,
+            vertical_offset: self.spec.vertical_offset,
+            priority: self.spec.priority,
+            geoid: self
+                .heights
+                .as_ref()
+                .and_then(|h| h.geoid.as_ref())
+                .map(|g| g.name().to_string()),
+        }
     }
 
     /// HTTP requests made and bytes read so far, for a remote source.
@@ -635,4 +848,42 @@ fn mercator_footprint(crs: &Crs, bounds: [f64; 4]) -> Option<[f64; 4]> {
     ];
     let mercator = bounds_from_lonlat(lonlat);
     (mercator[0] < mercator[2] && mercator[1] < mercator[3]).then_some(mercator)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_specs_parse_and_print() {
+        let spec =
+            SourceSpec::parse("drone.tif,vertical=ellipsoid,offset=-1.5,priority=2").unwrap();
+        assert_eq!(spec.location, "drone.tif");
+        assert_eq!(spec.vertical_datum, VerticalDatum::Ellipsoid);
+        assert_eq!(spec.vertical_offset, -1.5);
+        assert_eq!(spec.priority, 2);
+        assert_eq!(
+            spec.to_string(),
+            "drone.tif,vertical=ellipsoid,offset=-1.5,priority=2"
+        );
+        assert_eq!(SourceSpec::parse(&spec.to_string()).unwrap(), spec);
+        // A comma not followed by a key belongs to the location.
+        let spec = SourceSpec::parse("a,b.tif,offset=2").unwrap();
+        assert_eq!(
+            (spec.location.as_str(), spec.vertical_offset),
+            ("a,b.tif", 2.0)
+        );
+        let plain = SourceSpec::parse("https://example.org/dem.tif").unwrap();
+        assert!(!plain.has_options());
+        assert_eq!(plain.to_string(), "https://example.org/dem.tif");
+        for bad in [
+            "a.tif,vertical=sea",
+            "a.tif,offset=x",
+            "a.tif,priority=1.5",
+            "a.tif,offset=1,b",
+            ",offset=1",
+        ] {
+            assert!(SourceSpec::parse(bad).is_err(), "{bad}");
+        }
+    }
 }

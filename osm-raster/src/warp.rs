@@ -93,6 +93,9 @@ pub struct WarpOptions {
     /// Read the overview whose pixels are closest to the target's without
     /// being coarser, as GDAL does; `false` always reads full resolution.
     pub use_overviews: bool,
+    /// Metres over which a source blends into the ones after it where it
+    /// ends (its edge or its nodata); 0 switches at once, first wins.
+    pub blend: f64,
 }
 
 impl Default for WarpOptions {
@@ -101,6 +104,7 @@ impl Default for WarpOptions {
             resampling: Resampling::Bilinear,
             error_threshold: 0.125,
             use_overviews: true,
+            blend: 0.0,
         }
     }
 }
@@ -115,6 +119,9 @@ pub struct WarpStats {
 /// Warps `sources` onto `grid` of `target`: each target pixel takes the first
 /// source, in order, that has a value for it. Pixels no source covers are
 /// NaN; `None` when no source covers any.
+///
+/// With [`WarpOptions::blend`] above 0, a source instead fades into the
+/// sources after it near where it ends: see [`warp_blended`].
 pub fn warp(
     sources: &[&RasterSource],
     target: &Crs,
@@ -122,6 +129,12 @@ pub fn warp(
     options: &WarpOptions,
     stats: &mut WarpStats,
 ) -> Result<Option<Vec<f32>>> {
+    if options.blend > 0.0
+        && sources.len() > 1
+        && let Some(ground) = ground_pixel(target, grid)
+    {
+        return warp_blended(sources, target, grid, options, ground, stats);
+    }
     let mut out: Option<Vec<f32>> = None;
     let mut empty = grid.width * grid.height;
     for source in sources {
@@ -137,7 +150,7 @@ pub fn warp(
         } else {
             0
         };
-        let filled = sample(source, level, &map, grid, options, &mut out, stats)?;
+        let filled = sample(source, level, &map, target, grid, options, &mut out, stats)?;
         empty -= filled;
     }
     Ok(out)
@@ -311,6 +324,290 @@ impl SourceMap {
     }
 }
 
+/// The ground size of a pixel at the grid's centre, across and down, in
+/// metres (great-circle distances on a sphere of the Earth's mean radius).
+fn ground_pixel(target: &Crs, grid: &Grid) -> Option<(f64, f64)> {
+    let (c, r) = ((grid.width / 2) as f64, (grid.height / 2) as f64);
+    let lonlat = |col: f64, row: f64| {
+        let (x, y) = grid.centre(col, row);
+        target.to_lonlat(x, y)
+    };
+    let centre = lonlat(c, r)?;
+    let across = haversine(centre, lonlat(c + 1.0, r)?);
+    let down = haversine(centre, lonlat(c, r + 1.0)?);
+    (across > 0.0 && down > 0.0 && across.is_finite() && down.is_finite()).then_some((across, down))
+}
+
+fn haversine(a: (f64, f64), b: (f64, f64)) -> f64 {
+    const RADIUS: f64 = 6_371_008.8;
+    let (lat1, lat2) = (a.1.to_radians(), b.1.to_radians());
+    let dlat = lat2 - lat1;
+    let dlon = (b.0 - a.0).to_radians();
+    let h = (dlat / 2.0).sin().powi(2) + lat1.cos() * lat2.cos() * (dlon / 2.0).sin().powi(2);
+    2.0 * RADIUS * h.sqrt().min(1.0).asin()
+}
+
+/// The most pixels a blend reaches past a grid's edge; wider blends are
+/// narrowed to it.
+const MAX_BLEND_PIXELS: usize = 1024;
+
+/// Warps with feathered seams. Each source is warped on its own onto the
+/// grid widened by the blend width, so that a source's edge just outside
+/// the grid still counts. Then, from the last source up to the first, each
+/// source is laid over the mosaic of those after it with the weight
+/// `smoothstep(d / blend)`, where `d` is a pixel's ground distance to the
+/// nearest pixel where that source has no data: 0 at its boundary, rising
+/// to 1 a blend width inside it. Where the sources below have no data, the
+/// source keeps its own heights; where it has none, those below show.
+fn warp_blended(
+    sources: &[&RasterSource],
+    target: &Crs,
+    grid: &Grid,
+    options: &WarpOptions,
+    ground: (f64, f64),
+    stats: &mut WarpStats,
+) -> Result<Option<Vec<f32>>> {
+    let step = ground.0.min(ground.1);
+    let margin = ((options.blend / step).ceil() as usize + 1).min(MAX_BLEND_PIXELS);
+    let blend = options
+        .blend
+        .min((margin - 1) as f64 * step)
+        .max(step * 0.5);
+    let wide = Grid {
+        origin: (
+            grid.origin.0 - margin as f64 * grid.pixel.0,
+            grid.origin.1 - margin as f64 * grid.pixel.1,
+        ),
+        pixel: grid.pixel,
+        width: grid.width + 2 * margin,
+        height: grid.height + 2 * margin,
+    };
+    let mut layers: Vec<Vec<f32>> = Vec::with_capacity(sources.len());
+    for source in sources {
+        let Some(map) = SourceMap::build(source, target, &wide, options.error_threshold, stats)?
+        else {
+            continue;
+        };
+        let level = if options.use_overviews {
+            pick_level(source, map.scale)
+        } else {
+            0
+        };
+        let mut layer = None;
+        if sample(
+            source, level, &map, target, &wide, options, &mut layer, stats,
+        )? > 0
+            && let Some(layer) = layer
+        {
+            layers.push(layer);
+        }
+    }
+    let mut layers = layers.into_iter().rev();
+    let Some(mut mosaic) = layers.next() else {
+        return Ok(None);
+    };
+    for layer in layers {
+        overlay(&mut mosaic, &layer, &wide, ground, blend);
+    }
+    // Back to the grid asked for.
+    let mut out = Vec::with_capacity(grid.width * grid.height);
+    for row in 0..grid.height {
+        let start = (row + margin) * wide.width + margin;
+        out.extend_from_slice(&mosaic[start..start + grid.width]);
+    }
+    Ok(Some(out))
+}
+
+/// Lays `upper` over `lower`, fading it out towards where it has no data.
+fn overlay(lower: &mut [f32], upper: &[f32], grid: &Grid, ground: (f64, f64), blend: f64) {
+    let overlaps = upper
+        .iter()
+        .zip(lower.iter())
+        .any(|(u, l)| !u.is_nan() && !l.is_nan());
+    let holes = upper.iter().any(|u| u.is_nan());
+    if !overlaps || !holes {
+        for (l, &u) in lower.iter_mut().zip(upper) {
+            if !u.is_nan() {
+                *l = u;
+            }
+        }
+        return;
+    }
+    let distance = distance_to_nodata(upper, grid.width, grid.height, ground);
+    // Distances run between pixel centres; the boundary is half a pixel
+    // short of the first pixel with no data.
+    let half = ground.0.min(ground.1) * 0.5;
+    for ((l, &u), &d) in lower.iter_mut().zip(upper).zip(&distance) {
+        if u.is_nan() {
+            continue;
+        }
+        if l.is_nan() {
+            *l = u;
+            continue;
+        }
+        let t = ((d.sqrt() - half) / blend).clamp(0.0, 1.0);
+        let w = (t * t * (3.0 - 2.0 * t)) as f32;
+        *l = u * w + *l * (1.0 - w);
+    }
+}
+
+/// The squared ground distance from each pixel to the nearest pixel with
+/// no data, in square metres: Felzenszwalb and Huttenlocher's exact
+/// Euclidean distance transform, along rows and then along columns.
+fn distance_to_nodata(values: &[f32], width: usize, height: usize, ground: (f64, f64)) -> Vec<f64> {
+    let mut grid: Vec<f64> = values
+        .iter()
+        .map(|v| if v.is_nan() { 0.0 } else { f64::INFINITY })
+        .collect();
+    let n = width.max(height);
+    let mut line = vec![0.0; n];
+    let mut out = vec![0.0; n];
+    let mut hull = Vec::with_capacity(n);
+    let mut bounds = Vec::with_capacity(n);
+    for row in grid.chunks_exact_mut(width) {
+        line[..width].copy_from_slice(row);
+        squared_distance_1d(
+            &line[..width],
+            ground.0,
+            &mut out[..width],
+            &mut hull,
+            &mut bounds,
+        );
+        row.copy_from_slice(&out[..width]);
+    }
+    for col in 0..width {
+        for row in 0..height {
+            line[row] = grid[row * width + col];
+        }
+        squared_distance_1d(
+            &line[..height],
+            ground.1,
+            &mut out[..height],
+            &mut hull,
+            &mut bounds,
+        );
+        for row in 0..height {
+            grid[row * width + col] = out[row];
+        }
+    }
+    grid
+}
+
+/// One pass of the distance transform: `out[q]` is the least
+/// `((q - p) * spacing)² + f[p]` over all `p`, through the lower envelope
+/// of the parabolas rooted at the finite `f[p]`.
+fn squared_distance_1d(
+    f: &[f64],
+    spacing: f64,
+    out: &mut [f64],
+    hull: &mut Vec<usize>,
+    bounds: &mut Vec<f64>,
+) {
+    hull.clear();
+    bounds.clear();
+    for (q, &fq) in f.iter().enumerate() {
+        if !fq.is_finite() {
+            continue;
+        }
+        let pq = q as f64 * spacing;
+        while let Some(&p) = hull.last() {
+            let pp = p as f64 * spacing;
+            let s = ((fq + pq * pq) - (f[p] + pp * pp)) / (2.0 * (pq - pp));
+            if hull.len() > 1 && s <= *bounds.last().unwrap() {
+                hull.pop();
+                bounds.pop();
+            } else {
+                bounds.push(s);
+                break;
+            }
+        }
+        if hull.is_empty() {
+            bounds.push(f64::NEG_INFINITY);
+        }
+        hull.push(q);
+    }
+    if hull.is_empty() {
+        out.fill(f64::INFINITY);
+        return;
+    }
+    let mut k = 0;
+    for (q, value) in out.iter_mut().enumerate() {
+        let pq = q as f64 * spacing;
+        while k + 1 < hull.len() && bounds[k + 1] < pq {
+            k += 1;
+        }
+        let pp = hull[k] as f64 * spacing;
+        *value = (pq - pp) * (pq - pp) + f[hull[k]];
+    }
+}
+
+/// Lattice spacing, in target pixels, of the height corrections: the geoid
+/// changes by centimetres over kilometres, so corrections are computed every
+/// 16 pixels and interpolated.
+const CORRECTION_STEP: usize = 16;
+
+/// What [`HeightAdjust`](crate::vertical::HeightAdjust) adds at each pixel
+/// of the grid; NaN where the geoid grid has no value.
+fn corrections(adjust: &crate::vertical::HeightAdjust, target: &Crs, grid: &Grid) -> Vec<f32> {
+    let (w, h) = (grid.width, grid.height);
+    if adjust.geoid.is_none() {
+        return vec![adjust.offset as f32; w * h];
+    }
+    let lattice = |n: usize| {
+        let mut nodes: Vec<usize> = (0..n).step_by(CORRECTION_STEP).collect();
+        if *nodes.last().unwrap() != n - 1 {
+            nodes.push(n - 1);
+        }
+        nodes
+    };
+    let (xs, ys) = (lattice(w), lattice(h));
+    let mut nodes = Vec::with_capacity(xs.len() * ys.len());
+    for &y in &ys {
+        for &x in &xs {
+            let (tx, ty) = grid.centre(x as f64, y as f64);
+            let value = target
+                .to_lonlat(tx, ty)
+                .and_then(|(lon, lat)| adjust.at(lon, lat))
+                .unwrap_or(f64::NAN);
+            nodes.push(value);
+        }
+    }
+    let nx = xs.len();
+    let mut out = vec![f32::NAN; w * h];
+    for j in 0..ys.len().saturating_sub(1).max(1) {
+        let (y0, y1) = (ys[j], ys[(j + 1).min(ys.len() - 1)]);
+        let last_row = j + 2 >= ys.len();
+        for i in 0..nx.saturating_sub(1).max(1) {
+            let (x0, x1) = (xs[i], xs[(i + 1).min(nx - 1)]);
+            let last_col = i + 2 >= nx;
+            let j1 = (j + 1).min(ys.len() - 1);
+            let i1 = (i + 1).min(nx - 1);
+            let (a, b) = (nodes[j * nx + i], nodes[j * nx + i1]);
+            let (c, d) = (nodes[j1 * nx + i], nodes[j1 * nx + i1]);
+            let row_end = if last_row { y1 + 1 } else { y1 };
+            let col_end = if last_col { x1 + 1 } else { x1 };
+            for y in y0..row_end {
+                let ty = if y1 > y0 {
+                    (y - y0) as f64 / (y1 - y0) as f64
+                } else {
+                    0.0
+                };
+                let left = a + (c - a) * ty;
+                let right = b + (d - b) * ty;
+                for x in x0..col_end {
+                    let tx = if x1 > x0 {
+                        (x - x0) as f64 / (x1 - x0) as f64
+                    } else {
+                        0.0
+                    };
+                    out[y * w + x] = (left + (right - left) * tx) as f32;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The coarsest level whose pixels are no coarser than the target's.
 fn pick_level(source: &RasterSource, scale: f64) -> usize {
     let base = f64::from(source.levels()[0].width);
@@ -328,10 +625,12 @@ fn pick_level(source: &RasterSource, scale: f64) -> usize {
 
 /// Samples a source level into the target pixels still empty; returns how
 /// many it filled.
+#[allow(clippy::too_many_arguments)]
 fn sample(
     source: &RasterSource,
     level_index: usize,
     map: &SourceMap,
+    target: &Crs,
     grid: &Grid,
     options: &WarpOptions,
     out: &mut Option<Vec<f32>>,
@@ -393,6 +692,9 @@ fn sample(
         level_width: i64::from(level.width),
         level_height: i64::from(level.height),
     };
+    let corrections = source
+        .heights()
+        .map(|adjust| corrections(adjust, target, grid));
     let out = out.get_or_insert_with(|| vec![f32::NAN; grid.width * grid.height]);
     let mut filled = 0;
     for (index, value) in out.iter_mut().enumerate() {
@@ -411,6 +713,10 @@ fn sample(
             Resampling::Nearest => window.nearest(c, r),
             Resampling::Bilinear => window.bilinear(c, r),
             Resampling::Cubic => window.cubic(c, r),
+        };
+        let v = match &corrections {
+            Some(corrections) => v + corrections[index],
+            None => v,
         };
         if !v.is_nan() {
             *value = v;
@@ -521,6 +827,23 @@ mod tests {
             assert!((w.iter().sum::<f64>() - 1.0).abs() < 1e-12);
         }
         assert_eq!(catmull_rom(0.0), [0.0, 1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn distances_to_nodata_are_euclidean() {
+        let (w, h) = (7, 5);
+        let mut values = vec![1.0f32; w * h];
+        values[2 * w + 3] = f32::NAN;
+        let d = distance_to_nodata(&values, w, h, (2.0, 3.0));
+        for row in 0..h {
+            for col in 0..w {
+                let dx = (col as f64 - 3.0) * 2.0;
+                let dy = (row as f64 - 2.0) * 3.0;
+                assert!((d[row * w + col] - (dx * dx + dy * dy)).abs() < 1e-9);
+            }
+        }
+        let none = distance_to_nodata(&[1.0; 4], 2, 2, (1.0, 1.0));
+        assert!(none.iter().all(|d| d.is_infinite()));
     }
 
     #[test]

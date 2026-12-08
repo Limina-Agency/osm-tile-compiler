@@ -5,9 +5,9 @@
 
 use crate::archive::{ArchiveFormat, ArchiveInfo, TileFormat, TileSink};
 use crate::crs::Crs;
-use crate::dem::{DemProgress, expand_sources, open_sources};
+use crate::dem::{DemProgress, expand_sources, mosaic_metadata, open_sources};
 use crate::mercator::{self, Tile, bounds_from_lonlat, bounds_to_lonlat, tile_range};
-use crate::source::{RasterSource, SourceOptions};
+use crate::source::{RasterSource, SourceInfo, SourceOptions};
 use crate::warp::{Grid, Resampling, WarpOptions, WarpStats, warp};
 use crate::{RasterError, Result};
 use rayon::prelude::*;
@@ -136,6 +136,10 @@ pub struct ContourReport {
     pub http_requests: u64,
     pub http_bytes: u64,
     pub seconds: f64,
+    /// The blend width, in metres; 0 when sources switch at once.
+    pub blend: f64,
+    /// Each source opened, in priority order.
+    pub source_info: Vec<SourceInfo>,
 }
 
 /// A polyline in pixel coordinates of the tile (0..256 inside it).
@@ -467,6 +471,7 @@ fn run_inner(
     let source_refs: Vec<&RasterSource> = sources.iter().collect();
     let warp_options = WarpOptions {
         resampling: options.resampling,
+        blend: options.source.blend,
         ..WarpOptions::default()
     };
     let done = AtomicU64::new(0);
@@ -537,6 +542,7 @@ fn run_inner(
         }],
         "contours": { "sources": locations.len(), "intervals": intervals },
     });
+    mosaic_metadata(&mut metadata["contours"], &sources, options.source.blend);
     if let Some(attribution) = &options.attribution {
         metadata["attribution"] = attribution.clone().into();
     }
@@ -570,6 +576,8 @@ fn run_inner(
         http_requests,
         http_bytes,
         seconds: started.elapsed().as_secs_f64(),
+        blend: options.source.blend,
+        source_info: sources.iter().map(RasterSource::info).collect(),
     })
 }
 

@@ -5,7 +5,7 @@ use crate::cog::{CogWriter, Georeference};
 use crate::crs::Crs;
 use crate::dem::{DemProgress, expand_sources, open_sources};
 use crate::mercator::{self, Tile};
-use crate::source::{RasterSource, SourceOptions};
+use crate::source::{RasterSource, SourceInfo, SourceOptions};
 use crate::warp::{Grid, Resampling, WarpOptions, WarpStats, warp};
 use crate::{RasterError, Result};
 use rayon::prelude::*;
@@ -58,7 +58,8 @@ pub enum Align {
 #[derive(Debug, Clone)]
 pub struct ReprojectOptions {
     /// GeoTIFF or COG files, directories of them, URLs or `.txt` lists, as
-    /// [`crate::dem::DemOptions::sources`] takes; mosaicked first wins.
+    /// [`crate::dem::DemOptions::sources`] takes; mosaicked by priority,
+    /// first wins or blended.
     pub sources: Vec<String>,
     pub output: PathBuf,
     /// The target system; an EPSG code, since the GeoTIFF names it by one.
@@ -134,6 +135,10 @@ pub struct ReprojectReport {
     pub http_requests: u64,
     pub http_bytes: u64,
     pub seconds: f64,
+    /// The blend width, in metres; 0 when sources switch at once.
+    pub blend: f64,
+    /// Each source opened, in priority order.
+    pub source_info: Vec<SourceInfo>,
 }
 
 /// The EPSG code a system was made from, if any.
@@ -428,6 +433,8 @@ fn reproject_inner(
         http_requests,
         http_bytes,
         seconds: started.elapsed().as_secs_f64(),
+        blend: options.source.blend,
+        source_info: sources.iter().map(RasterSource::info).collect(),
     })
 }
 
@@ -448,6 +455,7 @@ fn write_blocks(
     let sources: Vec<&RasterSource> = sources.iter().collect();
     let warp_options = WarpOptions {
         resampling: options.resampling,
+        blend: options.source.blend,
         ..WarpOptions::default()
     };
     let done = AtomicU64::new(0);

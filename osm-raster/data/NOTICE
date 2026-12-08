@@ -1,0 +1,17 @@
+egm96-15.bin: the EGM96 geoid, 15-minute grid
+
+Contents: geoid undulations of the Earth Gravitational Model 1996 (EGM96)
+above the WGS84 ellipsoid, every 0.25 degrees (1440 x 721 points), rounded to
+centimetres and compressed as scripts/egm96-grid.py describes.
+
+Source: us_nga_egm96_15.tif, https://cdn.proj.org/us_nga_egm96_15.tif
+(OSGeo PROJ-data, directory us_nga/), sha256
+db493027562c9b004d7220fa881f5603adada4e1c5029b933fa7de4547b0e78d, converted
+by PROJ from egm96_15.gtx. Its TIFF copyright tag reads "Derived from work by
+NGA. Public Domain", and PROJ-data's us_nga_README.txt lists the grid under
+"License: Public Domain".
+
+Originator: US National Geospatial-Intelligence Agency (NGA), EGM96
+(https://earth-info.nga.mil/, Office of Geomatics, WGS 84 and gravity models).
+Works of the US Government are in the public domain in the United States.
+No attribution is required; this notice records where the data came from.
