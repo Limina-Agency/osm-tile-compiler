@@ -68,6 +68,7 @@ pub(crate) const COMMANDS: &[Command] = &[
             ("--fetch", Flag),
             ("--building-levels", Flag),
             ("--search-index", Flag),
+            ("--features", Dir),
             ("--sar", Flag),
             ("--omit-sources", Words(DATASETS)),
             ("--json", Flag),
@@ -106,6 +107,20 @@ pub(crate) const COMMANDS: &[Command] = &[
         about: "Write the search index of a compiled archive",
         arguments: File,
         options: &[("--output", File), ("--threads", Text), ("--json", Flag)],
+    },
+    Command {
+        name: "features",
+        about: "Write an archive's features as GeoParquet",
+        arguments: File,
+        options: &[
+            ("--output", Dir),
+            ("--zoom", Text),
+            ("--layers", Text),
+            ("--bounds", Text),
+            ("--no-clip", Flag),
+            ("--threads", Text),
+            ("--json", Flag),
+        ],
     },
     Command {
         name: "search",

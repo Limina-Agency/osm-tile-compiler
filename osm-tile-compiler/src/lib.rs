@@ -89,6 +89,7 @@ mod control;
 mod coordinate_groups;
 mod data_sources;
 mod extracts;
+pub mod features;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;

@@ -488,11 +488,23 @@ pub(crate) fn run<T: Send>(
 /// survive a failed or cancelled compile.
 pub(crate) struct RemoveOnDrop {
     path: Option<std::path::PathBuf>,
+    directory: bool,
 }
 
 impl RemoveOnDrop {
     pub(crate) fn file(path: std::path::PathBuf) -> Self {
-        Self { path: Some(path) }
+        Self {
+            path: Some(path),
+            directory: false,
+        }
+    }
+
+    /// Removes the directory and everything in it.
+    pub(crate) fn directory(path: std::path::PathBuf) -> Self {
+        Self {
+            path: Some(path),
+            directory: true,
+        }
     }
 
     pub(crate) fn keep(mut self) {
@@ -503,7 +515,11 @@ impl RemoveOnDrop {
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
+            let _ = if self.directory {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
         }
     }
 }
