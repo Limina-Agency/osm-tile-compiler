@@ -15,6 +15,19 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{RwLock, RwLockReadGuard};
+
+/// A process this test binary starts holds a copy of each of its open files
+/// until it runs the CLI, and with it the lock a compile here took on its
+/// checkpoint directory: the lock belongs to the open file, not to the
+/// descriptor. A compile here that ends and then reclaims the directory
+/// would find it held. Those tests hold this for reading, so that no process
+/// starts meanwhile, and `cli` starts its process holding it for writing.
+static STARTING: RwLock<()> = RwLock::new(());
+
+fn no_process_starts() -> RwLockReadGuard<'static, ()> {
+    STARTING.read().unwrap_or_else(|e| e.into_inner())
+}
 
 fn request(dir: &Path, sources: &Path) -> BasemapRequest {
     let mut request = BasemapRequest::new(
@@ -41,6 +54,7 @@ fn reference(temp: &Path, sources: &Path) -> (Vec<u8>, Vec<u8>) {
 
 #[test]
 fn a_cancelled_compile_resumes_from_its_last_checkpoint() {
+    let _starting = no_process_starts();
     let temp = tempfile::tempdir().unwrap();
     let sources = temp.path().join("sources");
     synthetic_sources(&sources);
@@ -92,6 +106,7 @@ fn a_cancelled_compile_resumes_from_its_last_checkpoint() {
 
 #[test]
 fn a_checkpoint_for_another_request_is_discarded() {
+    let _starting = no_process_starts();
     let temp = tempfile::tempdir().unwrap();
     let sources = temp.path().join("sources");
     synthetic_sources(&sources);
@@ -129,6 +144,7 @@ fn a_checkpoint_for_another_request_is_discarded() {
 
 #[test]
 fn a_checkpoint_can_be_discarded() {
+    let _starting = no_process_starts();
     let temp = tempfile::tempdir().unwrap();
     let sources = temp.path().join("sources");
     synthetic_sources(&sources);
@@ -148,7 +164,15 @@ fn cli(args: &[OsString], abort_after: Option<&str>) -> std::process::Output {
     if let Some(checkpoint) = abort_after {
         command.env("OSM_TILE_COMPILER_TEST_ABORT_AFTER", checkpoint);
     }
-    command.output().unwrap()
+    let child = {
+        let _starting = STARTING.write().unwrap_or_else(|e| e.into_inner());
+        command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    child.wait_with_output().unwrap()
 }
 
 fn compile_args(inputs: &[PathBuf], output: &Path, sources: &Path, resume: bool) -> Vec<OsString> {
