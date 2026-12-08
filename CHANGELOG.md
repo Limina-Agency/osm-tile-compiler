@@ -63,6 +63,15 @@
   envelope (falling back to the commands of 0.6), or the Python wheel, hides
   or disables tools whose kind `capabilities` lacks, and never downloads
   programs. `qgis/build_plugin.py` builds the plugin zip.
+- The QGIS plugin packages for field teams: "Package for teams" writes one
+  folder with the basemap (OSM with the team's edits, the `sar` layer and
+  data layers), an overlay, terrain and contour tiles, an offline MapLibre
+  style pack with relief and layer styles, MBTiles copies with QML styles
+  for QGIS and QField, `manifest.json` and a README, and rebuilds only what
+  changed on a re-run. "DEM to terrain tiles", "Contours from DEM", "Merge
+  DEMs" and "Append layers to archive" run `dem`, `contours`,
+  `raster_mosaic` and `append_layers`, and the dock shows terrain tiles as an
+  elevation layer through QGIS's Terrarium and Terrain-RGB interpretations.
 - `data-tiles` tiles data layers (`--data`, `--data-layers`) into an archive
   of their own, without an OSM extract. It writes PMTiles or MBTiles, with
   MVT or MLT tiles, as an overlay for any basemap

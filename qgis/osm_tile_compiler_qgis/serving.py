@@ -8,7 +8,8 @@ import os
 import urllib.request
 
 from .backend import BackendError, UnsupportedKind
-from .layers import archive_tile_format, fetch_style, vector_tile_layer
+from .backend.pmtiles import archive_metadata
+from .layers import archive_tile_format, fetch_style, terrain_layer, vector_tile_layer
 
 #: Sharing with phones on the network is the point of "Share to phones";
 #: the dock says so while it is on.
@@ -130,6 +131,24 @@ class ServeManager:
             style = fetch_style(self._backend_getter(), archive)
         name = name or os.path.splitext(os.path.basename(str(archive)))[0]
         return vector_tile_layer(template, name, style, min_zoom=min_zoom, max_zoom=max_zoom)
+
+    def terrain_layer(self, archive, name=None):
+        """A raster layer of heights showing the raster-dem ``archive``
+        (from ``dem``) through the local server, with the XYZ provider's
+        Terrarium or Terrain-RGB interpretation, so QGIS treats it as
+        elevation; returns ``(layer, warnings)``."""
+        info = archive_metadata(archive) or {}
+        metadata = info.get("metadata") or {}
+        warnings = []
+        if info.get("tile_type") not in ("png", "webp"):
+            raise BackendError(f"{archive} holds {info.get('tile_type') or 'unknown'} tiles, not raster-dem tiles")
+        encoding = str(metadata.get("encoding") or "terrarium").lower()
+        if info.get("tile_type") == "webp":
+            warnings.append("WebP terrain tiles need a QGIS built with WebP support.")
+        template, min_zoom, max_zoom = self.tile_source(archive)
+        tile_size = int(metadata.get("tileSize") or 512)
+        name = name or os.path.splitext(os.path.basename(str(archive)))[0]
+        return terrain_layer(template, name, encoding, min_zoom, max_zoom, tile_size), warnings
 
     def stop_all(self):
         self.stop_share()

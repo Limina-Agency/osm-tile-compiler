@@ -220,6 +220,23 @@ class OsmTileCompilerDock(QgsDockWidget):
         self.show_button.clicked.connect(self.show_pmtiles)
         show.addRow(self.show_button)
         layout.addWidget(show_box)
+
+        team_box = QGroupBox("Field teams")
+        team = QFormLayout(team_box)
+        self.package_button = QPushButton("Package for teams…")
+        self.package_button.setToolTip(
+            "Basemap, overlay, terrain, styles and QGIS/QField copies in one folder for a team to take offline"
+        )
+        self.package_button.clicked.connect(self.open_package_dialog)
+        team.addRow(self.package_button)
+        self.terrain_archive = QgsFileWidget()
+        self.terrain_archive.setFilter("Terrain tiles (*.pmtiles *.mbtiles)")
+        team.addRow("Terrain tiles", self.terrain_archive)
+        self.terrain_button = QPushButton("Show terrain tiles")
+        self.terrain_button.setToolTip("Adds the raster-dem archive as an elevation layer (Terrarium or Terrain-RGB)")
+        self.terrain_button.clicked.connect(self.show_terrain)
+        team.addRow(self.terrain_button)
+        layout.addWidget(team_box)
         layout.addStretch(1)
 
         scroll = QScrollArea()
@@ -249,6 +266,16 @@ class OsmTileCompilerDock(QgsDockWidget):
         self.install_button.setVisible(False)
         self.share_button.setEnabled(backend.cli is not None)
         self.show_button.setEnabled(backend.cli is not None)
+        self.terrain_button.setEnabled(backend.cli is not None)
+        from ..processing_provider.package_algorithms import PackageForTeams
+
+        missing = [kind for kind in PackageForTeams.KINDS if not backend.supports(kind)]
+        self.package_button.setEnabled(not missing)
+        self.package_button.setToolTip(
+            f"The installed compiler does not offer {', '.join(missing)}; update it to package for teams"
+            if missing
+            else "Basemap, overlay, terrain, styles and QGIS/QField copies in one folder for a team to take offline"
+        )
         if backend.cli is None:
             self.share_url.setText("Sharing needs the osm-tile-compiler command line tool.")
         return backend
@@ -445,6 +472,49 @@ class OsmTileCompilerDock(QgsDockWidget):
         QgsProject.instance().addMapLayer(layer)
         for warning in warnings[:3]:
             self._message(warning)
+
+    # ------------------------------------------------------------------
+    # Field teams
+
+    def open_package_dialog(self):
+        """Opens "Package for teams" in the Processing dialog, with the
+        canvas extent as the area."""
+        if self._backend() is None:
+            return
+        import processing
+
+        parameters = {}
+        canvas = self.iface.mapCanvas() if self.iface is not None else None
+        if canvas is not None:
+            extent = canvas.extent()
+            crs = canvas.mapSettings().destinationCrs().authid()
+            parameters["EXTENT"] = (
+                f"{extent.xMinimum()},{extent.xMaximum()},{extent.yMinimum()},{extent.yMaximum()} [{crs}]"
+            )
+        processing.execAlgorithmDialog("osmtilecompiler:package_for_teams", parameters)
+
+    def show_terrain(self):
+        archive = self.terrain_archive.filePath().strip()
+        if not archive or not os.path.isfile(archive):
+            self._message("Choose a terrain archive (from DEM to terrain tiles)", Qgis.MessageLevel.Warning)
+            return None
+        if self._backend() is None:
+            return None
+        QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            layer, warnings = serving.manager().terrain_layer(archive)
+        except (BackendError, OSError, ValueError, KeyError) as error:
+            self._message(str(error), Qgis.MessageLevel.Critical)
+            return None
+        finally:
+            QGuiApplication.restoreOverrideCursor()
+        if not layer.isValid():
+            self._message(f"QGIS could not open the terrain of {archive}", Qgis.MessageLevel.Critical)
+            return None
+        QgsProject.instance().addMapLayer(layer)
+        for warning in warnings[:3]:
+            self._message(warning)
+        return layer
 
     def shutdown(self):
         if self.task is not None:

@@ -11,13 +11,18 @@ Environment:
   FAKE_OTC_ARCHIVE=FILE  copy this archive to a compile's output
 """
 
+import gzip
 import json
 import os
+import re
 import shutil
 import signal
+import sqlite3
+import struct
 import sys
 import threading
 import time
+import zlib
 
 ALL_KINDS = [
     "compile_basemap",
@@ -41,6 +46,11 @@ ALL_KINDS = [
     "compile_data_layers",
     "style",
     "tile_size_grid",
+    "osm_edits",
+    "append_layers",
+    "dem",
+    "contours",
+    "raster_mosaic",
 ]
 
 LEGACY = os.environ.get("FAKE_OTC_LEGACY") == "1"
@@ -113,8 +123,226 @@ def write_gpkg(path):
     source = None
 
 
+# ---------------------------------------------------------------- archives
+
+
+def _rotate(n, x, y, rx, ry):
+    if ry == 0:
+        if rx == 1:
+            x, y = n - 1 - x, n - 1 - y
+        x, y = y, x
+    return x, y
+
+
+def tile_id(z, x, y):
+    """The PMTiles (Hilbert) tile id of z/x/y."""
+    n = 1 << z
+    d = 0
+    s = n // 2
+    while s > 0:
+        rx = 1 if x & s else 0
+        ry = 1 if y & s else 0
+        d += s * s * ((3 * rx) ^ ry)
+        x, y = _rotate(n, x, y, rx, ry)
+        s //= 2
+    return ((1 << (2 * z)) - 1) // 3 + d
+
+
+def _varint(value):
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return bytes(out)
+
+
+def png(r, g, b, size=4):
+    raw = b"".join(b"\x00" + bytes([r, g, b]) * size for _ in range(size))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+#: A Terrarium tile of 1234 m: R*256 + G + B/256 - 32768.
+TERRARIUM_1234 = png(132, 210, 0)
+#: Monaco's tiles.
+TILES = [(0, 0, 0), (10, 533, 373), (12, 2132, 1493), (12, 2133, 1493)]
+
+
+def write_pmtiles(path, tile_type, metadata, tiles):
+    """A small PMTiles v3 archive: uncompressed directory and metadata;
+    ``tile_type`` 1 (mvt, gzip tiles) or 2 (png)."""
+    entries = sorted((tile_id(z, x, y), data) for z, x, y, data in tiles)
+    data_section = b"".join(data for _, data in entries)
+    directory = bytearray(_varint(len(entries)))
+    last = 0
+    for tid, _ in entries:
+        directory += _varint(tid - last)
+        last = tid
+    directory += b"".join(_varint(1) for _ in entries)
+    directory += b"".join(_varint(len(data)) for _, data in entries)
+    offset = 0
+    for _, data in entries:
+        directory += _varint(offset + 1)
+        offset += len(data)
+    meta = json.dumps(metadata).encode()
+    root_offset = 127
+    meta_offset = root_offset + len(directory)
+    data_offset = meta_offset + len(meta)
+    zooms = [z for z, _, _, _ in tiles]
+    header = struct.pack(
+        "<7sB11Q6B4iB2i",
+        b"PMTiles",
+        3,
+        root_offset,
+        len(directory),
+        meta_offset,
+        len(meta),
+        data_offset + len(data_section),
+        0,
+        data_offset,
+        len(data_section),
+        len(entries),
+        len(entries),
+        len(entries),
+        1,
+        1,
+        2 if tile_type == 1 else 1,
+        tile_type,
+        min(zooms),
+        max(zooms),
+        int(7.40 * 1e7),
+        int(43.72 * 1e7),
+        int(7.44 * 1e7),
+        int(43.75 * 1e7),
+        12,
+        int(7.42 * 1e7),
+        int(43.73 * 1e7),
+    )
+    with open(path, "wb") as file:
+        file.write(header + bytes(directory) + meta + data_section)
+
+
+def write_mbtiles(path, tile_format, metadata, tiles):
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        "CREATE TABLE metadata (name TEXT, value TEXT);"
+        "CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB);"
+    )
+    rows = {
+        "name": metadata.get("name", "fake"),
+        "format": tile_format,
+        "minzoom": "0",
+        "maxzoom": "12",
+        "bounds": "7.4,43.72,7.44,43.75",
+        "center": "7.42,43.73,12",
+    }
+    if metadata.get("vector_layers"):
+        rows["json"] = json.dumps({"vector_layers": metadata["vector_layers"]})
+    connection.executemany("INSERT INTO metadata VALUES (?, ?)", list(rows.items()))
+    connection.executemany(
+        "INSERT INTO tiles VALUES (?, ?, ?, ?)", [(z, x, (1 << z) - 1 - y, data) for z, x, y, data in tiles]
+    )
+    connection.commit()
+    connection.close()
+
+
+def tile_layers(kind, request):
+    names = [entry.get("layer") for entry in request.get("dataLayers") or []]
+    if kind in ("compile_basemap", "append_layers", "extract"):
+        names = ["water", "transportation"] + names
+    if kind == "contours":
+        names = [request.get("layer") or "contour"]
+    return [{"id": name, "fields": {}} for name in names]
+
+
+def write_archive(kind, request, output):
+    if kind == "dem":
+        metadata = {
+            "name": "terrain",
+            "format": "png",
+            "encoding": request.get("encoding") or "terrarium",
+            "tileSize": request.get("tileSize") or 512,
+            "type": "baselayer",
+        }
+        tiles = [(z, x, y, TERRARIUM_1234) for z, x, y in TILES]
+        tile_type, tile_format = 2, "png"
+    else:
+        metadata = {"name": request.get("name") or kind, "vector_layers": tile_layers(kind, request)}
+        tiles = [(z, x, y, gzip.compress(b"fake tile")) for z, x, y in TILES]
+        tile_type, tile_format = 1, "pbf"
+    if output.endswith(".mbtiles"):
+        write_mbtiles(output, tile_format, metadata, tiles)
+    else:
+        write_pmtiles(output, tile_type, metadata, tiles)
+
+
+def write_style(request):
+    """A style for the ``style`` job: QML, or MapLibre with a layer per
+    layer styles entry and the relief's sources."""
+    output = request["output"]
+    if request.get("format") == "qml":
+        with open(output, "w") as file:
+            file.write(QML)
+        return
+    style = maplibre_style(request.get("archive", ""))
+    if request.get("glyphs"):
+        style["glyphs"] = request["glyphs"]
+    if request.get("layerStyles"):
+        with open(request["layerStyles"], encoding="utf-8") as file:
+            for name in re.findall(r"^\s*-\s*id:\s*([A-Za-z0-9_]+)", file.read(), re.M):
+                style["layers"].append(
+                    {"id": f"{name}-line", "type": "line", "source": "openmaptiles", "source-layer": name}
+                )
+    relief = request.get("relief") or {}
+    if relief.get("demUrl"):
+        style["sources"]["terrain"] = {"type": "raster-dem", "url": relief["demUrl"], "encoding": relief["encoding"]}
+    if relief.get("contoursUrl"):
+        style["sources"]["contours"] = {"type": "vector", "url": relief["contoursUrl"]}
+    with open(output, "w") as file:
+        json.dump(style, file)
+
+
+def write_tif(path):
+    try:
+        from osgeo import gdal, osr
+    except ImportError:
+        with open(path, "wb") as file:
+            file.write(b"not a tif")
+        return
+    dataset = gdal.GetDriverByName("GTiff").Create(path, 4, 4, 1, gdal.GDT_Float32)
+    dataset.SetGeoTransform((823000.0, 30.0, 0, 2440000.0, 0, -30.0))
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(3857)
+    dataset.SetProjection(srs.ExportToWkt())
+    dataset.GetRasterBand(1).Fill(1234.0)
+    dataset = None
+
+
 def write_output(kind, request):
     output = request.get("output")
+    if kind == "style":
+        if output:
+            write_style(request)
+        return
+    if kind == "osm_edits":
+        if request.get("dryRun"):
+            return
+        for key in ("output", "changeOutput", "uploadChangeOutput"):
+            if request.get(key):
+                with open(request[key], "wb") as file:
+                    file.write(b"fake " + key.encode())
+        return
+    if kind == "raster_mosaic":
+        write_tif(output)
+        return
     if kind == "write_style_pack":
         os.makedirs(request["directory"])
         with open(os.path.join(request["directory"], "style.json"), "w") as file:
@@ -137,6 +365,14 @@ def write_output(kind, request):
             json.dump(SQUARE, file)
     elif os.environ.get("FAKE_OTC_ARCHIVE") and kind in ("compile_basemap", "compile_data_layers", "extract"):
         shutil.copyfile(os.environ["FAKE_OTC_ARCHIVE"], output)
+    elif output.endswith((".pmtiles", ".mbtiles")) and kind in (
+        "compile_basemap",
+        "compile_data_layers",
+        "append_layers",
+        "dem",
+        "contours",
+    ):
+        write_archive(kind, request, output)
     else:
         with open(output, "wb") as file:
             file.write(b"fake " + kind.encode())
@@ -152,6 +388,18 @@ def result_for(kind, request):
         result.update({"path": os.path.join(request["directory"], "fake.osm.pbf"), "bytes": 3, "downloaded": True})
     elif kind in ("inspect", "verify"):
         result.update({"tile_type": "mvt", "problem_count": 0, "problems": []})
+    elif kind == "osm_edits":
+        result.update(
+            {
+                "created": {"nodes": 2, "ways": 1, "relations": 0},
+                "modified": {"nodes": 0, "ways": 3, "relations": 0},
+                "deleted": {"nodes": 0, "ways": 1, "relations": 0},
+                "skipped": [],
+                "conflicts": [],
+                "changeOutput": request.get("changeOutput"),
+                "uploadChangeOutput": request.get("uploadChangeOutput"),
+            }
+        )
     if request.get("output"):
         result["output"] = request["output"]
     return result
@@ -256,6 +504,16 @@ def serve(args):
     host = option(args, "--host") or "127.0.0.1"
     port = int(option(args, "--port") or 8080)
     names = [os.path.splitext(os.path.basename(path))[0] for path in archives]
+    extensions = {}
+    for name, path in zip(names, archives):
+        try:
+            with open(path, "rb") as file:
+                header = file.read(127)
+            extensions[name] = (
+                "png" if len(header) == 127 and header.startswith(b"PMTiles") and header[99] == 2 else "mvt"
+            )
+        except OSError:
+            extensions[name] = "mvt"
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -268,7 +526,7 @@ def serve(args):
                     body = json.dumps(
                         {
                             "tilejson": "3.0.0",
-                            "tiles": [f"{shown}/tiles/{name}/{{z}}/{{x}}/{{y}}.mvt"],
+                            "tiles": [f"{shown}/tiles/{name}/{{z}}/{{x}}/{{y}}.{extensions[name]}"],
                             "minzoom": 0,
                             "maxzoom": 14,
                         }
@@ -277,6 +535,14 @@ def serve(args):
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
                     self.wfile.write(body)
+                    return
+                if self.path.startswith(f"/tiles/{name}/") and self.path.endswith(".png"):
+                    tile = png(132, 210, 0, size=256)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(tile)))
+                    self.end_headers()
+                    self.wfile.write(tile)
                     return
             self.send_response(204)
             self.end_headers()
