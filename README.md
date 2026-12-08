@@ -362,6 +362,15 @@ OSM extract, as an overlay for any basemap:
 osm-tile-compiler data-tiles --data "districts=bezirke.json,zoom=8-14" --output districts.pmtiles
 ```
 
+`append-layers` adds layers to an archive that is already compiled, for
+someone who has the `.pmtiles` but not the extract, as Tippecanoe's
+`tile-join` does. The tiles the new features reach take a new layer, tiled
+as `data-tiles` tiles it; every other tile is copied byte for byte:
+
+```sh
+osm-tile-compiler append-layers berlin.pmtiles --data "teams=sectors.gpkg" --output berlin-teams.pmtiles
+```
+
 ### Without the supplemental datasets
 
 `--omit-sources water_polygons,natural_earth,lake_centerlines` (or `all`)
@@ -428,8 +437,12 @@ drinking water, emergency points (mountain rescue, access points with their
 numbers, phones, defibrillators), helicopter landing sites, hazards (power
 lines, cliffs, caves, mine shafts) and trails graded by `sac_scale`, at zooms
 10 to 14 with no label grid dropping any. The OpenMapTiles layers are the
-same with or without it, and the metadata says `"sar_schema": 1`. `style
---sar` draws it above the basemap. Its schema is in [docs/sar.md](docs/sar.md).
+same with or without it, and the metadata says `"sar_schema": 2`. Version 2
+adds the `status` class: roads, paths and bridges a field team marked with
+`field:status` (`open`, `closed`, `blocked`, `flooded`, `damaged`,
+`destroyed`), with when, who and a note, and `obstacle=*`. `style --sar`
+draws it above the basemap, status lines coloured by status. Its schema is
+in [docs/sar.md](docs/sar.md).
 
 ## Offline search
 

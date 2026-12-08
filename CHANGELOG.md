@@ -80,6 +80,31 @@
 - `tile-sizes` writes a GeoJSON grid of an archive's tiles, with each tile's
   bytes and each layer's features and bytes, for a GIS. From Rust, use
   `run_tile_size_grid`.
+- `append-layers ARCHIVE --data ... --output OUT` adds data layers to an
+  archive that is already compiled, without the extract, as Tippecanoe's
+  `tile-join` does: PMTiles or MBTiles of MVT or MLT tiles. The layers are
+  tiled as `data-tiles` tiles them and added to the tiles they reach, whose
+  own layers keep their bytes; tiles the archive lacks are created and the
+  others are copied byte for byte. A layer name the archive has is refused
+  unless the layer says `merge`. The metadata lists the new layers, their
+  files and credits, and bounds grow to hold them
+  ([docs/data-layers.md](docs/data-layers.md)). From Rust, use
+  `run_append_layers` with an `AppendLayersRequest`.
+
+### Changed
+
+- The `sar` layer's schema is at version 2 (`"sar_schema": 2`,
+  `SAR_SCHEMA_VERSION`). It adds the class `status`: ways with `highway=*`
+  or `bridge=*` that a field team marked with `field:status` (`open`,
+  `closed`, `blocked`, `flooded`, `damaged`, `destroyed`) as lines from zoom
+  10, nodes with one as points from zoom 12, each with `checked`, `note` and
+  `team` from `field:checked`, `field:note` and `field:team`, and `highway`,
+  `bridge` and `name`; and anything with `obstacle=*` as subclass
+  `obstacle`. Every status feature is kept. `style --sar` and `style
+  --format qml --sar` draw status lines above the roads, coloured by status
+  and dashed where closed or blocked, and status points as labelled
+  circles. The OpenMapTiles layers and the other `sar` classes are
+  unchanged ([docs/sar.md](docs/sar.md)).
 
 ## 0.6.0 (2026-12-02)
 
