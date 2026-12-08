@@ -92,6 +92,14 @@ fn outwards(e: [f64; 4]) -> [f32; 4] {
 /// An R-tree cell: a 64-bit ID and four 32-bit floats.
 const CELL_BYTES: usize = 24;
 
+/// An R-tree entry or cell: an ID (a feature's, or a child node's number)
+/// and `[min_x, max_x, min_y, max_y]`.
+type Cell = (i64, [f32; 4]);
+
+/// A node to write: its number, its depth field, its cells and its parent's
+/// number (none for the root).
+type PackedNode = (i64, u16, Vec<Cell>, Option<i64>);
+
 /// A packed R-tree over entries in order: full nodes of consecutive
 /// entries, then of consecutive nodes, up to one root.
 struct PackedRtree<'a> {
@@ -153,7 +161,7 @@ impl<'a> PackedRtree<'a> {
 
     /// Every node: its number, its depth field (the tree's depth in the
     /// root, else 0), its cells and its parent's number.
-    fn nodes(&self) -> impl Iterator<Item = (i64, u16, Vec<(i64, [f32; 4])>, Option<i64>)> + '_ {
+    fn nodes(&self) -> impl Iterator<Item = PackedNode> + '_ {
         let first = self.first_numbers();
         let top = self.levels.len() - 1;
         (0..self.levels.len()).rev().flat_map(move |level| {

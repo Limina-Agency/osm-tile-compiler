@@ -694,7 +694,7 @@ fn route_geometry(
             }
         }
     }
-    (!lines.is_empty()).then(|| Geometry::MultiLineString(MultiLineString(lines)))
+    (!lines.is_empty()).then_some(Geometry::MultiLineString(MultiLineString(lines)))
 }
 
 /// Pass 2's sink: keeps the member ways' nodes and writes the ways the
