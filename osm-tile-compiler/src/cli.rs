@@ -73,7 +73,7 @@ enum Command {
         json: bool,
     },
     SchemaLayers(osm_tile_compiler::TileSchema),
-    Style(StyleArgs),
+    Style(Box<StyleArgs>),
     Inspect {
         archive: PathBuf,
         json: bool,
@@ -161,7 +161,7 @@ pub fn main(args: Vec<OsString>) -> i32 {
             }
             Ok(())
         }
-        Command::Style(args) => style(args),
+        Command::Style(args) => style(*args),
         Command::Inspect { archive, json } => inspect(&archive, json),
         Command::DataInfo { spec, json } => data_layers::info(&spec, json),
         Command::DataTiles(args) => data_tiles::run(*args),

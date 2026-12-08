@@ -205,7 +205,7 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
     if relief.contours_url.is_none() && relief.contour_layer != "contour" {
         return Err("--contour-layer needs --contours".into());
     }
-    Ok(Command::Style(StyleArgs {
+    Ok(Command::Style(Box::new(StyleArgs {
         archive: archive.ok_or("style needs an archive URL")?,
         glyphs,
         sprite,
@@ -223,7 +223,7 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
         schema_file,
         layer_styles,
         layer_styles_archive,
-    }))
+    })))
 }
 
 /// Fetches every dataset into `directory`, reporting each on `status`.
