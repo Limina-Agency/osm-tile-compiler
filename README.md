@@ -471,6 +471,20 @@ Objects that intersect the area are kept whole. From Rust,
 `run_osm_layers` and `run_osm_tag_census`. Filters, layers and attributes
 are in [docs/osm-layers.md](docs/osm-layers.md).
 
+## Features for GIS tools
+
+`compile --features <DIR>` also writes every feature the compile renders as
+GeoParquet, one file per layer, whole and with the zooms it shows at, for
+GeoPandas, DuckDB, QGIS or BigQuery. `features <ARCHIVE> --output <DIR>`
+does the same for the tiles of any archive at one zoom, cut at the tile
+edges so the pieces meet without overlapping. See
+[docs/features.md](docs/features.md).
+
+```sh
+osm-tile-compiler compile monaco.osm.pbf --output monaco.pmtiles --sources omt-sources --features monaco-features
+duckdb -c "SELECT class, count(*) FROM 'monaco-features/poi.parquet' GROUP BY ALL"
+```
+
 ## Checking archives
 
 ```sh
@@ -763,12 +777,15 @@ formats the compiler writes, and how their versions change.
 ### From Python
 
 [`osm-tile-compiler-python`](osm-tile-compiler-python/README.md) wraps
-`compile`, `extract`, `update`, `diff`, `apply`, `inspect` and `verify` for
-Python 3.10 and later as abi3 wheels built with maturin, with progress
-callbacks, a `CancelToken` and Ctrl-C cancelling. It is not on PyPI yet:
-each GitHub release carries the wheels for Linux (manylinux, x86_64 and
-arm64), macOS (arm64 and x86_64) and Windows (x86_64), and
-`scripts/check-python.sh` builds and tests one locally.
+`compile`, `extract`, `update`, `diff`, `apply`, `inspect`, `verify`, the
+downloads, search, building levels, styles, Martin config and the tile
+server for Python 3.10 and later as abi3 wheels built with maturin, with
+progress callbacks, a `CancelToken` and Ctrl-C cancelling. Archives read
+into GeoPandas, PyArrow, Polars and DuckDB as Arrow tables
+(`read_features`), and GeoDataFrames and Arrow tables can be data layers.
+It is not on PyPI yet: each GitHub release carries the wheels for Linux
+(manylinux, x86_64 and arm64), macOS (arm64 and x86_64) and Windows
+(x86_64), and `scripts/check-python.sh` builds and tests one locally.
 
 ```python
 import osm_tile_compiler as otc

@@ -1,5 +1,6 @@
-//! Little-endian ISO WKB (2D), and the envelope GeoPackage blobs carry.
-use geo_types::{Coord, Geometry, LineString, Polygon};
+//! The geometry facts GeoPackage blobs and GeoJSON need beside the WKB:
+//! type names, envelopes and emptiness.
+use geo_types::Geometry;
 
 pub(super) fn type_name(geometry: &Geometry<f64>) -> &'static str {
     match geometry {
@@ -34,91 +35,6 @@ pub(super) fn is_empty(geometry: &Geometry<f64>) -> bool {
     }
 }
 
-pub(super) fn write(geometry: &Geometry<f64>, out: &mut Vec<u8>) {
-    match geometry {
-        Geometry::Point(point) => {
-            header(out, 1);
-            coord(out, point.0);
-        }
-        Geometry::Line(line) => {
-            header(out, 2);
-            count(out, 2);
-            coord(out, line.start);
-            coord(out, line.end);
-        }
-        Geometry::LineString(line) => {
-            header(out, 2);
-            line_string(out, line);
-        }
-        Geometry::Polygon(polygon) => {
-            header(out, 3);
-            rings(out, polygon);
-        }
-        Geometry::Rect(rect) => write(&Geometry::Polygon(rect.to_polygon()), out),
-        Geometry::Triangle(triangle) => write(&Geometry::Polygon(triangle.to_polygon()), out),
-        Geometry::MultiPoint(multi) => {
-            header(out, 4);
-            count(out, multi.0.len());
-            for point in &multi.0 {
-                header(out, 1);
-                coord(out, point.0);
-            }
-        }
-        Geometry::MultiLineString(multi) => {
-            header(out, 5);
-            count(out, multi.0.len());
-            for line in &multi.0 {
-                header(out, 2);
-                line_string(out, line);
-            }
-        }
-        Geometry::MultiPolygon(multi) => {
-            header(out, 6);
-            count(out, multi.0.len());
-            for polygon in &multi.0 {
-                header(out, 3);
-                rings(out, polygon);
-            }
-        }
-        Geometry::GeometryCollection(collection) => {
-            header(out, 7);
-            count(out, collection.0.len());
-            for geometry in &collection.0 {
-                write(geometry, out);
-            }
-        }
-    }
-}
-
-fn header(out: &mut Vec<u8>, kind: u32) {
-    out.push(1);
-    out.extend_from_slice(&kind.to_le_bytes());
-}
-
-fn count(out: &mut Vec<u8>, n: usize) {
-    out.extend_from_slice(&(n as u32).to_le_bytes());
-}
-
-fn coord(out: &mut Vec<u8>, c: Coord<f64>) {
-    out.extend_from_slice(&c.x.to_le_bytes());
-    out.extend_from_slice(&c.y.to_le_bytes());
-}
-
-fn line_string(out: &mut Vec<u8>, line: &LineString<f64>) {
-    count(out, line.0.len());
-    for c in &line.0 {
-        coord(out, *c);
-    }
-}
-
-fn rings(out: &mut Vec<u8>, polygon: &Polygon<f64>) {
-    if polygon.exterior().0.is_empty() {
-        count(out, 0);
-        return;
-    }
-    count(out, 1 + polygon.interiors().len());
-    line_string(out, polygon.exterior());
-    for ring in polygon.interiors() {
-        line_string(out, ring);
-    }
-}
+/// The WKB itself is the feature export's, so GeoPackage, GeoParquet and
+/// GeoArrow hold the same bytes.
+pub(super) use crate::features::wkb::write_wkb as write;

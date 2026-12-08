@@ -78,6 +78,7 @@ def compile(
     sort_memory: int | None = None,
     schema: str | None = None,
     data_layers: Sequence[Mapping[str, Any]] | None = None,
+    features: _Path | None = None,
     progress: Callable[[Progress], object] | None = None,
     cancel: _Cancel = None,
 ) -> _Report: ...
@@ -109,3 +110,131 @@ def apply(base: _Path, delta: _Path, output: _Path) -> _Report: ...
 def read_delta_manifest(path: _Path) -> _Report: ...
 def inspect(path: _Path) -> _Report: ...
 def verify(path: _Path) -> _Report: ...
+def fetch_sources(
+    directory: _Path,
+    *,
+    datasets: Sequence[str] | None = None,
+    mode: Literal["verify", "only_missing"] = "verify",
+    progress: Callable[[Progress], object] | None = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def fetch_extract(
+    directory: _Path,
+    area: str,
+    *,
+    index_url: str | None = None,
+    progress: Callable[[Progress], object] | None = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def write_search_index(
+    archive: _Path,
+    output: _Path | None = None,
+    *,
+    threads: int | None = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def write_building_levels(
+    archive: _Path,
+    output: _Path | None = None,
+    *,
+    threads: int | None = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def read_features(
+    archive: _Path,
+    *,
+    zoom: int | None = None,
+    layers: Sequence[str] | None = None,
+    bounds: _Bounds | None = None,
+    clip: bool = True,
+    threads: int | None = None,
+    cancel: _Cancel = None,
+) -> Features: ...
+def write_archive_features(
+    archive: _Path,
+    output: _Path,
+    *,
+    zoom: int | None = None,
+    layers: Sequence[str] | None = None,
+    bounds: _Bounds | None = None,
+    clip: bool = True,
+    threads: int | None = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def style(
+    archive_url: str,
+    *,
+    glyphs: str | None = None,
+    sprite: str | None = None,
+    sar: bool = False,
+    tile_format: Literal["mvt", "mlt"] = "mvt",
+) -> str: ...
+def write_style_pack(
+    directory: _Path,
+    archive_url: str,
+    *,
+    archive_file: _Path | None = None,
+    languages: Sequence[str] | None = None,
+    glyphs: str | None = None,
+    sprite: str | None = None,
+    base_url: str | None = None,
+    sar: bool = False,
+    tile_format: Literal["mvt", "mlt"] = "mvt",
+    progress: Callable[[Progress], object] | None = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def write_martin_config(
+    inputs: Sequence[_Path],
+    output: _Path,
+    *,
+    fonts: _Path | None = None,
+    sprites: _Path | None = None,
+) -> _Report: ...
+
+class SearchIndex:
+    def __init__(self, path: _Path) -> None: ...
+    def search(
+        self,
+        text: str,
+        *,
+        near: tuple[float, float] | None = None,
+        within: _Bounds | None = None,
+        layers: Sequence[str] | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]: ...
+    @property
+    def path(self) -> PathLike[str]: ...
+    @property
+    def metadata(self) -> dict[str, Any]: ...
+    def __len__(self) -> int: ...
+
+class TileServer:
+    def __init__(
+        self,
+        archives: Sequence[_Path],
+        *,
+        address: str = "127.0.0.1:0",
+        style_pack: _Path | None = None,
+    ) -> None: ...
+    @property
+    def url(self) -> str: ...
+    @property
+    def archives(self) -> list[dict[str, Any]]: ...
+    @property
+    def running(self) -> bool: ...
+    def start(self) -> None: ...
+    def stop(self) -> None: ...
+    def __enter__(self) -> TileServer: ...
+    def __exit__(self, *args: object) -> bool: ...
+
+class Features:
+    @property
+    def zoom(self) -> int: ...
+    @property
+    def tiles(self) -> int: ...
+    @property
+    def columns(self) -> list[str]: ...
+    def __len__(self) -> int: ...
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object: ...
+    def to_geopandas(self) -> Any: ...
+    def to_pyarrow(self) -> Any: ...

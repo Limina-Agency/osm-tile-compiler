@@ -26,7 +26,7 @@ mod geojson_reader;
 mod geoparquet;
 mod gpkg;
 mod shp;
-mod wkb;
+pub(crate) mod wkb;
 
 use crate::{CompileBounds, CompileError, LayerName};
 use geo_types::Geometry;
