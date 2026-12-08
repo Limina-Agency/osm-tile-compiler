@@ -235,7 +235,9 @@ osm-tile-compiler style berlin.mbtiles --format qml --output berlin.qml
 ```
 
 See [docs/qgis.md](docs/qgis.md) for the steps, and for what QGIS's import
-of the MapLibre style leaves out.
+of the MapLibre style leaves out. `--layer-styles teams.yml` adds styles for
+data layers and overlays, written as [style blocks](docs/styles.md), to
+either format.
 
 ### Shell completions
 
@@ -330,7 +332,11 @@ Planetiler's custom map YAML: which layers, which OSM tags go into them,
 which attributes and from which zoom. A schema written for Planetiler's
 `generate-custom` compiles as it is, within the subset
 [docs/schemas.md](docs/schemas.md) lists, and `schema verify my-map.yml`
-runs the examples it carries. Shortbread is Planetiler 0.10.2's own
+runs the examples it carries. Besides OSM, a schema can read your own
+GeoJSON, GeoPackage, Shapefile, FlatGeobuf, GeoParquet or CSV files through
+the same feature rules, and a layer can say how it is drawn (`style`, see
+[docs/styles.md](docs/styles.md)), which `style --schema-file` turns into
+MapLibre layers or a QGIS style. Shortbread is Planetiler 0.10.2's own
 `shortbread.yml`; on Berlin the archive has the same features and geometry
 as Planetiler's in all 26 layers. Schemas are data, not scripts, so they are
 as safe to load on a phone as any other input.

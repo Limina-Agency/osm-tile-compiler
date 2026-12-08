@@ -91,7 +91,10 @@ Data layers work with any schema ([schemas.md](schemas.md)). With Shortbread
 or a YAML schema, "the profile's layers" are that schema's: a data layer named
 like one of them adds to it, and OpenMapTiles' post-processing (point density
 and geometry merging) applies to no layer, data layers included. The
-attribution is the schema's, followed by each data layer's.
+attribution is the schema's, followed by each data layer's. A YAML schema
+can also read the same files as sources of its own, through its feature
+rules ([schemas.md](schemas.md#file-sources)). `style --layer-styles`
+draws data layers with [style blocks](styles.md).
 
 The archive's metadata lists each data layer in `vector_layers` with its
 fields, as it lists the profile's, and under `data_layers` with the file

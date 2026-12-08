@@ -4,6 +4,24 @@
 
 ### New
 
+- Schemas read files of your own: `sources` of type `geojson`,
+  `geopackage` (every table, or one with `table`), `shapefile`,
+  `flatgeobuf`, `geoparquet` and `csv` read their `local_path` (relative to
+  the schema) with the data layer readers, and their features go through
+  the feature rules as OSM elements do, with their attributes as tags and
+  the GeoPackage table as `feature.source_layer`. A file that cannot be read
+  fails the compile before the OSM extract is read (`docs/schemas.md`).
+- Style blocks (`docs/styles.md`): a schema layer's `style` key, or a layer
+  styles file, says how a tile layer is drawn (fill, line, circle and label,
+  with colours by category or range, attribute filters and zooms). `style
+  --schema-file FILE` and `--layer-styles FILE` (the style job's
+  `customSchema` and `layerStyles`) draw them after the basemap in the
+  MapLibre style and the QML, or alone for an archive without the basemap's
+  layers; `--layer-styles-archive` (`layerStylesArchive`) puts an overlay
+  archive's layers on a source of their own. The style report adds
+  `basemap` and `blockStyles`. A schema with `style` keys or non-Planetiler
+  sources no longer runs in Planetiler.
+
 - The worker (`osm-tile-compiler [--parent-stdin] --request req.json`) runs
   every job kind of the C ABI: a request file holding the C ABI's envelope
   `{"abiVersion": 1, "kind": "...", "request": {...}}` runs that kind, with
@@ -113,6 +131,9 @@
 
 ### Fixed
 
+- `compile` with a configured schema asks only for the supplemental datasets
+  it reads: a schema without the water polygons no longer needs
+  `--omit-sources` beside a `--sources` directory missing the others.
 - `--area` finds a Geofabrik extract that covers several countries by any of
   its ISO codes: the index joins them with a comma (`"PS,IL"`).
 
