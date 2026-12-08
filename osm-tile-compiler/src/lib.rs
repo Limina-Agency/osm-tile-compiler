@@ -88,6 +88,7 @@ mod compile_bounds;
 mod control;
 mod coordinate_groups;
 mod data_sources;
+mod data_tiles;
 mod extracts;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
@@ -128,6 +129,9 @@ pub use control::{CompileError, CompileProgress, CompileStage};
 pub use data_sources::{
     CsvColumns, DataFormat, DataInput, DataLayer, DataLayerReport, DataReadReport, PropertyValue,
     SourceFeature,
+};
+pub use data_tiles::{
+    CompileDataLayersReport, CompileDataLayersRequest, run_compile_data_layers,
 };
 pub use extracts::{
     Extract, ExtractEvent, GEOFABRIK_INDEX_URL, fetch_extract, fetch_extract_from, find_extract,
