@@ -145,7 +145,7 @@ fn blob_data(payload: &[u8]) -> Result<Vec<u8>, String> {
             (2, VARINT) => raw_size = reader.varint()? as usize,
             (3, LEN) => data = Some((3, reader.bytes()?)),
             (7, LEN) => data = Some((7, reader.bytes()?)),
-            (4 | 5 | 6, LEN) => return Err("blobs compressed with LZMA or LZ4 are not read".into()),
+            (4..=6, LEN) => return Err("blobs compressed with LZMA or LZ4 are not read".into()),
             _ => reader.skip(wire)?,
         }
     }

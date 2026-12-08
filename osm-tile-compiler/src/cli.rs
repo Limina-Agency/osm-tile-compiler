@@ -170,7 +170,7 @@ pub fn main(args: Vec<OsString>) -> i32 {
         Command::Serve(args) => serve::run(args),
         Command::MartinConfig(args) => martin::run(args),
         Command::OsmLayers(args) => osm_layers::osm_layers(args),
-        Command::OsmEdits(args) => osm_edits::osm_edits(args),
+        Command::OsmEdits(args) => osm_edits::osm_edits(*args),
         Command::OsmTags(args) => osm_layers::osm_tags(args),
         #[cfg(feature = "raster")]
         Command::Dem(args) => raster::dem(*args),

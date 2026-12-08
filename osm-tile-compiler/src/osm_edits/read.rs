@@ -208,7 +208,6 @@ fn read_layer(
         .prepare(&format!("SELECT * FROM {} LIMIT 0", quote(table)))
         .map_err(sql)?
         .column_names()
-        .into_iter()
         .map(String::from)
         .collect();
     let find = |name: &str| names.iter().position(|n| n.eq_ignore_ascii_case(name));

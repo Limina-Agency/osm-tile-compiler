@@ -86,7 +86,7 @@ fn counts(report: &OsmEditsReport) -> String {
     .join("; ")
 }
 
-pub(super) fn osm_edits(args: Box<OsmEditsArgs>) -> Result<(), String> {
+pub(super) fn osm_edits(args: OsmEditsArgs) -> Result<(), String> {
     let mut status = Status::new();
     let request = args.request;
     status.line(&format!(

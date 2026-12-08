@@ -283,11 +283,14 @@ fn edit_b(path: &Path, p: &Picked) {
     .unwrap();
 }
 
+type TagMap = BTreeMap<String, String>;
+
 #[derive(Debug, Default)]
 struct Pbf {
-    nodes: HashMap<i64, ((f64, f64), BTreeMap<String, String>)>,
-    ways: HashMap<i64, (Vec<i64>, BTreeMap<String, String>)>,
-    relations: HashMap<i64, BTreeMap<String, String>>,
+    /// Position (lon, lat) and tags.
+    nodes: HashMap<i64, ((f64, f64), TagMap)>,
+    ways: HashMap<i64, (Vec<i64>, TagMap)>,
+    relations: HashMap<i64, TagMap>,
 }
 
 fn read_pbf(path: &Path) -> Pbf {
@@ -419,10 +422,11 @@ fn edits_apply_to_the_extract_and_its_compile() {
         ("way", p.conflict)
     );
     assert_eq!(conflict.files, [s.a.clone(), s.b.clone()]);
-    // A point, the path, the hut and the new vertices; two ways.
+    // The path and the hut.
     assert_eq!(report.created.ways, 2, "{json:#}");
     assert_eq!(report.created.relations, 0);
-    assert!(report.created.nodes >= 1 + 3 + 4 + 1, "{json:#}");
+    // A point, the path's three vertices, the hut's four and the inserted one.
+    assert!(report.created.nodes >= 9, "{json:#}");
     assert_eq!(report.deleted.ways, 1, "{json:#}");
     assert!(report.deleted.nodes >= 1, "{json:#}");
     assert_eq!(report.modified.relations, 1, "{json:#}");

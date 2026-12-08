@@ -331,16 +331,15 @@ fn source_warnings(request: &OsmEditsRequest, files: &[read::EditsFile]) -> Vec<
     warnings
 }
 
+/// An object two files change differently, and the files that change it.
+type Conflict = (OsmType, i64, Vec<usize>);
+
 /// Settles each file's units against one another, then the files':
 /// within a file, a unit that disagrees with an earlier one about an
 /// object is skipped; across files, every unit that touches an object two
 /// files change differently is dropped, and the object listed as a
 /// conflict.
-fn settle(
-    units: Vec<Unit>,
-    files: usize,
-    issues: &mut Vec<Issue>,
-) -> (Vec<Unit>, Vec<(OsmType, i64, Vec<usize>)>) {
+fn settle(units: Vec<Unit>, files: usize, issues: &mut Vec<Issue>) -> (Vec<Unit>, Vec<Conflict>) {
     let mut kept = Vec::with_capacity(units.len());
     let mut per_file: Vec<BTreeMap<(OsmType, i64), diff::Edit>> = vec![BTreeMap::new(); files];
     for unit in units {
