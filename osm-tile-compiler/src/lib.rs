@@ -112,6 +112,7 @@ mod tile_list;
 mod tile_slicer;
 mod tile_stats;
 mod updates;
+pub mod vector_out;
 
 pub use basemap::{
     BasemapOutput, BasemapRequest, MANIFEST_FORMAT, MANIFEST_VERSION, SourcesPolicy,
