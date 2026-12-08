@@ -73,7 +73,8 @@
 //! PBF that match tag filters as GeoPackage or GeoJSON layers
 //! ([`run_osm_layers`], with the writer in [`vector_out`]) and counts its
 //! tags ([`run_osm_tag_census`]). It also tiles data layers without an OSM
-//! extract ([`run_compile_data_layers`]), writes a QGIS style or the
+//! extract ([`run_compile_data_layers`]) or adds them to an archive that is
+//! already compiled ([`run_append_layers`]), writes a QGIS style or the
 //! MapLibre one to a file ([`run_style`]) and a GeoJSON grid of an
 //! archive's tile sizes ([`run_tile_size_grid`]). [`jobs`] runs each of
 //! these from a JSON request, for the C ABI and the binary's worker.
@@ -89,6 +90,7 @@ pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
         .unwrap_or("no message")
 }
 
+mod append_layers;
 pub mod archive;
 mod basemap;
 mod building_levels;
@@ -130,6 +132,9 @@ mod tile_stats;
 mod updates;
 pub mod vector_out;
 
+pub use append_layers::{
+    AppendDataLayer, AppendLayersReport, AppendLayersRequest, run_append_layers,
+};
 pub use basemap::{
     BasemapOutput, BasemapRequest, MANIFEST_FORMAT, MANIFEST_VERSION, SourcesPolicy,
     checkpoint_directory, compile_basemap, discard_checkpoint, pbf_bounds,

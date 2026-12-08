@@ -173,24 +173,40 @@ pub struct CompileDataLayersReport {
 }
 
 /// One feature read, ready to tile.
-struct Item {
+pub(crate) struct Item {
     /// Its tile layer, an index into the declared layers.
-    layer: usize,
-    id: u64,
-    geometry: Geometry<f64>,
-    attributes: Vec<(String, serde_json::Value)>,
-    min_zoom: u8,
-    max_zoom: u8,
+    pub layer: usize,
+    pub id: u64,
+    pub geometry: Geometry<f64>,
+    pub attributes: Vec<(String, serde_json::Value)>,
+    pub min_zoom: u8,
+    pub max_zoom: u8,
 }
 
 /// A tile layer of the archive and what its features hold.
 #[derive(Default)]
-struct LayerInfo {
-    name: String,
-    min_zoom: u8,
-    max_zoom: u8,
+pub(crate) struct LayerInfo {
+    pub name: String,
+    pub min_zoom: u8,
+    pub max_zoom: u8,
     /// Attribute names and their types, as the metadata lists them.
-    fields: BTreeMap<String, &'static str>,
+    pub fields: BTreeMap<String, &'static str>,
+}
+
+/// A piece of a feature in one tile: (tile id, index of its [`Item`],
+/// geometry).
+pub(crate) type Piece = (u64, usize, TileGeometry);
+
+/// What [`read_data_layers`] read: the tile layers in the order the
+/// request first names them, every feature, and what each data layer read.
+pub(crate) struct ReadData {
+    pub layers: Vec<LayerInfo>,
+    pub items: Vec<Item>,
+    pub reports: Vec<DataLayerReport>,
+    /// West, south, east, north of every feature read.
+    pub extent: Option<[f64; 4]>,
+    /// Data layers with no features.
+    pub warnings: Vec<String>,
 }
 
 const STAGE_READ: &str = "read_data_layers";
@@ -210,11 +226,130 @@ pub fn run_compile_data_layers(
     request.validate()?;
     let zoom = request.zoom()?;
     let bounds = request.bounds.map(CompileBounds::normalized);
-    let mut warnings = Vec::new();
+    let ReadData {
+        layers,
+        items,
+        reports,
+        extent,
+        mut warnings,
+    } = read_data_layers(&request.data_layers, zoom, bounds, progress, cancelled)?;
+    if items.is_empty() {
+        return Err(CompileError::InvalidRequest(format!(
+            "the data layers have no features{} to tile",
+            if bounds.is_some() {
+                " within the bounds"
+            } else {
+                ""
+            }
+        )));
+    }
+    let declared_bounds = match bounds {
+        Some(b) => b,
+        None => extent_bounds(extent.expect("features were read")),
+    };
+    let center = ArchiveCenter::new(
+        declared_bounds.center_longitude(),
+        declared_bounds.center_latitude(),
+        declared_bounds.fit_zoom().clamp(zoom.min(), zoom.max()),
+    );
+    let metadata = metadata(request, &layers, &reports, zoom).to_string();
+    let format = OutputFormat::from_path(&request.output);
+    let spec = ArchiveSpec {
+        bounds: &declared_bounds,
+        center,
+        metadata_json: &metadata,
+        min_zoom: zoom.min(),
+        max_zoom: zoom.max(),
+        tile_format: request.tile_format,
+        tile_compression: TileCompression::Gzip,
+    };
+    if let Some(parent) = request.output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| CompileError::other(e.to_string()))?;
+    }
+    let partial = PartialArchive::create(&request.output, format).map_err(CompileError::other)?;
+    let mut stats = TileStatsBuilder::new(TILE_WARNING_BYTES);
+    {
+        let mut writer = partial.open_writer(&spec).map_err(CompileError::other)?;
+        for z in zoom.min()..=zoom.max() {
+            if cancelled() {
+                return Err(CompileError::Cancelled);
+            }
+            let span = f64::from(zoom.max() - zoom.min() + 1);
+            progress(
+                STAGE_WRITE,
+                &format!("Tiling zoom {z}"),
+                Some(f64::from(z - zoom.min()) / span),
+            );
+            let pieces = tile_zoom(&items, z, z == zoom.max(), declared_bounds, cancelled)?;
+            let tiles = by_tile(&pieces);
+            if cancelled() {
+                return Err(CompileError::Cancelled);
+            }
+            let encoded = tiles
+                .par_iter()
+                .map(|pieces| encode_tile(pieces, &items, &layers, request.tile_format))
+                .collect::<Result<Vec<_>, String>>()
+                .map_err(CompileError::other)?;
+            for (pieces, encoded) in tiles.iter().zip(encoded) {
+                let Some((bytes, sizes)) = encoded else {
+                    continue;
+                };
+                let tile_id = pieces[0].0;
+                writer
+                    .write_tile(tile_id, &bytes)
+                    .map_err(CompileError::other)?;
+                let sizes = sizes
+                    .iter()
+                    .map(|(name, size)| (name.as_str(), *size))
+                    .collect::<Vec<_>>();
+                stats.add(tile_id, bytes.len() as u64, &sizes);
+            }
+        }
+        if cancelled() {
+            return Err(CompileError::Cancelled);
+        }
+        progress(STAGE_WRITE, "Finishing the archive", Some(1.0));
+        writer.finalize().map_err(CompileError::other)?;
+    }
+    partial
+        .persist(&request.output)
+        .map_err(CompileError::other)?;
+    let tile_stats = stats.finish();
+    warnings.extend(tile_stats.warning());
+    Ok(CompileDataLayersReport {
+        bytes: std::fs::metadata(&request.output).map_or(0, |m| m.len()),
+        output: request.output.clone(),
+        format: format.id(),
+        tile_format: request.tile_format,
+        min_zoom: zoom.min(),
+        max_zoom: zoom.max(),
+        bounds: declared_bounds.archive_bounds(),
+        layers: layers.iter().map(|l| l.name.clone()).collect(),
+        tiles: tile_stats.tiles(),
+        data_layers: reports,
+        tile_stats,
+        warnings,
+        seconds: start.elapsed().as_secs_f64(),
+    })
+}
 
+/// Reads `data_layers` as `data-tiles` and `compile --data` read them: each
+/// within `bounds` (and a tile of its highest zoom around them) when given,
+/// its attributes selected and renamed, at its zooms within `zoom`. Progress
+/// goes to `progress` under the `read_data_layers` stage.
+pub(crate) fn read_data_layers(
+    data_layers: &[DataLayer],
+    zoom: ZoomRange,
+    bounds: Option<CompileBounds>,
+    progress: &mut dyn FnMut(&str, &str, Option<f64>),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<ReadData, CompileError> {
+    let mut warnings = Vec::new();
     // The tile layers, in the order the request first names them.
     let mut layers: Vec<LayerInfo> = Vec::new();
-    for data in &request.data_layers {
+    for data in data_layers {
         let (min, max) = data.zoom_range(zoom);
         match layers.iter_mut().find(|l| l.name == data.layer.as_str()) {
             Some(layer) => {
@@ -233,8 +368,8 @@ pub fn run_compile_data_layers(
     let mut items = Vec::new();
     let mut reports = Vec::new();
     let mut extent: Option<[f64; 4]> = None;
-    let count = request.data_layers.len();
-    for (index, data) in request.data_layers.iter().enumerate() {
+    let count = data_layers.len();
+    for (index, data) in data_layers.iter().enumerate() {
         let message = format!(
             "Reading data layer {} from {}",
             data.layer,
@@ -323,145 +458,74 @@ pub fn run_compile_data_layers(
         });
     }
     progress(STAGE_READ, "Read the data layers", Some(1.0));
-    if items.is_empty() {
-        return Err(CompileError::InvalidRequest(format!(
-            "the data layers have no features{} to tile",
-            if bounds.is_some() {
-                " within the bounds"
-            } else {
-                ""
-            }
-        )));
-    }
-    let declared_bounds = match bounds {
-        Some(b) => b,
-        None => {
-            let [west, south, east, north] = extent.expect("features were read");
-            CompileBounds::new(
-                north.min(MAX_LATITUDE),
-                south.max(-MAX_LATITUDE),
-                east.min(180.0),
-                west.max(-180.0),
-            )
-        }
-    };
-    let center = ArchiveCenter::new(
-        declared_bounds.center_longitude(),
-        declared_bounds.center_latitude(),
-        declared_bounds.fit_zoom().clamp(zoom.min(), zoom.max()),
-    );
-    let metadata = metadata(request, &layers, &reports, zoom).to_string();
-    let format = OutputFormat::from_path(&request.output);
-    let spec = ArchiveSpec {
-        bounds: &declared_bounds,
-        center,
-        metadata_json: &metadata,
-        min_zoom: zoom.min(),
-        max_zoom: zoom.max(),
-        tile_format: request.tile_format,
-        tile_compression: TileCompression::Gzip,
-    };
-    if let Some(parent) = request.output.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| CompileError::other(e.to_string()))?;
-    }
-    let partial = PartialArchive::create(&request.output, format).map_err(CompileError::other)?;
-    let mut stats = TileStatsBuilder::new(TILE_WARNING_BYTES);
-    {
-        let mut writer = partial.open_writer(&spec).map_err(CompileError::other)?;
-        for z in zoom.min()..=zoom.max() {
-            if cancelled() {
-                return Err(CompileError::Cancelled);
-            }
-            let span = f64::from(zoom.max() - zoom.min() + 1);
-            progress(
-                STAGE_WRITE,
-                &format!("Tiling zoom {z}"),
-                Some(f64::from(z - zoom.min()) / span),
-            );
-            let mut pieces: Vec<(u64, usize, TileGeometry)> = Vec::new();
-            let candidates = items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| item.min_zoom <= z && z <= item.max_zoom)
-                .collect::<Vec<_>>();
-            for chunk in candidates.chunks(CHUNK) {
-                if cancelled() {
-                    return Err(CompileError::Cancelled);
-                }
-                let tiled = chunk
-                    .par_iter()
-                    .map(|(index, item)| {
-                        // Only tiles meeting the declared bounds: a tile
-                        // that only the buffer reaches lies outside them.
-                        tile_feature(&item.geometry, z, z == zoom.max(), Some(declared_bounds))
-                            .into_iter()
-                            .map(|(tile_id, geometry)| (tile_id, *index, geometry))
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>();
-                pieces.extend(tiled.into_iter().flatten());
-            }
-            // By tile, then layer, then the features' order in the request.
-            pieces.sort_by_key(|&(tile_id, index, _)| (tile_id, items[index].layer, index));
-            let mut tiles = Vec::new();
-            let mut at = 0;
-            while at < pieces.len() {
-                let tile_id = pieces[at].0;
-                let end = at + pieces[at..].partition_point(|p| p.0 == tile_id);
-                tiles.push(&pieces[at..end]);
-                at = end;
-            }
-            if cancelled() {
-                return Err(CompileError::Cancelled);
-            }
-            let encoded = tiles
-                .par_iter()
-                .map(|pieces| encode_tile(pieces, &items, &layers, request.tile_format))
-                .collect::<Result<Vec<_>, String>>()
-                .map_err(CompileError::other)?;
-            for (pieces, encoded) in tiles.iter().zip(encoded) {
-                let Some((bytes, sizes)) = encoded else {
-                    continue;
-                };
-                let tile_id = pieces[0].0;
-                writer
-                    .write_tile(tile_id, &bytes)
-                    .map_err(CompileError::other)?;
-                let sizes = sizes
-                    .iter()
-                    .map(|(name, size)| (name.as_str(), *size))
-                    .collect::<Vec<_>>();
-                stats.add(tile_id, bytes.len() as u64, &sizes);
-            }
-        }
+    Ok(ReadData {
+        layers,
+        items,
+        reports,
+        extent,
+        warnings,
+    })
+}
+
+/// The bounds of an extent (west, south, east, north), within Web
+/// Mercator's latitudes.
+pub(crate) fn extent_bounds([west, south, east, north]: [f64; 4]) -> CompileBounds {
+    CompileBounds::new(
+        north.min(MAX_LATITUDE),
+        south.max(-MAX_LATITUDE),
+        east.min(180.0),
+        west.max(-180.0),
+    )
+}
+
+/// The pieces of `items` at zoom `z` (`top` when it is the highest zoom
+/// written), within `bounds`, sorted by tile, then layer, then the
+/// features' order in the request.
+pub(crate) fn tile_zoom(
+    items: &[Item],
+    z: u8,
+    top: bool,
+    bounds: CompileBounds,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<Piece>, CompileError> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    let candidates = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.min_zoom <= z && z <= item.max_zoom)
+        .collect::<Vec<_>>();
+    for chunk in candidates.chunks(CHUNK) {
         if cancelled() {
             return Err(CompileError::Cancelled);
         }
-        progress(STAGE_WRITE, "Finishing the archive", Some(1.0));
-        writer.finalize().map_err(CompileError::other)?;
+        let tiled = chunk
+            .par_iter()
+            .map(|(index, item)| {
+                // Only tiles meeting the declared bounds: a tile that only
+                // the buffer reaches lies outside them.
+                tile_feature(&item.geometry, z, top, Some(bounds))
+                    .into_iter()
+                    .map(|(tile_id, geometry)| (tile_id, *index, geometry))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        pieces.extend(tiled.into_iter().flatten());
     }
-    partial
-        .persist(&request.output)
-        .map_err(CompileError::other)?;
-    let tile_stats = stats.finish();
-    warnings.extend(tile_stats.warning());
-    Ok(CompileDataLayersReport {
-        bytes: std::fs::metadata(&request.output).map_or(0, |m| m.len()),
-        output: request.output.clone(),
-        format: format.id(),
-        tile_format: request.tile_format,
-        min_zoom: zoom.min(),
-        max_zoom: zoom.max(),
-        bounds: declared_bounds.archive_bounds(),
-        layers: layers.iter().map(|l| l.name.clone()).collect(),
-        tiles: tile_stats.tiles(),
-        data_layers: reports,
-        tile_stats,
-        warnings,
-        seconds: start.elapsed().as_secs_f64(),
-    })
+    pieces.sort_by_key(|&(tile_id, index, _)| (tile_id, items[index].layer, index));
+    Ok(pieces)
+}
+
+/// Sorted pieces split into runs of one tile each.
+pub(crate) fn by_tile(pieces: &[Piece]) -> Vec<&[Piece]> {
+    let mut tiles = Vec::new();
+    let mut at = 0;
+    while at < pieces.len() {
+        let tile_id = pieces[at].0;
+        let end = at + pieces[at..].partition_point(|p| p.0 == tile_id);
+        tiles.push(&pieces[at..end]);
+        at = end;
+    }
+    tiles
 }
 
 /// The box features are read in: `bounds` and a tile of the layer's
@@ -836,12 +900,102 @@ fn mvt_value(value: &serde_json::Value) -> Option<MvtValueRef<'_>> {
     })
 }
 
+/// Adds the features of `pieces` (each of one layer) to `builder`, in
+/// their order, scaled to the layer's `extent`, and returns the builder and
+/// the number of features written: a piece with nothing left at the tile's
+/// resolution is skipped.
+pub(crate) fn write_features(
+    mut builder: MvtLayerBuilder,
+    pieces: &[Piece],
+    items: &[Item],
+    extent: u32,
+) -> Result<(MvtLayerBuilder, usize), String> {
+    let failed = |e: fast_mvt::MvtError| format!("Failed to write an MVT tile: {e}");
+    let mut written = 0;
+    for (_, index, geometry) in pieces {
+        let scaled;
+        let geometry = if extent == crate::tile_geometry::TILE_EXTENT as u32 {
+            geometry
+        } else {
+            scaled = scale_geometry(geometry, extent);
+            &scaled
+        };
+        let Some(shape) = geometry.mvt_shape() else {
+            continue;
+        };
+        let item = &items[*index];
+        let mut feature = builder.feature_of(geometry.geometry_type());
+        feature.id(Some(item.id));
+        shape.write(&mut feature).map_err(failed)?;
+        for (key, value) in &item.attributes {
+            if let Some(value) = mvt_value(value) {
+                feature.tag_ref(key, value).map_err(failed)?;
+            }
+        }
+        builder = feature.end();
+        written += 1;
+    }
+    Ok((builder, written))
+}
+
+/// A geometry of a 4096 extent tile in a tile of `extent`.
+fn scale_geometry(geometry: &TileGeometry, extent: u32) -> TileGeometry {
+    let factor = f64::from(extent) / f64::from(crate::tile_geometry::TILE_EXTENT);
+    let point = |p: &TilePoint| {
+        TilePoint::new(
+            floor_i32(f64::from(p.x) * factor + 0.5),
+            floor_i32(f64::from(p.y) * factor + 0.5),
+        )
+    };
+    let path = |path: &Vec<TilePoint>| {
+        let mut path = path.iter().map(point).collect::<Vec<_>>();
+        path.dedup();
+        path
+    };
+    match geometry {
+        TileGeometry::Point(points) => TileGeometry::Point(points.iter().map(point).collect()),
+        TileGeometry::Line { scale_exp, paths } => {
+            let factor = factor / f64::from(1u32 << scale_exp);
+            TileGeometry::Line {
+                scale_exp: 0,
+                paths: paths
+                    .iter()
+                    .map(|path| {
+                        let mut path = path
+                            .iter()
+                            .map(|p| {
+                                TilePoint::new(
+                                    floor_i32(f64::from(p.x) * factor + 0.5),
+                                    floor_i32(f64::from(p.y) * factor + 0.5),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        path.dedup();
+                        path
+                    })
+                    .filter(|path| path.len() > 1)
+                    .collect(),
+            }
+        }
+        TileGeometry::Polygon(groups) => TileGeometry::Polygon(
+            groups
+                .iter()
+                .map(|group| TileRingGroup {
+                    exterior: path(&group.exterior),
+                    holes: group.holes.iter().map(path).collect(),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 /// One tile, gzipped, with each layer's encoded size; `None` when nothing
 /// is left of its features once they are rounded to the tile's grid.
 /// `pieces` are sorted by layer.
 #[allow(clippy::type_complexity)]
 fn encode_tile(
-    pieces: &[(u64, usize, TileGeometry)],
+    pieces: &[Piece],
     items: &[Item],
     layers: &[LayerInfo],
     format: TileFormat,
@@ -853,24 +1007,13 @@ fn encode_tile(
     while at < pieces.len() {
         let layer = items[pieces[at].1].layer;
         let end = at + pieces[at..].partition_point(|p| items[p.1].layer == layer);
-        let mut builder = MvtLayerBuilder::new(layers[layer].name.as_str()).map_err(failed)?;
-        let mut written = 0;
-        for (_, index, geometry) in &pieces[at..end] {
-            let Some(shape) = geometry.mvt_shape() else {
-                continue;
-            };
-            let item = &items[*index];
-            let mut feature = builder.feature_of(geometry.geometry_type());
-            feature.id(Some(item.id));
-            shape.write(&mut feature).map_err(failed)?;
-            for (key, value) in &item.attributes {
-                if let Some(value) = mvt_value(value) {
-                    feature.tag_ref(key, value).map_err(failed)?;
-                }
-            }
-            builder = feature.end();
-            written += 1;
-        }
+        let builder = MvtLayerBuilder::new(layers[layer].name.as_str()).map_err(failed)?;
+        let (builder, written) = write_features(
+            builder,
+            &pieces[at..end],
+            items,
+            crate::tile_geometry::TILE_EXTENT as u32,
+        )?;
         at = end;
         if written == 0 {
             continue;
@@ -885,12 +1028,22 @@ fn encode_tile(
     if tile.is_empty() {
         return Ok(None);
     }
+    Ok(Some((gzip(&tile)?, sizes)))
+}
+
+/// `bytes` gzipped as the compiler gzips tiles.
+pub(crate) fn gzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    gzip_level(bytes, 6)
+}
+
+/// `bytes` gzipped at `level`, 0 (stored) to 9.
+pub(crate) fn gzip_level(bytes: &[u8], level: u32) -> Result<Vec<u8>, String> {
     let mut encoder = flate2::write::GzEncoder::new(
-        Vec::with_capacity(tile.len() / 2),
-        flate2::Compression::new(6),
+        Vec::with_capacity(bytes.len() / 2),
+        flate2::Compression::new(level),
     );
-    encoder.write_all(&tile).map_err(|e| e.to_string())?;
-    Ok(Some((encoder.finish().map_err(|e| e.to_string())?, sizes)))
+    encoder.write_all(bytes).map_err(|e| e.to_string())?;
+    encoder.finish().map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

@@ -26,6 +26,7 @@ pub use extract::{ExtractReport, ExtractRequest, extract, is_remote_source};
 pub(crate) use reader::decompress as decompress_tile;
 #[doc(hidden)]
 pub use reader::{ArchiveReader, Entry, Header};
+pub(crate) use reader::{compression_name, tile_type_name};
 pub use signing::{
     PublicKey, SIGNATURE_FORMAT, SIGNATURE_VERSION, SecretKey, SignatureCheck, signature_path,
 };
