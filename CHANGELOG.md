@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- Features as GeoParquet ([docs/features.md](docs/features.md)).
+  `compile --features <DIR>` (`BasemapRequest::features`, `features` in the
+  C ABI's `compile_basemap`, `features=` in Python) writes every feature
+  the compile renders, whole and with the zooms it shows at, as one
+  GeoParquet 1.1 file per layer with a `bbox` covering column. The files
+  do not depend on the threads. The `features` command
+  (`features::write_archive_features`) writes the features of any
+  archive's tiles at one zoom the same way, PMTiles or MBTiles, MVT or MLT,
+  each feature cut to its tile's own square; `features::read_archive_features`
+  returns them in memory.
+- Python: `read_features` hands an archive's features to GeoPandas,
+  PyArrow, Polars and DuckDB as an Arrow table through the PyCapsule
+  interface (geometry as `geoarrow.wkb`), with no PyArrow needed by the
+  wheel; `write_archive_features` writes them as GeoParquet.
+- Python: a data layer's `source` can be a GeoDataFrame or any Arrow table
+  with WKB geometry (PyArrow, Polars, DuckDB).
+- Python: `fetch_sources`, `fetch_extract`, `write_search_index` and
+  `SearchIndex`, `write_building_levels`, `style`, `write_style_pack`,
+  `write_martin_config` and `TileServer`, which mirror their commands.
+
 ## 0.6.0 (2026-12-02)
 
 ### Changed
