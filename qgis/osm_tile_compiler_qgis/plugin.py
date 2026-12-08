@@ -26,6 +26,7 @@ class OsmTileCompilerPlugin:
         self.dock = None
         self.action = None
         self.locator_filter = None
+        self.field_watcher = None
 
     def initProcessing(self):  # noqa: N802
         if self.provider is None:
@@ -34,6 +35,13 @@ class OsmTileCompilerPlugin:
 
     def initGui(self):  # noqa: N802
         self.initProcessing()
+        if self.field_watcher is None:
+            from qgis.core import QgsProject
+
+            from .field_edit import FieldLayerWatcher
+
+            # OSM layers to edit get their form and status style when added.
+            self.field_watcher = FieldLayerWatcher(QgsProject.instance())
         if self.iface is None:
             return
         from .gui.dock import OsmTileCompilerDock
@@ -53,6 +61,9 @@ class OsmTileCompilerPlugin:
 
     def unload(self):
         serving.shutdown()
+        if self.field_watcher is not None:
+            self.field_watcher.disconnect()
+            self.field_watcher = None
         if self.locator_filter is not None and self.iface is not None:
             self.iface.deregisterLocatorFilter(self.locator_filter)
             self.locator_filter = None

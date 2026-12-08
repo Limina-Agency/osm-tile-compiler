@@ -347,7 +347,7 @@ def test_package_steps_and_outputs(fake_backend, fake_env, tmp_path):
     on_disk = json.loads((folder / "manifest.json").read_text())
     assert on_disk == manifest
     assert manifest["name"] == "Valley search" and manifest["area"]["bounds"] == BOX
-    assert manifest["edits"]["created"] == {"nodes": 2, "ways": 1, "relations": 0}
+    assert manifest["edits"]["created"] == {"nodes": 1, "ways": 0, "relations": 0}
     assert manifest["layers"] == {"basemap": ["huts"], "overlay": ["sectors"]}
     assert manifest["steps"] == {"basemap": "built", "overlay": "built", "terrain": "built"}
     assert set(manifest["inputs"]) == {"basemap", "overlay", "terrain"}
@@ -358,7 +358,7 @@ def test_package_steps_and_outputs(fake_backend, fake_env, tmp_path):
     assert by_id["sectors-line"]["source"] == "overlay" and by_id["huts-line"]["source"] == "openmaptiles"
     assert style["sources"]["terrain"]["url"] == "pmtiles://terrain.pmtiles"
     readme = (folder / "README.txt").read_text()
-    assert "Valley search" in readme and "qgis/basemap.mbtiles" in readme and "3 created" in readme
+    assert "Valley search" in readme and "qgis/basemap.mbtiles" in readme and "1 created" in readme
 
 
 def test_package_rebuilds_only_what_changed(fake_backend, fake_env, tmp_path):
@@ -377,7 +377,7 @@ def test_package_rebuilds_only_what_changed(fake_backend, fake_env, tmp_path):
     assert manifest["steps"] == {"basemap": "kept", "overlay": "built", "terrain": "kept"}
     assert os.stat(folder / "basemap.pmtiles").st_mtime_ns == basemap_mtime
     assert sorted(os.listdir(folder / "style")) == fonts_dir_before
-    assert manifest["edits"]["created"] == {"nodes": 2, "ways": 1, "relations": 0}, "kept from the first build"
+    assert manifest["edits"]["created"] == {"nodes": 1, "ways": 0, "relations": 0}, "kept from the first build"
     assert json.loads((folder / "style" / "style.json").read_text())["sources"]["overlay"]
     second = len(fake_env())
 

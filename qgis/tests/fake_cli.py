@@ -250,6 +250,65 @@ def write_mbtiles(path, tile_format, metadata, tiles):
     connection.executemany(
         "INSERT INTO tiles VALUES (?, ?, ?, ?)", [(z, x, (1 << z) - 1 - y, data) for z, x, y, data in tiles]
     )
+def write_osm_layers(path, request):
+    """A GeoPackage shaped like osm-layers' output: points and lines with
+    osm_id, osm_type, the requested tag columns and the tags JSON, and the
+    otc_source / otc_original tables."""
+    import sqlite3
+
+    from osgeo import ogr, osr
+
+    tags = list(request.get("tags") or [])
+    all_tags = request.get("allTags", not tags)
+    driver = ogr.GetDriverByName("GPKG")
+    source = driver.CreateDataSource(path)
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(4326)
+    features = {
+        "points": [("node", 101, {"amenity": "shelter", "name": "Hut"}, "POINT (7.42 43.73)")],
+        "lines": [
+            ("way", 201, {"highway": "track", "field:status": "open"}, "LINESTRING (7.42 43.73, 7.43 43.74)"),
+            ("way", 202, {"highway": "path"}, "LINESTRING (7.43 43.74, 7.44 43.74)"),
+        ],
+    }
+    originals = []
+    for name, geometry_type in (("points", ogr.wkbPoint), ("lines", ogr.wkbLineString)):
+        layer = source.CreateLayer(name, srs, geometry_type)
+        layer.CreateField(ogr.FieldDefn("osm_id", ogr.OFTInteger64))
+        layer.CreateField(ogr.FieldDefn("osm_type", ogr.OFTString))
+        for key in tags:
+            layer.CreateField(ogr.FieldDefn(key, ogr.OFTString))
+        if all_tags:
+            layer.CreateField(ogr.FieldDefn("tags", ogr.OFTString))
+        for osm_type, osm_id, values, wkt in features[name]:
+            feature = ogr.Feature(layer.GetLayerDefn())
+            feature.SetField("osm_id", osm_id)
+            feature.SetField("osm_type", osm_type)
+            for key in tags:
+                if key in values:
+                    feature.SetField(key, values[key])
+            if all_tags:
+                feature.SetField("tags", json.dumps(values))
+            geometry = ogr.CreateGeometryFromWkt(wkt)
+            feature.SetGeometry(geometry)
+            layer.CreateFeature(feature)
+            originals.append((name, osm_type, osm_id, json.dumps(values), bytes(geometry.ExportToWkb())))
+    source = None
+    connection = sqlite3.connect(path)
+    connection.execute("CREATE TABLE otc_source (key TEXT PRIMARY KEY, value TEXT)")
+    stat = os.stat(request["input"])
+    for key, value in (
+        ("extract", request["input"]),
+        ("extract_size", str(stat.st_size)),
+        ("extract_mtime", str(stat.st_mtime)),
+        ("filters", json.dumps(request.get("filters") or [])),
+        ("tool_version", "0.7.0"),
+    ):
+        connection.execute("INSERT INTO otc_source VALUES (?, ?)", (key, value))
+    connection.execute(
+        "CREATE TABLE otc_original (layer TEXT, osm_type TEXT, osm_id INTEGER, tags TEXT, geom BLOB, node_refs TEXT)"
+    )
+    connection.executemany("INSERT INTO otc_original VALUES (?, ?, ?, ?, ?, NULL)", originals)
     connection.commit()
     connection.close()
 
@@ -324,6 +383,9 @@ def write_tif(path):
     dataset.SetProjection(srs.ExportToWkt())
     dataset.GetRasterBand(1).Fill(1234.0)
     dataset = None
+OSC = """<?xml version='1.0' encoding='UTF-8'?>
+<osmChange version="0.6" generator="fake"><modify/></osmChange>
+"""
 
 
 def write_output(kind, request):
@@ -332,17 +394,25 @@ def write_output(kind, request):
         if output:
             write_style(request)
         return
-    if kind == "osm_edits":
-        if request.get("dryRun"):
-            return
-        for key in ("output", "changeOutput", "uploadChangeOutput"):
-            if request.get(key):
-                with open(request[key], "wb") as file:
-                    file.write(b"fake " + key.encode())
-        return
     if kind == "raster_mosaic":
         write_tif(output)
         return
+    if kind == "osm_edits":
+        if request.get("dryRun"):
+            return
+        with open(output, "wb") as file:
+            file.write(b"fake osm_edits")
+        for key in ("changeOutput", "uploadChangeOutput"):
+            if request.get(key):
+                with open(request[key], "w", encoding="utf-8") as file:
+                    file.write(OSC)
+        return
+    if kind == "osm_layers" and output and output.endswith(".gpkg"):
+        try:
+            write_osm_layers(output, request)
+            return
+        except ImportError:
+            pass
     if kind == "write_style_pack":
         os.makedirs(request["directory"])
         with open(os.path.join(request["directory"], "style.json"), "w") as file:
@@ -386,20 +456,25 @@ def result_for(kind, request):
         result.update({"keys": [{"key": "highway", "count": 1200, "values": [{"value": "residential", "count": 300}]}]})
     elif kind == "fetch_extract":
         result.update({"path": os.path.join(request["directory"], "fake.osm.pbf"), "bytes": 3, "downloaded": True})
-    elif kind in ("inspect", "verify"):
-        result.update({"tile_type": "mvt", "problem_count": 0, "problems": []})
     elif kind == "osm_edits":
         result.update(
             {
-                "created": {"nodes": 2, "ways": 1, "relations": 0},
-                "modified": {"nodes": 0, "ways": 3, "relations": 0},
+                "created": {"nodes": 1, "ways": 0, "relations": 0},
+                "modified": {"nodes": 0, "ways": 2, "relations": 0},
                 "deleted": {"nodes": 0, "ways": 1, "relations": 0},
-                "skipped": [],
-                "conflicts": [],
+                "skipped": [
+                    {"file": request["edits"][0], "layer": "lines", "osmType": "way", "osmId": 9, "reason": "fake"}
+                ],
+                "conflicts": [{"osmType": "way", "osmId": 201, "files": list(request["edits"])}],
                 "changeOutput": request.get("changeOutput"),
                 "uploadChangeOutput": request.get("uploadChangeOutput"),
             }
         )
+        if request.get("dryRun"):
+            result.pop("output", None)
+            return result
+    elif kind in ("inspect", "verify"):
+        result.update({"tile_type": "mvt", "problem_count": 0, "problems": []})
     if request.get("output"):
         result["output"] = request["output"]
     return result

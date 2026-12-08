@@ -204,3 +204,52 @@ def test_qgis_process_run(real, tmp_path):
     document = json.loads(run.stdout[run.stdout.index("{") :])
     assert document["results"]["OUTPUT"] == str(output)
     assert output.stat().st_size > 10000
+
+
+def test_extract_edit_and_apply(real, plugin, tmp_path):
+    """Extract OSM layers from Monaco, set a field status in QGIS, and (when
+    the build has osm_edits) apply the edit to the extract."""
+    from qgis.core import QgsProject, QgsRuleBasedRenderer
+
+    from osm_tile_compiler_qgis import field_edit, settings
+    from osm_tile_compiler_qgis.backend import field_jobs
+
+    extract = tmp_path / "monaco.osm.pbf"
+    shutil.copyfile(MONACO, extract)
+    gpkg = tmp_path / "roads.gpkg"
+    _run(
+        "osmtilecompiler:extract_osm_layers",
+        {"INPUT": str(extract), "FILTERS": "highway", "GEOMETRY": [1], "TAGS": "highway", "OUTPUT": str(gpkg)},
+    )
+    layers = list(QgsProject.instance().mapLayers().values())
+    assert [layer.name() for layer in layers] == ["roads"]
+    lines = layers[0]
+    names = [field.name() for field in lines.fields()]
+    assert names[names.index("osm_type") + 1 :] == [
+        "field:status",
+        "field:checked",
+        "field:note",
+        "field:team",
+        "highway",
+        "tags",
+    ]
+    if not field_jobs.has_source_table(gpkg):
+        pytest.skip("this build writes no otc_source table")
+    assert field_edit.is_field_layer(lines) and lines.customProperty(field_edit.CONFIGURED)
+    assert isinstance(lines.renderer(), QgsRuleBasedRenderer)
+    first = next(lines.getFeatures())
+    lines.selectByIds([first.id()])
+    _run("osmtilecompiler:set_field_status", {"INPUT": lines.id(), "STATUS": 2, "TEAM": "A"})
+    assert lines.commitChanges()
+
+    if not settings.get_backend().supports("osm_edits"):
+        pytest.skip("this build has no osm_edits")
+    output = tmp_path / "edited.osm.pbf"
+    upload = tmp_path / "upload.osc"
+    result = _run(
+        "osmtilecompiler:apply_osm_edits",
+        {"EDITS": [lines.id()], "OUTPUT": str(output), "UPLOAD_CHANGE": str(upload)},
+    )
+    report = json.loads(result["REPORT"])
+    assert report["modified"]["ways"] == 1 and output.exists()
+    assert "field:" not in upload.read_text()

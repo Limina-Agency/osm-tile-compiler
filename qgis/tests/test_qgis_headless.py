@@ -35,7 +35,13 @@ EXPECTED = {
     "contours_from_dem": "contours",
     "merge_dems": "raster_mosaic",
     "append_layers": "append_layers",
+    "set_field_status": None,
+    "apply_osm_edits": "osm_edits",
+    "new_job_from_template": None,
+    "draw_statistical_rings": None,
 }
+#: Tools that run no compiler job, so the compiler's capabilities never hide them.
+NO_JOB = {name for name, kind in EXPECTED.items() if kind is None}
 
 
 def test_plugin_loads_and_unloads(fake, iface):
@@ -61,7 +67,7 @@ def test_plugin_loads_and_unloads(fake, iface):
 def test_algorithms_name_their_kinds(fake, provider):
     fake()
     for algorithm in provider.algorithms():
-        assert algorithm.KINDS[0] == EXPECTED[algorithm.name()]
+        assert (algorithm.KINDS[0] if algorithm.KINDS else None) == EXPECTED[algorithm.name()]
         ok, why = algorithm.canExecute()
         assert ok, (algorithm.name(), why)
         assert algorithm.shortHelpString()
@@ -94,6 +100,7 @@ def sample_parameters(algorithm, tmp_path):
         QgsProcessingParameterBoolean,
         QgsProcessingParameterEnum,
         QgsProcessingParameterExtent,
+        QgsProcessingParameterFeatureSink,
         QgsProcessingParameterFeatureSource,
         QgsProcessingParameterFile,
         QgsProcessingParameterFileDestination,
@@ -101,6 +108,7 @@ def sample_parameters(algorithm, tmp_path):
         QgsProcessingParameterMultipleLayers,
         QgsProcessingParameterNumber,
         QgsProcessingParameterString,
+        QgsProcessingParameterVectorLayer,
     )
 
     archive = tmp_path / "in.pmtiles"
@@ -113,6 +121,8 @@ def sample_parameters(algorithm, tmp_path):
         if isinstance(definition, QgsProcessingParameterFileDestination):
             extension = definition.defaultFileExtension() or "out"
             values[name] = str(tmp_path / f"{algorithm.name()}-{name.lower()}.{extension}")
+        elif isinstance(definition, QgsProcessingParameterFeatureSink):
+            values[name] = "TEMPORARY_OUTPUT"
         elif isinstance(definition, QgsProcessingParameterFolderDestination):
             values[name] = str(tmp_path / f"{algorithm.name()}-folder")
         elif isinstance(definition, QgsProcessingParameterFile):
@@ -130,7 +140,14 @@ def sample_parameters(algorithm, tmp_path):
         elif isinstance(definition, QgsProcessingParameterExtent):
             values[name] = "7.40,7.44,43.72,43.75 [EPSG:4326]"
         elif isinstance(definition, QgsProcessingParameterFeatureSource):
-            values[name] = _memory_layer("Polygon", "area").id()
+            if qgis_core.Qgis.ProcessingSourceType.VectorPoint in definition.dataTypes():
+                values[name] = _memory_layer("Point", "point").id()
+            else:
+                values[name] = _memory_layer("Polygon", "area").id()
+        elif isinstance(definition, QgsProcessingParameterVectorLayer):
+            if definition.flags() & qgis_core.Qgis.ProcessingParameterFlag.Optional:
+                continue
+            values[name] = _memory_layer("Point", "layer").id()
         elif isinstance(definition, QgsProcessingParameterMultipleLayers):
             if definition.layerType() == qgis_core.Qgis.ProcessingSourceType.File:
                 values[name] = [MONACO, MONACO] if name == "INPUTS" else [str(change)]
@@ -142,6 +159,8 @@ def sample_parameters(algorithm, tmp_path):
             definition, (QgsProcessingParameterEnum, QgsProcessingParameterNumber, QgsProcessingParameterBoolean)
         ):
             values[name] = definition.defaultValue()
+            if values[name] is None and isinstance(definition, QgsProcessingParameterNumber):
+                values[name] = 1.0
     return values
 
 
@@ -183,7 +202,7 @@ def test_capabilities_gate_algorithms(fake, provider):
         provider.refreshAlgorithms()
         settings.clear_cache()
         names = {algorithm.name() for algorithm in provider.algorithms()}
-        assert names == {"compile_basemap", "inspect_archive", "verify_archive", "cut_area"}
+        assert names == {"compile_basemap", "inspect_archive", "verify_archive", "cut_area"} | NO_JOB
     finally:
         QgsSettings().setValue(settings.PREFIX + settings.HIDE_UNSUPPORTED, False)
         provider.refreshAlgorithms()
@@ -242,8 +261,12 @@ def test_run_new_kinds_with_fake(fake, provider, tmp_path):
     assert request["filters"] == ["highway", "amenity=shelter|hut,access!=private"]
     assert request["bounds"] == {"west": 7.40, "south": 43.72, "east": 7.44, "north": 43.75}
     assert request["geometry"] == ["point", "line", "polygon"]
+    assert request["tags"][:4] == ["field:status", "field:checked", "field:note", "field:team"]
+    assert request["allTags"] is True
     loaded = [layer for layer in QgsProject.instance().mapLayers().values() if isinstance(layer, QgsVectorLayer)]
-    assert loaded and loaded[0].isValid() and loaded[0].featureCount() == 1
+    assert sorted(layer.name() for layer in loaded) == ["layers lines", "layers points"]
+    assert all(layer.isValid() for layer in loaded)
+    assert sum(layer.featureCount() for layer in loaded) == 3
 
     grid = tmp_path / "grid.geojson"
     archive = tmp_path / "in.pmtiles"

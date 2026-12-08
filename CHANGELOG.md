@@ -4,6 +4,14 @@
 
 ### New
 
+- The QGIS plugin edits OSM layers locally: layers of a GeoPackage written
+  by Extract OSM layers get a form for the field tags and a style showing
+  `field:status`; Set field status sets them on the selected features; Apply
+  OSM edits runs `osm_edits` after checking the layers and the extract. New
+  job from template makes a SAR incident or disaster response GeoPackage
+  with forms, styles and a layer styles file, and Draw statistical rings
+  draws rings around an IPP. `styles.write_layer_styles` converts QGIS
+  renderers and labels into style blocks ([qgis/README.md](qgis/README.md)).
 - The worker (`osm-tile-compiler [--parent-stdin] --request req.json`) runs
   every job kind of the C ABI: a request file holding the C ABI's envelope
   `{"abiVersion": 1, "kind": "...", "request": {...}}` runs that kind, with

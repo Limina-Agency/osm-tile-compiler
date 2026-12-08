@@ -8,6 +8,7 @@ from .. import settings
 from ..backend import BackendError
 from .algorithms import ALGORITHMS
 from .base import ICON, tr
+from .field_algorithms import FIELD_ALGORITHMS
 from .package_algorithms import PACKAGE_ALGORITHMS
 
 ALGORITHMS = ALGORITHMS + PACKAGE_ALGORITHMS
@@ -117,7 +118,7 @@ class OsmTileCompilerProvider(QgsProcessingProvider):
 
     def loadAlgorithms(self):  # noqa: N802
         hide = settings.boolean(settings.HIDE_UNSUPPORTED, False)
-        for cls in ALGORITHMS:
+        for cls in ALGORITHMS + FIELD_ALGORITHMS:
             algorithm = cls()
             if hide and not algorithm.supported():
                 continue
