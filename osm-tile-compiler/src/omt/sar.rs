@@ -6,16 +6,31 @@
 //! changes the OpenMapTiles layers. Unlike `poi` it has no label grid: every
 //! matching feature is kept, since a missing shelter costs more than a
 //! crowded tile.
+//!
+//! Version 2 adds the `status` class: what a field team found on the
+//! ground, from the `field:*` tags it writes into its local extract
+//! (`field:status`, `field:checked`, `field:note`, `field:team`), and OSM's
+//! own `obstacle=*`.
 use super::labels::{centroid_label_feature, elevation_meters};
-use super::types::{Feature, Source, TOP, add_names, set_str};
+use super::types::{Feature, Source, SourceKind, TOP, add_names, set_str};
 use serde_json::json;
 
 /// The layer's name in the archive.
 pub const LAYER: &str = "sar";
 /// The version of the layer's schema, written to the archive metadata as
 /// `sar_schema`. Any change to classes, subclasses, attributes or zooms after
-/// 1.0 raises it.
-pub const SCHEMA_VERSION: u32 = 1;
+/// 1.0 raises it. Version 2 added the `status` class.
+pub const SCHEMA_VERSION: u32 = 2;
+
+/// The `field:status` values the layer writes, as a field team sets them.
+const FIELD_STATUSES: [&str; 6] = [
+    "open",
+    "closed",
+    "blocked",
+    "flooded",
+    "damaged",
+    "destroyed",
+];
 
 /// The `sac_scale` values the layer writes, easiest first.
 const SAC_SCALES: [&str; 6] = [
@@ -38,6 +53,7 @@ enum Class {
     Water,
     Hazard,
     Trail,
+    Status,
 }
 
 impl Class {
@@ -49,11 +65,13 @@ impl Class {
             Self::Water => "water",
             Self::Hazard => "hazard",
             Self::Trail => "trail",
+            Self::Status => "status",
         }
     }
 }
 
-/// Evaluates one OSM source, appending at most one `sar` feature.
+/// Evaluates one OSM source, appending at most one `sar` feature of the
+/// classes of version 1, then at most one of class `status`.
 pub fn process(source: &Source, out: &mut Vec<Feature>) {
     if source.source_layer != "osm" {
         return;
@@ -66,6 +84,57 @@ pub fn process(source: &Source, out: &mut Vec<Feature>) {
         None
     };
     out.extend(feature);
+    out.extend(status(source));
+}
+
+/// A road, track or path (a way with `highway=*`), or a bridge.
+fn is_way_of_travel(source: &Source) -> bool {
+    !source.tag("highway").is_empty() || bridge(source)
+}
+
+fn bridge(source: &Source) -> bool {
+    !matches!(source.tag("bridge"), "" | "no")
+}
+
+/// The `status` feature of a node or way: a road, path or bridge, or a node
+/// on one, with a `field:status` a team set, or anything with `obstacle=*`.
+/// Lines from zoom 10 and points from zoom 12, all of them, with what the
+/// team noted.
+fn status(source: &Source) -> Option<Feature> {
+    if !matches!(source.kind, SourceKind::Node | SourceKind::Way) {
+        return None;
+    }
+    let line = source.is_line();
+    if !line && !source.is_point() {
+        return None;
+    }
+    let field = FIELD_STATUSES
+        .iter()
+        .copied()
+        .find(|known| *known == source.tag("field:status"))
+        .filter(|_| !line || is_way_of_travel(source));
+    let obstacle = source.tag("obstacle");
+    let subclass = match field {
+        Some(status) => status,
+        None if !obstacle.is_empty() => "obstacle",
+        None => return None,
+    };
+    let mut f = if line {
+        Feature::new_original_geometry(source, LAYER, source.geometry.clone(), 10, TOP)
+    } else {
+        let mut f = centroid_label_feature(source, LAYER, 12)?;
+        f.buffer_pixels = 64.0;
+        f
+    };
+    common(source, &mut f, Class::Status, subclass);
+    set_str(&mut f, "checked", source.tag("field:checked"));
+    set_str(&mut f, "note", source.tag("field:note"));
+    set_str(&mut f, "team", source.tag("field:team"));
+    set_str(&mut f, "highway", source.tag("highway"));
+    f.attrs
+        .insert("bridge".into(), json!(i64::from(bridge(source))));
+    set_str(&mut f, "obstacle", obstacle);
+    Some(f)
 }
 
 fn point(source: &Source) -> Option<Feature> {
@@ -103,7 +172,7 @@ fn point(source: &Source) -> Option<Feature> {
             set_str(&mut f, "ref", source.tag("ref"));
             set_str(&mut f, "operator", source.tag("operator"));
         }
-        Class::Hazard | Class::Trail => {}
+        Class::Hazard | Class::Trail | Class::Status => {}
     }
     // Icons are drawn around the point, so neighbouring tiles carry it too.
     f.buffer_pixels = 64.0;
@@ -298,10 +367,15 @@ mod tests {
     }
 
     fn evaluate(source: &Source) -> Option<Feature> {
-        let mut out = vec![];
-        process(source, &mut out);
+        let mut out = evaluate_all(source);
         assert!(out.len() <= 1);
         out.pop()
+    }
+
+    fn evaluate_all(source: &Source) -> Vec<Feature> {
+        let mut out = vec![];
+        process(source, &mut out);
+        out
     }
 
     fn text<'a>(f: &'a Feature, key: &str) -> Option<&'a str> {
@@ -592,5 +666,93 @@ mod tests {
         assert!(!f.attrs.contains_key("via_ferrata_scale"));
         let f = evaluate(&way(&[("highway", "path"), ("via_ferrata_scale", "2")])).unwrap();
         assert_eq!(int(&f, "via_ferrata_scale"), Some(2));
+    }
+
+    #[test]
+    fn field_status_on_roads_bridges_and_nodes() {
+        let f = evaluate(&way(&[
+            ("highway", "secondary"),
+            ("name", "Droga"),
+            ("field:status", "closed"),
+            ("field:checked", "2026-12-01"),
+            ("field:note", "landslide at km 3"),
+            ("field:team", "B2"),
+        ]))
+        .unwrap();
+        assert_eq!(text(&f, "class"), Some("status"));
+        assert_eq!(text(&f, "subclass"), Some("closed"));
+        assert_eq!(text(&f, "checked"), Some("2026-12-01"));
+        assert_eq!(text(&f, "note"), Some("landslide at km 3"));
+        assert_eq!(text(&f, "team"), Some("B2"));
+        assert_eq!(text(&f, "highway"), Some("secondary"));
+        assert_eq!(text(&f, "name"), Some("Droga"));
+        assert_eq!(int(&f, "bridge"), Some(0));
+        assert!(!f.attrs.contains_key("obstacle"));
+        assert_eq!((f.min_zoom, f.max_zoom), (10, TOP));
+        assert_eq!(f.grid_limit, 0);
+        assert!(matches!(f.geometry, Geometry::LineString(_)));
+
+        // A bridge without a highway tag, and one that says bridge=no.
+        let f = evaluate(&way(&[("bridge", "yes"), ("field:status", "destroyed")])).unwrap();
+        assert_eq!(text(&f, "subclass"), Some("destroyed"));
+        assert_eq!(int(&f, "bridge"), Some(1));
+        assert!(!f.attrs.contains_key("highway"));
+        assert!(evaluate(&way(&[("bridge", "no"), ("field:status", "open")])).is_none());
+
+        // Every status; nodes from zoom 12.
+        for status in FIELD_STATUSES {
+            let f = evaluate(&node(&[("field:status", status)])).unwrap();
+            assert_eq!(text(&f, "subclass"), Some(status));
+            assert_eq!(f.min_zoom, 12);
+            assert_eq!(f.buffer_pixels, 64.0);
+            assert!(matches!(f.geometry, Geometry::Point(_)));
+        }
+
+        // Unknown values, ways that are no road, and areas are left out.
+        assert!(evaluate(&way(&[("highway", "track"), ("field:status", "maybe")])).is_none());
+        assert!(evaluate(&way(&[("waterway", "river"), ("field:status", "flooded")])).is_none());
+        let ring = LineString::from(vec![(19.0, 49.0), (19.1, 49.0), (19.1, 49.1), (19.0, 49.0)]);
+        let area = source(
+            SourceKind::Way,
+            Geometry::Polygon(Polygon::new(ring, vec![])),
+            &[("highway", "pedestrian"), ("field:status", "closed")],
+        );
+        assert!(evaluate(&area).is_none());
+    }
+
+    #[test]
+    fn obstacles_and_status_beside_other_classes() {
+        let f = evaluate(&node(&[("obstacle", "fallen_tree")])).unwrap();
+        assert_eq!(text(&f, "class"), Some("status"));
+        assert_eq!(text(&f, "subclass"), Some("obstacle"));
+        assert_eq!(text(&f, "obstacle"), Some("fallen_tree"));
+        let f = evaluate(&way(&[("highway", "track"), ("obstacle", "landslide")])).unwrap();
+        assert_eq!(text(&f, "subclass"), Some("obstacle"));
+        assert_eq!(f.min_zoom, 10);
+        // A field status wins, and keeps the obstacle.
+        let f = evaluate(&way(&[
+            ("highway", "track"),
+            ("obstacle", "landslide"),
+            ("field:status", "blocked"),
+        ]))
+        .unwrap();
+        assert_eq!(text(&f, "subclass"), Some("blocked"));
+        assert_eq!(text(&f, "obstacle"), Some("landslide"));
+        // A graded trail with a status is both a trail and a status line.
+        let out = evaluate_all(&way(&[
+            ("highway", "path"),
+            ("sac_scale", "hiking"),
+            ("field:status", "damaged"),
+        ]));
+        let classes = out
+            .iter()
+            .map(|f| text(f, "class").unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(classes, ["trail", "status"]);
+        assert!(out[1].sort_key > out[0].sort_key, "status draws last");
+        // Relations carry no status.
+        let mut relation = way(&[("highway", "path"), ("field:status", "open")]);
+        relation.kind = SourceKind::Relation;
+        assert!(evaluate(&relation).is_none());
     }
 }

@@ -1454,7 +1454,7 @@ fn sar_rules() -> Vec<Rule> {
             stroke: Some(("#ffffff", 1.5)),
         },
     };
-    vec![
+    let mut rules = vec![
         line(
             "sar-cliff",
             "sar",
@@ -1515,9 +1515,29 @@ fn sar_rules() -> Vec<Rule> {
             "\"sac_scale\" = 'difficult_alpine_hiking'",
             "#000000",
         ),
+    ];
+    // Version 2's status lines, above the trails, coloured by status and
+    // dashed where the way is closed or blocked.
+    let status_width: Stops = &[(10.0, 2.0), (14.0, 4.0), (18.0, 10.0)];
+    for &(subclass, color) in SAR_STATUS_COLORS {
+        let rule = line(
+            &format!("sar-status-{subclass}"),
+            "sar",
+            &format!("\"class\" = 'status' AND \"subclass\" = '{subclass}'"),
+            10,
+            color,
+            status_width,
+        );
+        rules.push(if matches!(subclass, "closed" | "blocked") {
+            rule.dashed("4;2")
+        } else {
+            rule
+        });
+    }
+    rules.extend([
         point(
             "sar-point",
-            "\"class\" NOT IN ('shelter', 'water', 'emergency', 'landing', 'hazard')",
+            "\"class\" NOT IN ('shelter', 'water', 'emergency', 'landing', 'hazard', 'status')",
             "#000000",
         ),
         point("sar-shelter", "\"class\" = 'shelter'", "#8a4b08"),
@@ -1525,8 +1545,35 @@ fn sar_rules() -> Vec<Rule> {
         point("sar-emergency", "\"class\" = 'emergency'", "#e31a1c"),
         point("sar-landing", "\"class\" = 'landing'", "#6a3d9a"),
         point("sar-hazard", "\"class\" = 'hazard'", "#4d4d4d"),
-    ]
+    ]);
+    for &(subclass, color) in SAR_STATUS_COLORS {
+        rules.push(Rule {
+            min: 12,
+            symbol: Symbol::Marker {
+                color,
+                size: &[(12.0, 8.0), (16.0, 16.0)],
+                stroke: Some(("#ffffff", 1.5)),
+            },
+            ..point(
+                &format!("sar-status-point-{subclass}"),
+                &format!("\"class\" = 'status' AND \"subclass\" = '{subclass}'"),
+                color,
+            )
+        });
+    }
+    rules
 }
+
+/// The colour of each `status` subclass, as style/sar-layers.json has them.
+const SAR_STATUS_COLORS: &[(&str, &str)] = &[
+    ("open", "#1a9641"),
+    ("closed", "#d7191c"),
+    ("blocked", "#d7191c"),
+    ("destroyed", "#7f0000"),
+    ("flooded", "#2c7bb6"),
+    ("damaged", "#fd8d3c"),
+    ("obstacle", "#7b3294"),
+];
 
 fn sar_labels() -> Vec<Label> {
     vec![
@@ -1546,7 +1593,7 @@ fn sar_labels() -> Vec<Label> {
             "sar-point-label",
             "sar",
             Geom::Point,
-            "\"name\" IS NOT NULL OR \"ref\" IS NOT NULL",
+            "\"class\" <> 'status' AND (\"name\" IS NOT NULL OR \"ref\" IS NOT NULL)",
             12,
             "coalesce(\"name\", \"ref\")",
             11.0,
@@ -1555,6 +1602,19 @@ fn sar_labels() -> Vec<Label> {
         .halo("#ffffffe6", 1.5)
         .around()
         .priority(7),
+        label(
+            "sar-status-label",
+            "sar",
+            Geom::Point,
+            "\"class\" = 'status'",
+            13,
+            "coalesce(\"name\", \"obstacle\", \"subclass\")",
+            11.0,
+            "#7f0000",
+        )
+        .halo("#ffffffe6", 1.5)
+        .around()
+        .priority(8),
     ]
 }
 

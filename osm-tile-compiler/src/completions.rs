@@ -152,6 +152,19 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
     },
     Command {
+        name: "append-layers",
+        about: "Add data layers to a compiled archive, into a new one",
+        arguments: File,
+        options: &[
+            ("--data", Text),
+            ("--data-layers", File),
+            ("--output", File),
+            ("--min-zoom", Text),
+            ("--max-zoom", Text),
+            ("--json", Flag),
+        ],
+    },
+    Command {
         name: "building-levels",
         about: "Write the building levels of a compiled archive",
         arguments: File,

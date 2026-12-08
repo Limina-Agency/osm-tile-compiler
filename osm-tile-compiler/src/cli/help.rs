@@ -6,6 +6,7 @@ Usage:
   osm-tile-compiler compile --area <NAME> --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
   osm-tile-compiler compile --request <REQUEST.json> [--threads <N>] [--json]
   osm-tile-compiler data-tiles --data <LAYER>=<FILE>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
+  osm-tile-compiler append-layers <ARCHIVE> --data <LAYER>=<FILE>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler building-levels <INPUT.pmtiles> <OUTPUT.pmtiles> [--threads <N>]
   osm-tile-compiler search-index <INPUT.pmtiles> [--output <FILE.idx>] [--threads <N>] [--json]
   osm-tile-compiler search <FILE.idx|FILE.pmtiles> <QUERY>... [--near <LON LAT>] [OPTIONS]
@@ -54,6 +55,7 @@ Usage:
   osm-tile-compiler compile --area <NAME> --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
   osm-tile-compiler compile --request <REQUEST.json> [--threads <N>] [--json]
   osm-tile-compiler data-tiles --data <LAYER>=<FILE>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
+  osm-tile-compiler append-layers <ARCHIVE> --data <LAYER>=<FILE>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler building-levels <INPUT.pmtiles> <OUTPUT.pmtiles> [--threads <N>]
   osm-tile-compiler search-index <INPUT.pmtiles> [--output <FILE.idx>] [--threads <N>] [--json]
   osm-tile-compiler search <FILE.idx|FILE.pmtiles> <QUERY>... [--near <LON LAT>] [OPTIONS]
@@ -100,6 +102,9 @@ Commands:
   data-tiles       Tile data layers (--data, --data-layers) alone into a new
                    archive, without an OSM extract: an overlay to draw over
                    a basemap
+  append-layers    Add data layers to an archive already compiled, into a
+                   new archive, without the OSM extract: the tiles they reach
+                   take new layers, the others are copied byte for byte
   building-levels  Write the building levels of a compiled archive to a new
                    PMTiles archive: its buildings as boxes for far views
   search-index     Write the search index of a compiled archive beside it, as
@@ -376,6 +381,25 @@ Data tiles options:
                         The archive's metadata [default: the layers' names,
                         and their attributions]
   --json                Print the report as JSON on stdout
+
+Append layers options:
+  --data <LAYER>=<FILE>[,<KEY>=<VALUE>...], --data-layers <FILE.json>
+                        The layers to add, as for data-tiles; at least one. A
+                        layer the archive already has is refused unless its
+                        value has merge=true (\"merge\": true in the file),
+                        which appends the features to it
+  --output <FILE>       Archive to write, PMTiles or MBTiles by its
+                        extension; must not exist yet and must not be ARCHIVE
+  --min-zoom <N>, --max-zoom <N>
+                        Zooms to add the layers at, within the archive's
+                        [default: the archive's]; a layer's own zooms narrow
+                        them
+  --json                Print the report as JSON on stdout
+  ARCHIVE is PMTiles or MBTiles of MVT or MLT tiles. The layers are tiled as
+  data-tiles tiles them and added after each tile's own layers, which keep
+  their bytes; tiles the archive lacks are created. The metadata lists the
+  new layers with their fields, their files and credits, and bounds grown
+  to hold them.
 
 Tile sizes options:
   --output <FILE>       GeoJSON to write; one already there is replaced
