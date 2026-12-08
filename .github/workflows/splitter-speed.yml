@@ -1,0 +1,150 @@
+name: Splitter speed on Europe
+
+# Experiment: osm-pbf-ingest's splitter on Geofabrik's Europe extract, the
+# memory branch against the speed branch, side by side on one runner. Each
+# run starts with the page cache dropped, inside a cgroup v2 memory limit
+# with no swap ("max" is no limit). The base and the first speed run also
+# hash every shard, to check that the outputs are identical.
+
+on:
+  push:
+    branches: [experiment/splitter-speed-europe]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: splitter-speed
+  cancel-in-progress: true
+
+env:
+  AREA: europe
+  SHARDS: "64"
+  BASE_REF: 3cfe0492343e16483288151d1e9f91bfe6bc0748
+  NEW_REF: perf/splitter-speed
+  # label:binary:limit:hash, in order.
+  RUNS: base:base:max:hash new:new:max:hash new6:new:6G:no new5:new:5G:no
+  DATA: /data
+  LOGS: ${{ github.workspace }}/logs
+  CARGO_TERM_COLOR: never
+
+# Actions are pinned by commit; the comment names the tag.
+jobs:
+  split:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/powershell \
+            /usr/local/share/chromium /usr/local/lib/node_modules /opt/microsoft /opt/google \
+            /usr/lib/jvm /opt/az /usr/share/miniconda || true
+          sudo docker image prune --all --force > /dev/null || true
+          sudo swapoff -a
+          df -h; free -m; nproc
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Limina-Agency/osm-pbf-ingest
+          ref: perf/splitter-memory
+          fetch-depth: 0
+          path: ingest
+
+      - name: Build both splitters
+        run: |
+          mkdir -p "$LOGS" bin
+          [ -x /usr/bin/time ] || sudo apt-get install -y -q time
+          cd ingest && rustup toolchain install
+          for pair in base:$BASE_REF new:origin/$NEW_REF; do
+            label=${pair%%:*}; ref=${pair#*:}
+            git fetch -q origin "+refs/heads/*:refs/remotes/origin/*"
+            git checkout -q --detach "$ref"
+            echo "$label $(git rev-parse HEAD)" | tee -a "$LOGS/revisions.txt"
+            cargo build --release --locked --example split_shards
+            cp target/release/examples/split_shards "../bin/$label"
+          done
+
+      - name: Pool the free disk space into one volume
+        run: |
+          set -x
+          gib=$((1024 * 1024 * 1024))
+          root_free=$(df --output=avail -B1 / | tail -1)
+          images=()
+          sudo fallocate -l $((root_free - 6 * gib)) /pool-root.img
+          images+=(/pool-root.img)
+          if [ -n "$(findmnt -n -o SOURCE /mnt)" ] && [ "$(findmnt -n -o SOURCE /mnt)" != "$(findmnt -n -o SOURCE /)" ]; then
+            mnt_free=$(df --output=avail -B1 /mnt | tail -1)
+            sudo fallocate -l $((mnt_free - 1 * gib)) /mnt/pool-mnt.img
+            images+=(/mnt/pool-mnt.img)
+          fi
+          devices=()
+          for image in "${images[@]}"; do
+            devices+=("$(sudo losetup --find --show "$image")")
+          done
+          sudo pvcreate -f "${devices[@]}"
+          sudo vgcreate pool "${devices[@]}"
+          sudo lvcreate -l 100%FREE -n data pool
+          sudo mkfs.ext4 -q -m 0 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard /dev/pool/data
+          sudo mkdir -p "$DATA"
+          sudo mount -o noatime /dev/pool/data "$DATA"
+          sudo chown "$(id -u):$(id -g)" "$DATA"
+          df -h
+
+      - name: Download the extract
+        run: |
+          base="https://download.geofabrik.de/$AREA"
+          curl -fsSL --retry 10 --retry-delay 30 --retry-all-errors -o "$DATA/input.osm.pbf" "$base-latest.osm.pbf"
+          curl -fsSL --retry 10 --retry-delay 30 --retry-all-errors -o "$DATA/input.osm.pbf.md5" "$base-latest.osm.pbf.md5"
+          (cd "$DATA" && echo "$(cut -d' ' -f1 input.osm.pbf.md5)  input.osm.pbf" | md5sum -c -)
+          ls -l "$DATA"
+
+      - name: Split
+        run: |
+          for run in $RUNS; do
+            IFS=: read -r label binary cap hash <<< "$run"
+            echo "== $label: $binary under $cap"
+            cg=/sys/fs/cgroup/split-$label
+            sudo mkdir -p "$cg"
+            echo "$cap" | sudo tee "$cg/memory.max" > /dev/null
+            echo 0 | sudo tee "$cg/memory.swap.max" > /dev/null
+            sudo rm -rf "$DATA/shards"; mkdir -p "$DATA/shards"
+            sync; echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+            (
+              start=$(date +%s)
+              while true; do
+                awk -v t=$(( $(date +%s) - start )) \
+                  '/^anon / {a=$2} /^file / {f=$2} /^file_mapped / {m=$2} END {printf "%d anon_mib=%d file_mib=%d mapped_mib=%d\n", t, a/1048576, f/1048576, m/1048576}' \
+                  "$cg/memory.stat"
+                sleep 2
+              done
+            ) > "$LOGS/$label.mem" 2>&1 &
+            sampler=$!
+            set +e
+            sudo bash -c "echo \$\$ > $cg/cgroup.procs; exec /usr/bin/time -v -o '$LOGS/$label.time' \
+              bin/$binary '$DATA/input.osm.pbf' '$DATA/shards' --balanced $SHARDS --zlib 1" > "$LOGS/$label.json" 2> "$LOGS/$label.err"
+            status=$?
+            set -e
+            kill $sampler || true
+            {
+              echo "exit=$status"
+              echo "memory.peak_mib=$(( $(cat $cg/memory.peak) / 1048576 ))"
+              cat "$cg/memory.events"
+              sudo cat "$LOGS/$label.time" | grep -E "Maximum resident|Elapsed|User time|System time|File system"
+              awk -F'anon_mib=' '{split($2, a, " "); if (a[1] + 0 > m) {m = a[1] + 0; l = $0}} END {print "peak anon: " l}' "$LOGS/$label.mem"
+            } | tee "$LOGS/$label.summary"
+            cat "$LOGS/$label.err"
+            if [ "$hash" = hash ] && [ "$status" = 0 ]; then
+              (cd "$DATA/shards" && sha256sum *.osm.pbf) > "$LOGS/$label.sha256"
+            fi
+            du -sh "$DATA/shards" || true
+          done
+          if cmp "$LOGS/base.sha256" "$LOGS/new.sha256"; then echo "shards identical"; else echo "shards DIFFER"; fi | tee "$LOGS/identity.txt"
+          sudo chown -R "$(id -u):$(id -g)" "$LOGS"
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: splitter-speed
+          path: logs
