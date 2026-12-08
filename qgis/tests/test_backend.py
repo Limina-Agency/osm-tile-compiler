@@ -274,6 +274,18 @@ def test_threads_setting_goes_into_compile(fake_env, tmp_path):
     assert request["threads"] == 3
 
 
+def test_search_index_written_after_compile(fake_backend, fake_env, tmp_path):
+    backend = fake_backend()
+    output = str(tmp_path / "m.pmtiles")
+    result = backend.run(
+        "compile_basemap", jobs.compile_request("/in.pbf", output, "/s", str(tmp_path), search_index=True)
+    )
+    entries = fake_env()
+    assert "searchIndex" not in [entry for entry in entries if "envelope" in entry][0]["envelope"]["request"]
+    assert entries[-1]["argv"] == ["search-index", output, "--json"]
+    assert result["searchIndex"]["argv"][0] == "search-index"
+
+
 def test_noise_lines_are_ignored(fake_backend):
     backend = fake_backend(FAKE_OTC_BEHAVIOR="garbage")
     assert backend.run("pbf_info", {"input": "/a.pbf"})["nodes"] == 30000

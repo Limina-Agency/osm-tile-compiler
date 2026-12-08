@@ -194,9 +194,20 @@ class CliBackend:
                 return self._run_legacy(kind, request, args, progress, cancelled)
             request.pop("geofabrikArea", None)
             request.pop("downloadDir", None)
+            # compile_basemap's request has no search index (the command
+            # line's --search-index): write it after, with `search-index`.
+            search_index = bool(request.pop("searchIndex", False)) if kind == "compile_basemap" else False
             envelope = os.path.join(scratch, "request.json")
             write_envelope(envelope, kind, request)
-            return self._run_envelope(kind, ["--parent-stdin", "--request", envelope], progress, cancelled)
+            result = self._run_envelope(kind, ["--parent-stdin", "--request", envelope], progress, cancelled)
+            if search_index:
+                if progress is not None:
+                    progress(Progress(stage="search_index", message="Writing the search index"))
+                index = self._run_legacy(
+                    "search_index", {}, ["search-index", request["output"], "--json"], progress, cancelled
+                )
+                result = dict(result, searchIndex=index)
+            return result
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
 

@@ -118,7 +118,9 @@ line, each an AND of comma-separated terms: `key`, `key=value`,
 Type `osm ` and a name in the locator bar (Ctrl+K) to search the search
 index beside the open basemaps (`<name>-search.idx`, written by Compile with
 "Also write a search index", PMTiles only) or the index set in the
-settings. It runs `osm-tile-compiler search`, or the wheel's `SearchIndex`
+settings. (Through the envelope, the index is written right after the
+compile with `osm-tile-compiler search-index`, since `compile_basemap`'s
+request has no field for it.) It runs `osm-tile-compiler search`, or the wheel's `SearchIndex`
 when it has one, nearest the map's centre first, and zooms to the hit.
 
 ## Settings

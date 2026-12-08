@@ -422,6 +422,7 @@ def main():
         "diff",
         "apply",
         "style",
+        "search-index",
     ):
         return legacy_command(args)
     sys.stderr.write(f"unknown command '{args[0]}'\n")
