@@ -76,6 +76,11 @@ installed compiler does not offer" setting hides them instead.
 | Merge extracts | `pbf_merge` |
 | Clip extract to PBF | `pbf_clip` |
 | Extract info | `pbf_info` |
+| Package for teams | `compile_basemap`, `compile_data_layers`, `write_style_pack`, `style` (and `osm_edits`, `dem`, `contours`, `pbf_info`, `fetch_extract` when used) |
+| DEM to terrain tiles | `dem` |
+| Contours from DEM | `contours` |
+| Merge DEMs | `raster_mosaic` |
+| Append layers to archive | `append_layers` |
 
 Compile OSM basemap takes a `.osm.pbf` or a Geofabrik region's name, an
 extent (from the canvas, a layer or drawn) and/or a polygon layer, zooms,
@@ -99,6 +104,52 @@ The tag filters of Extract OSM layers and Clip extract to PBF are one per
 line, each an AND of comma-separated terms: `key`, `key=value`,
 `key=v1|v2`, `key!=value`, `!key`, `key=*`; the lines are OR'ed.
 
+### Package for teams
+
+Package for teams writes one folder a field team takes offline:
+
+| File | What it is |
+|---|---|
+| `basemap.pmtiles` | OSM for the area, with the team's edits (`osm_edits` on the edit GeoPackages that Extract OSM layers wrote), the `sar` layer and the "basemap" project layers |
+| `overlay.pmtiles` | The "overlay" project layers: what changes often (sectors, assignments) |
+| `terrain.pmtiles`, `contours.pmtiles` | Raster-dem tiles and contour lines from the elevation rasters |
+| `style/` | An offline MapLibre style pack: hillshade, contours and the layer styles; the overlay's layers draw from an `overlay` source |
+| `qgis/` | MBTiles copies of the vector archives with QML styles, for QGIS and QField |
+| `layer-styles.yml`, `area.geojson` | The layer styles file and the area polygon used |
+| `manifest.json`, `README.txt` | Job name, area, the extract's date, edit counts, build time, the files and their sizes |
+
+The MBTiles copies are made by copying the PMTiles archives' tiles (no
+compiler job converts an archive to MBTiles); "Compile them again" runs
+the compiles a second time with MBTiles outputs, which takes as long as
+the first. The terrain tiles stay PMTiles: QGIS reads them as heights
+through "Show terrain tiles".
+
+The manifest records what each part (basemap, overlay, terrain) was made
+from. A re-run into the same folder keeps a part whose inputs did not
+change, so changing only the overlay layers rebuilds `overlay.pmtiles`, the
+styles and the manifest. "Overlay only" keeps the basemap and terrain even
+when their inputs changed. Everything is built in `.building/` and moved
+into place when every step succeeded, so a failed or cancelled run leaves
+the previous package as it was.
+
+Layer styles come from a layer styles YAML file, or, with "convert the
+layers' QGIS styles", from the layers' QGIS styles when the plugin has the
+converter.
+
+### Terrain
+
+DEM to terrain tiles, Contours from DEM and Merge DEMs take elevation
+rasters (GeoTIFF or COG files, or raster layers of the project) in priority
+order: where they overlap, the first wins. "Heights are above the WGS84
+ellipsoid" (or one vertical datum per raster, `orthometric` or
+`ellipsoidal`) moves GNSS and lidar heights to sea level, and the seam
+blend width feathers the edge where a raster meets the next. Terrain tiles
+open as a raster layer of heights (one float32 band) through `serve` and
+QGIS's XYZ provider with `interpretation=terrariumterrain` (Terrarium) or
+`interpretation=maptilerterrain` (Mapbox Terrain-RGB), so identify,
+profiles and 3D views read elevations. Merge DEMs writes one Cloud
+Optimized GeoTIFF and opens it.
+
 ## Dock panel
 
 *Plugins > OSM Tile Compiler* (or the toolbar button) opens the panel:
@@ -112,6 +163,9 @@ line, each an AND of comma-separated terms: `key`, `key=value`,
   open on a phone. Anyone on the network can reach it while it is on; Stop
   ends it, and so does closing QGIS.
 - **Show PMTiles in QGIS**: shows a PMTiles archive through a local server.
+- **Field teams**: "Package for teams…" opens the Processing dialog with the
+  canvas extent as the area; "Show terrain tiles" adds a terrain archive as
+  an elevation layer.
 
 ## Offline place search
 
