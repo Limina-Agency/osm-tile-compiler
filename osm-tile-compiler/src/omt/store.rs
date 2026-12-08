@@ -5932,7 +5932,15 @@ mod tests {
     fn encoder_holds_dispatch_while_waiting_results_exceed_the_output_budget() {
         use std::sync::atomic::AtomicUsize;
         let started = AtomicUsize::new(0);
+        let finished = AtomicUsize::new(0);
         let started_when_straggler_ends = AtomicUsize::new(0);
+        let wait_for = |count: &AtomicUsize, at_least: usize| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while count.load(AtomicOrdering::SeqCst) < at_least {
+                assert!(std::time::Instant::now() < deadline, "jobs stalled");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
         encode_ordered(
             4,
             Limits {
@@ -5947,17 +5955,27 @@ mod tests {
             |_, index: usize| {
                 started.fetch_add(1, AtomicOrdering::SeqCst);
                 if index == 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    // Held until jobs 1 to 4 are done, then long enough for
+                    // job 5 to start if dispatch did not wait.
+                    wait_for(&finished, 4);
+                    std::thread::sleep(std::time::Duration::from_millis(200));
                     started_when_straggler_ends
                         .store(started.load(AtomicOrdering::SeqCst), AtomicOrdering::SeqCst);
+                } else {
+                    finished.fetch_add(1, AtomicOrdering::SeqCst);
                 }
                 Ok(4)
             },
             |_| Ok(()),
             |stream| {
                 (0..8).try_for_each(|index| {
-                    // Each job's result is in before the next is sent.
-                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    // Each job's result is in before the next is sent: the
+                    // job before has finished, and the pause covers its
+                    // result reaching the channel.
+                    if (2..=5).contains(&index) {
+                        wait_for(&finished, index - 1);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
                     stream.send(index, 1)
                 })
             },
