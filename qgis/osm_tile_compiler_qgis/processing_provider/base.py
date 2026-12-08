@@ -236,8 +236,9 @@ class OtcAlgorithm(QgsProcessingAlgorithm):
 
     def load_on_completion(self, kind, path, name, style=None):
         """Loads ``path`` into the project after the run: ``kind`` is
-        ``tiles`` (MBTiles), ``pmtiles`` (through a local server) or
-        ``vector`` (GeoPackage, GeoJSON)."""
+        ``tiles`` (MBTiles), ``pmtiles`` (through a local server),
+        ``terrain`` (a raster-dem archive as heights, through a local
+        server), ``raster`` (a GeoTIFF) or ``vector`` (GeoPackage, GeoJSON)."""
         self._to_load.append((kind, path, name, style))
 
     def style_for(self, path, feedback, sar=False, tile_format=None):
@@ -264,6 +265,16 @@ class OtcAlgorithm(QgsProcessingAlgorithm):
                     from ..serving import manager
 
                     layer, warnings = manager().pmtiles_layer(path, name, style)
+                    layers = [layer] if layer.isValid() else []
+                elif kind == "terrain":
+                    from ..serving import manager
+
+                    layer, warnings = manager().terrain_layer(path, name)
+                    layers = [layer] if layer.isValid() else []
+                elif kind == "raster":
+                    from qgis.core import QgsRasterLayer
+
+                    layer, warnings = QgsRasterLayer(path, name, "gdal"), []
                     layers = [layer] if layer.isValid() else []
                 else:
                     layers, warnings = vector_layers(path, name), []
