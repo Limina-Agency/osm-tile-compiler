@@ -1489,6 +1489,7 @@ impl Store {
                 merge_prefetched(&self.runs, threads, control, |encoded| {
                     if tile_id.is_some_and(|id| id != encoded.key.tile_id) {
                         let id = tile_id.unwrap();
+                        let weight = job_weight(&tile, tile_bytes);
                         let job = TileJob {
                             id,
                             records: std::mem::take(&mut tile),
@@ -1497,7 +1498,7 @@ impl Store {
                                 None => None,
                             },
                         };
-                        stream.send(job, tile_bytes)?;
+                        stream.send(job, weight)?;
                         tile_bytes = 0;
                     }
                     tile_id = Some(encoded.key.tile_id);
@@ -1513,13 +1514,14 @@ impl Store {
                         Some(reuse) => reuse.take(id)?,
                         None => None,
                     };
+                    let weight = job_weight(&tile, tile_bytes);
                     stream.send(
                         TileJob {
                             id,
                             records: tile,
                             old,
                         },
-                        tile_bytes,
+                        weight,
                     )?;
                 }
                 Ok(())
@@ -1665,6 +1667,13 @@ fn merge_groups(
         .map_or(Ok(()), |(_, error)| Err(error))
 }
 
+/// What a tile job of `records`, whose payloads take `payload_bytes`, holds
+/// in memory while it waits, as the encode stream's byte budget counts it:
+/// at z14 a record's own fields can take more than its payload.
+fn job_weight(records: &[EncodedRecord], payload_bytes: usize) -> usize {
+    payload_bytes.saturating_add(records.len() * size_of::<EncodedRecord>())
+}
+
 // Tiles in flight (dispatched but not yet written) are capped at this many per
 // encoder thread, so a slow tile blocks writing but not dispatch of later ones.
 // On a coast, a heavy tile among thousands of cheap sea tiles used to stop
@@ -1674,9 +1683,9 @@ fn merge_groups(
 const TILE_WINDOW_PER_THREAD: usize = 256;
 // Encoded tiles waiting for an earlier one before they are written are held
 // to this many bytes, whatever the window allows.
-const PENDING_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+const PENDING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
-// The byte budget counts serialized input bytes, not heap/RSS. A single
+// The byte budget counts input bytes as `job_weight` does. A single
 // oversized tile still runs, alone: the merge loop holds at most one more tile
 // while it assembles the next job.
 struct TileJob {
