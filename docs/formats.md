@@ -14,8 +14,8 @@ they don't know. Note every bump in `CHANGELOG.md`.
 
 | Format | Where it is | Version now | Constant | Pinned by |
 |---|---|---|---|---|
-| Worker protocol | The request JSON a host passes with `--request` (which `compile --request` also reads), and the JSON lines on stdout, each with `protocolVersion`; error events carry `errorKind`, one of `CompileError::kind`'s identifiers | 1 | `PROTOCOL_VERSION` (`src/main.rs`) | `tests/cli.rs` |
-| C ABI | `osm-tile-compiler-ffi`: the header's functions and `OTC_*` numbers, and the envelope (`abiVersion`), progress, result and error JSON; see `docs/c-abi.md` | 1 | `ABI_VERSION` (`osm-tile-compiler-ffi/src/lib.rs`), `OTC_ABI_VERSION` (the header) | `osm-tile-compiler-ffi/tests/header.rs` |
+| Worker protocol | The request JSON a host passes with `--request` (a compile request, which `compile --request` also reads, or a jobs envelope), and the JSON lines on stdout, each with `protocolVersion`; error events carry `errorKind`, one of `CompileError::kind`'s identifiers or `internal`. See [The worker protocol](#the-worker-protocol) | 1 | `PROTOCOL_VERSION` (`src/jobs/mod.rs`) | `tests/cli.rs` |
+| C ABI | `osm-tile-compiler-ffi`: the header's functions and `OTC_*` numbers, and the envelope (`abiVersion`), progress, result and error JSON; see `docs/c-abi.md`. The worker takes the same envelope | 1 | `ABI_VERSION` (`src/jobs/mod.rs`, re-exported by `osm-tile-compiler-ffi/src/lib.rs`), `OTC_ABI_VERSION` (the header) | `osm-tile-compiler-ffi/tests/header.rs` |
 | Basemap manifest | `BasemapOutput::manifest()`, written by the worker to the request's `manifestPath`; `format` is `basemap-manifest` | `formatVersion` 1 | `MANIFEST_FORMAT`, `MANIFEST_VERSION` | `tests/formats.rs`, `tests/embedding.rs` |
 | Building-level archives | The PMTiles metadata `{"format":"building-levels","version":1,"source_layer":"building"}` | 1 | `BUILDING_LEVELS_FORMAT`, `BUILDING_LEVELS_VERSION` | `tests/formats.rs`, `src/building_levels.rs`, `tests/building_levels.rs` |
 | Search indexes | `<NAME>-search.idx` beside an archive: the magic `OTCSRCH\0`, a `u32` version, a section table, a JSON metadata section whose `format` is `search-index`, then fixed record rows, records, a dictionary and postings (`docs/search.md`). The text folding is part of the format | 1 | `SEARCH_INDEX_FORMAT`, `SEARCH_INDEX_VERSION` | `tests/formats.rs`, `tests/search.rs` |
@@ -36,6 +36,42 @@ The worker rejects request fields it doesn't know. A host that sends a new
 field therefore needs a worker that knows it, which holds when they ship
 together. The protocol version guards the stdout events and the meaning of
 existing fields.
+
+## The worker protocol
+
+`osm-tile-compiler [--parent-stdin] --request <request.json>` reads one of
+two request shapes:
+
+- A compile request (`inputPbfPath`, `sourcesDir`, `outputPmtilesPath`,
+  `tempDir`, `manifestPath` and the optional fields in
+  `src/worker_request.rs`). The worker writes the manifest to
+  `manifestPath` and prints
+  `{"protocolVersion":1,"event":"progress","stage":"<message>","percent":<0..1 or null>,"message":"<message>"}`
+  once per stage (and with the download's fraction while it downloads), then
+  `{"protocolVersion":1,"event":"complete","tilesWritten":N,"featuresEmitted":N}`.
+- A jobs envelope, `{"abiVersion": 1, "kind": "...", "request": {...}}`,
+  the C ABI's (`docs/c-abi.md`), for any kind `capabilities` lists; a
+  request with an `abiVersion` is an envelope. The worker prints
+  `{"protocolVersion":1,"event":"progress","kind":"...","stage":"<id or null>","message":"...","fraction":<0..1 or null>,"overall":<0..1 or null>}`
+  while the job runs (at most every 100 ms within a stage), then one
+  `{"protocolVersion":1,"event":"result","kind":"...","result":{...}}`,
+  where `result` is what the C ABI's result holds for that kind.
+
+A request that fails ends with one
+`{"protocolVersion":1,"event":"error","errorKind":"...","message":"..."}`
+and exit status 1, or 130 when it was cancelled. For an envelope the error
+event also has `kind` (the kind asked for, or `null` when it is not one
+the worker runs) and `stage` (the compile stage it failed in, or `null`). A
+request refused before it runs, for an unknown field, a bad value or an
+output that already exists, fails with `invalid_request` and no progress
+events. With `--parent-stdin`, closing stdin cancels the job, whatever its
+kind; the worker exits within ten seconds even if the job cannot stop part
+way. Ctrl-C, SIGTERM and SIGHUP cancel it too.
+
+`capabilities --json` prints what a build runs, and the `capabilities` kind
+returns the same:
+`{"version":"0.6.0","protocolVersion":1,"abiVersion":1,"jobKinds":[...],"tileFormats":["mvt","mlt"],"schemas":["openmaptiles","shortbread"],"outputFormats":["pmtiles","mbtiles"]}`.
+New kinds and formats are added to its lists without a version change.
 
 The command line's `--json` output (`compile`, `inspect`, `verify`) carries
 no version. It follows the crate's semantic versioning.

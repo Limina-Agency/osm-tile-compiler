@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- The worker (`osm-tile-compiler [--parent-stdin] --request req.json`) runs
+  every job kind of the C ABI: a request file holding the C ABI's envelope
+  `{"abiVersion": 1, "kind": "...", "request": {...}}` runs that kind, with
+  `progress` events (stage, message, fraction, overall) while it runs, then
+  one `result` event with the kind's result, or one `error` event with its
+  `errorKind`, `kind` and `stage`. Closing stdin under `--parent-stdin`
+  cancels any kind. The compile request and its events are unchanged, and
+  the protocol stays at version 1 (`docs/formats.md`).
+- `capabilities [--json]` prints the version, the worker protocol and C ABI
+  versions, the job kinds the worker and the C ABI run, and the tile
+  formats, built-in schemas and archive formats this build writes, for hosts
+  that hide what a build lacks. It is also a job kind, `capabilities`.
+- The job kinds live in the library's `osm_tile_compiler::jobs` module,
+  shared by the C ABI and the worker, with an adapter for operations that
+  follow the `run_foo(request, progress, cancelled)` convention.
+
 ## 0.6.0 (2026-12-02)
 
 ### Changed

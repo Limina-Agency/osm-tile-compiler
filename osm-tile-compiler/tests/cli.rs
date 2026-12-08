@@ -2,7 +2,8 @@
 //! handling, a real `compile` of `fixtures/monaco.osm.pbf` against synthetic
 //! supplemental inputs, the `style` it is drawn with, a delta between two
 //! compiles, an area cut out of a compile, locally and over HTTP range
-//! requests, and the desktop worker protocol's argument errors.
+//! requests, and the desktop worker protocol: its argument errors, and the
+//! job envelopes it runs.
 
 mod common;
 
@@ -1582,6 +1583,288 @@ fn compile_request_runs_a_worker_request() {
         text(&output.stderr).contains("Invalid compiler request"),
         "{output:?}"
     );
+}
+
+/// Runs the worker on a request file holding `request`, and returns its exit
+/// status and its stdout's events.
+fn run_worker(dir: &Path, request: &serde_json::Value) -> (Option<i32>, Vec<serde_json::Value>) {
+    let path = dir.join("worker-request.json");
+    std::fs::write(&path, request.to_string()).unwrap();
+    let output = run::<[&OsStr; 2], _>(["--request".as_ref(), path.as_os_str()]);
+    let events = text(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (output.status.code(), events)
+}
+
+/// The worker takes the C ABI's envelope for every job kind: progress
+/// events with stage ids, then one result event, or one error event.
+#[test]
+fn the_worker_runs_envelopes_of_every_kind() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = temp.path().join("monaco.pmtiles");
+    let (status, events) = run_worker(
+        temp.path(),
+        &serde_json::json!({
+            "abiVersion": 1,
+            "kind": "compile_basemap",
+            "request": {
+                "inputPbf": monaco_pbf(),
+                "output": archive,
+                "sources": temp.path().join("sources"),
+                "tempDir": temp.path().join("temp"),
+                "omitSources": ["water_polygons", "natural_earth", "lake_centerlines"],
+                "threads": 2,
+                "zoom": { "max": 10 },
+            },
+        }),
+    );
+    assert_eq!(status, Some(0), "{events:?}");
+    let (last, progress) = events.split_last().unwrap();
+    assert!(!progress.is_empty(), "{events:?}");
+    for event in progress {
+        assert_eq!(event["protocolVersion"], 1, "{event}");
+        assert_eq!(event["event"], "progress", "{event}");
+        assert_eq!(event["kind"], "compile_basemap", "{event}");
+        assert!(event["message"].is_string(), "{event}");
+    }
+    assert!(
+        progress.iter().any(|event| event["stage"] == "read_osm"),
+        "{events:?}"
+    );
+    assert_eq!(last["protocolVersion"], 1);
+    assert_eq!(last["event"], "result", "{last}");
+    assert_eq!(last["kind"], "compile_basemap");
+    assert_eq!(last["result"]["format"], "basemap-manifest");
+    assert_eq!(last["result"]["archive"], serde_json::json!(archive));
+    assert!(last["result"]["result"]["tiles"].as_u64().unwrap() > 0);
+    assert!(archive.is_file());
+
+    // inspect, on the archive it wrote: the report `inspect --json` prints.
+    let (status, events) = run_worker(
+        temp.path(),
+        &serde_json::json!({
+            "abiVersion": 1, "kind": "inspect", "request": { "archive": archive },
+        }),
+    );
+    assert_eq!(status, Some(0), "{events:?}");
+    let last = events.last().unwrap();
+    assert_eq!(last["event"], "result", "{last}");
+    assert_eq!(last["kind"], "inspect");
+    assert_eq!(last["result"]["problem_count"], 0, "{last}");
+    assert_eq!(
+        last["result"]["zooms"],
+        serde_json::json!([0, 10]),
+        "{last}"
+    );
+    let inspected = run(["inspect".as_ref(), archive.as_os_str(), "--json".as_ref()]);
+    let printed: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert_eq!(last["result"], printed);
+
+    // capabilities, as `capabilities --json` prints them.
+    let (status, events) = run_worker(
+        temp.path(),
+        &serde_json::json!({ "abiVersion": 1, "kind": "capabilities" }),
+    );
+    assert_eq!(status, Some(0), "{events:?}");
+    let printed = run(["capabilities", "--json"]);
+    assert!(printed.status.success());
+    let capabilities: serde_json::Value = serde_json::from_slice(&printed.stdout).unwrap();
+    let lines = text(&run(["capabilities"]).stdout);
+    assert!(lines.contains("Job kinds: compile_basemap, "), "{lines}");
+    assert_eq!(
+        events,
+        [serde_json::json!({
+            "protocolVersion": 1, "event": "result", "kind": "capabilities", "result": capabilities,
+        })]
+    );
+
+    // Envelopes and requests that cannot run: one error event, before any
+    // work, naming the kind when it is one the worker knows.
+    let null = serde_json::Value::Null;
+    for (request, kind, error_kind, expected) in [
+        (
+            serde_json::json!({ "abiVersion": 2, "kind": "inspect", "request": {} }),
+            serde_json::json!("inspect"),
+            "invalid_request",
+            "C ABI version 2",
+        ),
+        (
+            serde_json::json!({ "abiVersion": 1, "kind": "nope" }),
+            null.clone(),
+            "invalid_request",
+            "Unknown request kind 'nope'",
+        ),
+        (
+            serde_json::json!({ "abiVersion": 1, "kind": "inspect", "extra": 1 }),
+            serde_json::json!("inspect"),
+            "invalid_request",
+            "unknown field `extra`",
+        ),
+        (
+            serde_json::json!({ "abiVersion": 1, "request": {} }),
+            null.clone(),
+            "invalid_request",
+            "missing field `kind`",
+        ),
+        (
+            serde_json::json!({
+                "abiVersion": 1, "kind": "extract",
+                "request": { "source": archive, "output": archive },
+            }),
+            serde_json::json!("extract"),
+            "invalid_request",
+            "refusing to replace",
+        ),
+        (
+            serde_json::json!({
+                "abiVersion": 1, "kind": "verify",
+                "request": { "archive": temp.path().join("missing.pmtiles") },
+            }),
+            serde_json::json!("verify"),
+            "failed",
+            "missing.pmtiles",
+        ),
+    ] {
+        let (status, events) = run_worker(temp.path(), &request);
+        assert_eq!(status, Some(1), "{request}: {events:?}");
+        let (last, before) = events.split_last().unwrap();
+        assert_eq!(last["protocolVersion"], 1, "{last}");
+        assert_eq!(last["event"], "error", "{last}");
+        assert_eq!(last["kind"], kind, "{last}");
+        assert!(last["stage"].is_null(), "{last}");
+        assert_eq!(last["errorKind"], error_kind, "{last}");
+        let message = last["message"].as_str().unwrap();
+        assert!(message.contains(expected), "{request}: {message}");
+        // Refused requests do no work, so report no progress.
+        if error_kind == "invalid_request" {
+            assert!(before.is_empty(), "{events:?}");
+        }
+    }
+    let left: std::collections::BTreeSet<_> = std::fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        left,
+        ["monaco.pmtiles", "worker-request.json"]
+            .map(String::from)
+            .into()
+    );
+}
+
+/// Closing stdin under `--parent-stdin` cancels any job: here a
+/// `fetch_extract` download from a server that never finishes sending. The
+/// worker ends with a `cancelled` error event and status 130, and leaves no
+/// partial download.
+#[test]
+fn closing_stdin_cancels_a_job() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let index =
+        std::fs::read_to_string(monaco_pbf().with_file_name("geofabrik-index-v1-nogeom.json"))
+            .unwrap()
+            .replace("https://download.geofabrik.de", &base);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let index = index.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                if request_line.contains("/index-v1-nogeom.json") {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{index}",
+                        index.len()
+                    );
+                    return;
+                }
+                // The extract: a gigabyte promised, 16 KiB every 20 ms.
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\nConnection: close\r\n\r\n"
+                );
+                let chunk = vec![0_u8; 16 * 1024];
+                while stream.write_all(&chunk).is_ok() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let downloads = temp.path().join("downloads");
+    let request = temp.path().join("request.json");
+    std::fs::write(
+        &request,
+        serde_json::json!({
+            "abiVersion": 1,
+            "kind": "fetch_extract",
+            "request": {
+                "directory": downloads,
+                "area": "monaco",
+                "indexUrl": format!("{base}/index-v1-nogeom.json"),
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_osm-tile-compiler"));
+    command
+        .args([
+            "--parent-stdin".as_ref(),
+            "--request".as_ref(),
+            request.as_os_str(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    for proxy in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
+        command.env_remove(proxy).env_remove(proxy.to_lowercase());
+    }
+    let mut child = command.spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut seen = Vec::new();
+    // Under way once some of the extract has arrived.
+    loop {
+        let mut line = String::new();
+        assert!(stdout.read_line(&mut line).unwrap() > 0, "{seen:?}");
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+        seen.push(event.clone());
+        assert_eq!(event["event"], "progress", "{seen:?}");
+        if event["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("Downloaded"))
+        {
+            break;
+        }
+    }
+    drop(stdin);
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+    let status = child.wait().unwrap();
+    let last: serde_json::Value = serde_json::from_str(rest.lines().last().unwrap()).unwrap();
+    assert_eq!(status.code(), Some(130), "{rest}");
+    assert_eq!(last["event"], "error", "{last}");
+    assert_eq!(last["errorKind"], "cancelled", "{last}");
+    assert_eq!(last["kind"], "fetch_extract", "{last}");
+    let left: Vec<_> = std::fs::read_dir(&downloads)
+        .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "left behind: {left:?}");
 }
 
 /// Ctrl-C during a compile stops it with status 130 and leaves nothing

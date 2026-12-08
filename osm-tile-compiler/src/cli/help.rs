@@ -24,6 +24,7 @@ Usage:
   osm-tile-compiler keygen <FILE.key>
   osm-tile-compiler sign <FILE> --key <FILE.key> [--json]
   osm-tile-compiler verify-signature <FILE> [--trusted-key <KEY>]... [--signature <FILE.sig>] [--json]
+  osm-tile-compiler capabilities [--json]
   osm-tile-compiler completions <bash|zsh|fish>
   osm-tile-compiler help | --help
   osm-tile-compiler --version";
@@ -55,6 +56,7 @@ Usage:
   osm-tile-compiler keygen <FILE.key>
   osm-tile-compiler sign <FILE> --key <FILE.key> [--json]
   osm-tile-compiler verify-signature <FILE> [--trusted-key <KEY>]... [--signature <FILE.sig>] [--json]
+  osm-tile-compiler capabilities [--json]
   osm-tile-compiler completions <bash|zsh|fish>
   osm-tile-compiler help | --help
   osm-tile-compiler --version
@@ -116,6 +118,10 @@ Commands:
   verify-signature Check FILE's signatures (a delta's own, or FILE.sig's):
                    exits with 1 unless every signature matches and, with
                    --trusted-key, one is by a trusted key
+  capabilities     Print this build's version, worker protocol and C ABI
+                   versions, the job kinds the worker runs, and the tile
+                   formats, schemas and archive formats it writes; --json
+                   for hosts that hide what a build lacks
   completions      Print a completion script for bash, zsh or fish:
                    'source <(osm-tile-compiler completions bash)' in
                    ~/.bashrc, the same with zsh in ~/.zshrc, or
@@ -425,7 +431,9 @@ scratch space and partial outputs; press it twice to quit at once.
 
 Apps can run this binary as a worker with
 `[--parent-stdin] --request <request.json>`; that mode reports JSON lines on
-stdout.";
+stdout. The request is a compile request, or the C ABI's envelope
+{\"abiVersion\": 1, \"kind\": ..., \"request\": {...}} for any job kind that
+capabilities lists. With --parent-stdin, closing stdin cancels the job.";
 
 /// `names` joined by commas, in lines that fit the help's width after the
 /// label they follow.

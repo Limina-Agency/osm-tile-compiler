@@ -661,7 +661,16 @@ Apps that would rather run a separate process can start the binary as a
 worker (`--request <request.json>`), which reports progress as JSON lines on
 stdout. `compile --request <request.json>` runs the same request from a
 terminal, with the command line's progress instead, and writes the manifest
-where the request says: handy to rerun what an app asked for. [`docs/formats.md`](docs/formats.md) describes the request, the manifest and the other
+where the request says: handy to rerun what an app asked for.
+
+The worker also takes the C ABI's envelope, `{"abiVersion": 1, "kind":
+"inspect", "request": {"archive": "/data/monaco.pmtiles"}}`, for every kind
+the C ABI runs ([`docs/c-abi.md`](docs/c-abi.md)): it prints `progress`
+events, then one `result` event holding the kind's result or one `error`
+event. With `--parent-stdin`, closing stdin cancels the job, as it does a
+compile. `osm-tile-compiler capabilities --json` lists the kinds, tile
+formats, schemas and archive formats a build has, so a host such as a QGIS
+plugin can offer only what the binary it found can do. [`docs/formats.md`](docs/formats.md) describes the request, the manifest and the other
 formats the compiler writes, and how their versions change.
 
 ### From Python

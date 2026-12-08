@@ -1,13 +1,14 @@
 //! The human command line: `compile`, `building-levels`, `search-index`,
 //! `search`, `fetch-sources`, `style`, `inspect`, `verify`, `extract`, `diff`,
 //! `apply`, `update`, `serve`, `martin-config`, `keygen`, `sign`, `verify-signature`,
-//! `completions`, `help`, `--version`.
+//! `capabilities`, `completions`, `help`, `--version`.
 //! Progress goes to stderr; stdout carries only what was asked for (help,
 //! the version, `--json`). Usage errors exit with 2, failures with 1, and
 //! a command stopped by Ctrl-C with 130 (see `interrupt`).
 mod archive;
 mod args;
 mod building_levels;
+mod capabilities;
 mod compile;
 mod data_layers;
 mod help;
@@ -78,6 +79,9 @@ enum Command {
     Serve(serve::ServeArgs),
     MartinConfig(martin::MartinArgs),
     Completions(String),
+    Capabilities {
+        json: bool,
+    },
     Keygen(PathBuf),
     Sign {
         file: PathBuf,
@@ -147,6 +151,7 @@ pub fn main(args: Vec<OsString>) -> i32 {
             signature,
             json,
         } => verify_signature(&file, &trusted, signature.as_deref(), json),
+        Command::Capabilities { json } => capabilities::run(json),
         Command::Completions(shell) => {
             let script = crate::completions::script(&shell, NAME).expect("checked when parsed");
             print!("{script}");
@@ -197,6 +202,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         Some("martin-config") => martin::parse(rest),
         Some("keygen") => parse_keygen(rest),
         Some(name @ ("sign" | "verify-signature")) => parse_signature_command(name, rest),
+        Some("capabilities") => capabilities::parse(rest),
         Some("completions") => parse_completions(rest),
         _ => Err(format!("unknown command '{}'", first.to_string_lossy())),
     }

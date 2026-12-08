@@ -257,6 +257,12 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
     },
     Command {
+        name: "capabilities",
+        about: "Print the job kinds and formats this build runs",
+        arguments: Flag,
+        options: &[("--json", Flag)],
+    },
+    Command {
         name: "completions",
         about: "Print a shell completion script",
         arguments: Words(SHELLS),
