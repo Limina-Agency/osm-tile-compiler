@@ -1394,9 +1394,13 @@ impl Store {
         let old_archive = reuse.as_ref().map(|reuse| reuse.archive.clone());
         let encoded = encode_ordered(
             threads,
-            threads.saturating_mul(TILE_WINDOW_PER_THREAD),
-            CHUNK_BYTES,
-            PENDING_OUTPUT_BYTES,
+            Limits {
+                window: threads.saturating_mul(TILE_WINDOW_PER_THREAD),
+                bytes: CHUNK_BYTES,
+                wide_window: threads.saturating_mul(WIDE_WINDOW_PER_THREAD),
+                wide_bytes: WIDE_WINDOW_BYTES,
+                output: PENDING_OUTPUT_BYTES,
+            },
             &|(_, tile, _): &(u64, Option<EncodedTile>, Option<TileEntry>)| {
                 tile.as_ref().map_or(0, |tile| tile.bytes.len())
             },
@@ -1646,14 +1650,47 @@ fn job_weight(records: &[EncodedRecord], payload_bytes: usize) -> usize {
 
 // Tiles in flight (dispatched but not yet written) are capped at this many per
 // encoder thread, so a slow tile blocks writing but not dispatch of later ones.
+const TILE_WINDOW_PER_THREAD: usize = 8;
+// Past that, up to this many per thread while the tiles in flight hold at most
+// `WIDE_WINDOW_BYTES`: small tiles keep the encoders busy behind a heavy one.
 // On a coast, a heavy tile among thousands of cheap sea tiles used to stop
-// dispatch within milliseconds at 8 per thread, leaving the other encoders
-// idle: an area of the Baltic and its coasts spent 27% less time in the stage
-// at 256 than at 8, with the encoders 3.6 rather than 2.8 of 4 cores busy.
-const TILE_WINDOW_PER_THREAD: usize = 256;
+// dispatch within milliseconds, leaving the other encoders idle: an area of
+// the Baltic and its coasts spent 27% less time in the stage at 256 than at 8,
+// with the encoders 3.6 rather than 2.8 of 4 cores busy. Dense land tiles
+// stay within the narrow window, and memory where it was.
+const WIDE_WINDOW_PER_THREAD: usize = 256;
+const WIDE_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 // Encoded tiles waiting for an earlier one before they are written are held
 // to this many bytes, whatever the window allows.
 const PENDING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+
+/// How far `encode_ordered` dispatches ahead of the job being written.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Jobs in flight (dispatched, not yet written), and the input bytes of
+    /// those not yet finished: a job larger than `bytes` runs alone.
+    window: usize,
+    bytes: usize,
+    /// More jobs in flight, up to `wide_window`, while their input bytes stay
+    /// within `wide_bytes` and the finished results waiting on an earlier one
+    /// weigh at most `output` by `encode_ordered`'s `weigh`.
+    wide_window: usize,
+    wide_bytes: usize,
+    output: usize,
+}
+impl Limits {
+    /// `window` jobs and `bytes`, no wider window, no output limit.
+    #[cfg(test)]
+    fn narrow(window: usize, bytes: usize) -> Self {
+        Self {
+            window,
+            bytes,
+            wide_window: window,
+            wide_bytes: 0,
+            output: usize::MAX,
+        }
+    }
+}
 
 // The byte budget counts input bytes as `job_weight` does. A single
 // oversized tile still runs, alone: the merge loop holds at most one more tile
@@ -1694,22 +1731,25 @@ struct Stream<'a, J, R, W> {
     sent: usize,
     written: usize,
     queued_bytes: usize,
-    window: usize,
-    byte_budget: usize,
-    /// The weight `weigh` gives the results in `pending`, and their limit.
+    limits: Limits,
+    /// The weight `weigh` gives the results in `pending`.
     pending_bytes: usize,
-    output_budget: usize,
     weigh: &'a dyn Fn(&R) -> usize,
 }
 impl<J, R, W: FnMut(R) -> Result<(), String>> Stream<'_, J, R, W> {
     /// Queues a job of `bytes` input bytes, first writing finished tiles while
-    /// the window, the byte budget or the output budget is full. A job larger
-    /// than the budget is queued only when nothing else is.
+    /// the limits are reached. A job larger than the byte limit is queued only
+    /// when nothing else is.
     fn send(&mut self, job: J, bytes: usize) -> Result<(), String> {
-        while self.sent - self.written >= self.window
-            || (self.queued_bytes > 0 && self.queued_bytes.saturating_add(bytes) > self.byte_budget)
-            || self.pending_bytes > self.output_budget
-        {
+        loop {
+            let (limits, in_flight) = (self.limits, self.sent - self.written);
+            let queued = self.queued_bytes.saturating_add(bytes);
+            let narrow = in_flight < limits.window.max(1)
+                && (self.queued_bytes == 0 || queued <= limits.bytes);
+            let wide = in_flight < limits.wide_window && queued <= limits.wide_bytes;
+            if narrow || (wide && self.pending_bytes <= limits.output) {
+                break;
+            }
             self.receive()?;
         }
         self.jobs
@@ -1757,20 +1797,16 @@ impl<J, R, W: FnMut(R) -> Result<(), String>> Stream<'_, J, R, W> {
 }
 
 /// Runs `produce` on this thread to feed jobs to `threads` encoder threads and
-/// passes each result to `write` strictly in the order the jobs were sent. At
-/// most `window` jobs are in flight; unless one job alone exceeds it,
-/// `byte_budget` input bytes are queued; and dispatch waits while finished
-/// results waiting on an earlier one weigh more than `output_budget` by
-/// `weigh`. Each encoder owns the state `init`
+/// passes each result to `write` strictly in the order the jobs were sent, as
+/// far ahead of the job being written as `limits` allow. Each encoder owns
+/// the state `init`
 /// builds. `produce` must return any error `Stream::send` gives it. The first
 /// error in job order wins, with `produce`'s own error after all queued jobs.
 /// A panicking encoder counts as a failed job, so nothing waits forever.
 #[allow(clippy::too_many_arguments)]
 fn encode_ordered<J: Send, R: Send, S, W: FnMut(R) -> Result<(), String>>(
     threads: usize,
-    window: usize,
-    byte_budget: usize,
-    output_budget: usize,
+    limits: Limits,
     weigh: &dyn Fn(&R) -> usize,
     init: impl Fn() -> S + Sync,
     encode: impl Fn(&mut S, J) -> Result<R, String> + Sync,
@@ -1814,10 +1850,8 @@ fn encode_ordered<J: Send, R: Send, S, W: FnMut(R) -> Result<(), String>>(
             sent: 0,
             written: 0,
             queued_bytes: 0,
-            window: window.max(1),
-            byte_budget,
+            limits,
             pending_bytes: 0,
-            output_budget,
             weigh,
         };
         let produced = produce(&mut stream);
@@ -5771,9 +5805,7 @@ mod tests {
         let mut written = vec![];
         let result = encode_ordered(
             threads,
-            window,
-            byte_budget,
-            usize::MAX,
+            Limits::narrow(window, byte_budget),
             &|_| 0,
             || (),
             run_job,
@@ -5807,9 +5839,7 @@ mod tests {
         let started_when_straggler_ends = AtomicUsize::new(0);
         encode_ordered(
             4,
-            3,
-            usize::MAX,
-            usize::MAX,
+            Limits::narrow(3, usize::MAX),
             &|_| 0,
             || (),
             |_, index: usize| {
@@ -5830,15 +5860,58 @@ mod tests {
         assert_eq!(started.load(AtomicOrdering::SeqCst), 8);
     }
     #[test]
+    fn encoder_widens_its_window_for_small_jobs_within_their_budgets() {
+        use std::sync::atomic::AtomicUsize;
+        // Narrow window of 2; wider to 6 while at most 10 bytes are queued.
+        let limits = Limits {
+            window: 2,
+            bytes: 100,
+            wide_window: 6,
+            wide_bytes: 10,
+            output: usize::MAX,
+        };
+        for (bytes, expected) in [(1, 6), (20, 2)] {
+            let started = AtomicUsize::new(0);
+            let started_when_straggler_ends = AtomicUsize::new(0);
+            encode_ordered(
+                8,
+                limits,
+                &|_| 0,
+                || (),
+                |_, index: usize| {
+                    started.fetch_add(1, AtomicOrdering::SeqCst);
+                    if index == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        started_when_straggler_ends
+                            .store(started.load(AtomicOrdering::SeqCst), AtomicOrdering::SeqCst);
+                    }
+                    Ok(())
+                },
+                |_| Ok(()),
+                |stream| (0..10).try_for_each(|index| stream.send(index, bytes)),
+            )
+            .unwrap();
+            // 1-byte jobs fill the wide window behind job 0; 20-byte ones,
+            // past the wide budget, only the narrow one.
+            let seen = started_when_straggler_ends.load(AtomicOrdering::SeqCst);
+            assert_eq!(seen, expected, "{bytes}-byte jobs");
+            assert_eq!(started.load(AtomicOrdering::SeqCst), 10);
+        }
+    }
+    #[test]
     fn encoder_holds_dispatch_while_waiting_results_exceed_the_output_budget() {
         use std::sync::atomic::AtomicUsize;
         let started = AtomicUsize::new(0);
         let started_when_straggler_ends = AtomicUsize::new(0);
         encode_ordered(
             4,
-            100,
-            usize::MAX,
-            10,
+            Limits {
+                window: 1,
+                bytes: usize::MAX,
+                wide_window: 100,
+                wide_bytes: usize::MAX,
+                output: 10,
+            },
             &|weight: &usize| *weight,
             || (),
             |_, index: usize| {
@@ -5861,7 +5934,8 @@ mod tests {
         )
         .unwrap();
         // Jobs 1 to 4 finished behind job 0, 16 bytes waiting: past the
-        // budget of 10, job 5 waited for job 0, though the window had room.
+        // budget of 10, job 5 waited for job 0, though the wide window had
+        // room.
         assert_eq!(started_when_straggler_ends.load(AtomicOrdering::SeqCst), 5);
         assert_eq!(started.load(AtomicOrdering::SeqCst), 8);
     }
@@ -5872,9 +5946,7 @@ mod tests {
             events.lock().unwrap().clear();
             encode_ordered(
                 2,
-                8,
-                10,
-                usize::MAX,
+                Limits::narrow(8, 10),
                 &|_| 0,
                 || (),
                 |_, index: usize| {
