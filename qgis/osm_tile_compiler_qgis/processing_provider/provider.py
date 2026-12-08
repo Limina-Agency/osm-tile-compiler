@@ -8,6 +8,9 @@ from .. import settings
 from ..backend import BackendError
 from .algorithms import ALGORITHMS
 from .base import ICON, tr
+from .package_algorithms import PACKAGE_ALGORITHMS
+
+ALGORITHMS = ALGORITHMS + PACKAGE_ALGORITHMS
 
 try:
     from processing.core.ProcessingConfig import ProcessingConfig, Setting
