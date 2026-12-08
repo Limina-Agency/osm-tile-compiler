@@ -364,6 +364,12 @@ fn block_styles(styles: &[crate::style_blocks::LayerStyle]) -> (Vec<Rule>, Vec<L
     };
     for style in styles {
         let layer: Cow<'static, str> = style.layer.clone().into();
+        // Point labels go beside the layer's circles rather than over them.
+        let point_placement = if style.rules.iter().any(|rule| rule.circle.is_some()) {
+            Placement::AroundPoint
+        } else {
+            Placement::OverPoint
+        };
         for (index, block) in style.rules.iter().enumerate() {
             let when = qgis_when(block);
             let min = block.minzoom.map_or(-1, i32::from);
@@ -467,7 +473,7 @@ fn block_styles(styles: &[crate::style_blocks::LayerStyle]) -> (Vec<Rule>, Vec<L
                     &[(Geom::Line, Placement::Curved)]
                 } else {
                     &[
-                        (Geom::Point, Placement::OverPoint),
+                        (Geom::Point, point_placement),
                         (Geom::Polygon, Placement::OverPoint),
                         (Geom::Line, Placement::Horizontal),
                     ]

@@ -93,10 +93,9 @@ pub struct StyleRequest {
     #[serde(default)]
     pub relief: crate::Relief,
     /// The archive's YAML schema (as compile's `--schema` reads it): the
-    /// `style` blocks of its layers are drawn after the basemap. When none
-    /// of its layers is one the basemap style draws (OpenMapTiles' for
-    /// MapLibre; OpenMapTiles' or Shortbread's for QML), the style holds
-    /// only these.
+    /// `style` blocks of its layers are drawn after the basemap. Without the
+    /// basemap's roads layer (OpenMapTiles' `transportation`; for QML also
+    /// Shortbread's `streets`), the style holds only these.
     #[serde(default)]
     pub custom_schema: Option<PathBuf>,
     /// A layer styles file (`layers:`, each an `id` and a `style`): style
@@ -104,6 +103,11 @@ pub struct StyleRequest {
     /// everything else.
     #[serde(default)]
     pub layer_styles: Option<PathBuf>,
+    /// MapLibre: the archive the layer styles' layers are in, when it is
+    /// not `archive` (an overlay archive): a URL or path as `archive` is
+    /// given. Their layers get a source of their own, `layer-styles`.
+    #[serde(default)]
+    pub layer_styles_archive: Option<String>,
 }
 
 impl StyleRequest {
@@ -121,6 +125,7 @@ impl StyleRequest {
             relief: crate::Relief::default(),
             custom_schema: None,
             layer_styles: None,
+            layer_styles_archive: None,
         }
     }
 }
@@ -213,14 +218,38 @@ pub fn run_style(
         );
         overlays = crate::style_blocks::read_layer_styles(path).map_err(invalid)?;
     }
-    // How many of `names` a schema of the caller's shares.
-    let shared = |names: &[&str]| {
-        custom_layers.as_ref().map_or(usize::MAX, |layers| {
-            layers
-                .iter()
-                .filter(|layer| names.contains(&layer.as_str()))
-                .count()
-        })
+    if request.layer_styles_archive.is_some() {
+        if request.layer_styles.is_none() {
+            return Err(invalid("layerStylesArchive needs layerStyles".into()));
+        }
+        if request.format == StyleFormat::Qml {
+            return Err(invalid(
+                "a QGIS style is for one archive: write the overlay's with the overlay as the \
+                 archive and the layer styles, without layerStylesArchive"
+                    .into(),
+            ));
+        }
+    }
+    let archive_layers = local_archive(&request.archive)
+        .map(archive_layers)
+        .unwrap_or_default();
+    // The layers that decide whether the basemap is drawn: the custom
+    // schema's, or with layer styles for the same archive, those a local
+    // archive lists (an archive of data layers alone gets only their
+    // styles).
+    let known_layers = custom_layers.clone().or_else(|| {
+        (request.layer_styles.is_some()
+            && request.layer_styles_archive.is_none()
+            && !archive_layers.is_empty())
+        .then(|| archive_layers.clone())
+    });
+    // Whether those layers hold the basemap's roads, which decide that it
+    // is drawn: OpenMapTiles' `transportation` or Shortbread's `streets`.
+    // Without them, any.
+    let holds = |name: &str| {
+        known_layers
+            .as_ref()
+            .is_none_or(|layers| layers.iter().any(|layer| layer == name))
     };
     let (style, schema, sar, styles, basemap, block_count) = match request.format {
         StyleFormat::Maplibre => {
@@ -231,8 +260,8 @@ pub fn run_style(
                         .into(),
                 ));
             }
-            let basemap = request.schema == Some(StyleSchema::Openmaptiles)
-                || shared(&crate::omt::LAYERS) > 0;
+            let basemap =
+                request.schema == Some(StyleSchema::Openmaptiles) || holds("transportation");
             if request.sar && !basemap {
                 return Err(invalid(
                     "the sar layer is drawn with the OpenMapTiles basemap, which the custom \
@@ -261,7 +290,12 @@ pub fn run_style(
             } else {
                 crate::with_relief(&style, &request.relief)
             };
-            let (style, block_count) = with_blocks(&style, &blocks, &overlays);
+            let (style, block_count) = with_blocks(
+                &style,
+                &blocks,
+                &overlays,
+                request.layer_styles_archive.as_deref(),
+            );
             let layers = serde_json::from_str::<serde_json::Value>(&style)
                 .ok()
                 .and_then(|style| style["layers"].as_array().map(Vec::len))
@@ -281,30 +315,17 @@ pub fn run_style(
                     "hillshade, terrain and contours are for the MapLibre style".into(),
                 ));
             }
-            let layers = local_archive(&request.archive)
-                .map(archive_layers)
-                .unwrap_or_default();
-            let has = |name: &str| layers.iter().any(|layer| layer == name);
-            let shortbread_layers = crate::shortbread()
-                .layers()
-                .into_iter()
-                .map(String::from)
-                .collect::<Vec<_>>();
-            let shortbread_names = shortbread_layers
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>();
-            let (omt_shared, shortbread_shared) =
-                (shared(&crate::omt::LAYERS), shared(&shortbread_names));
-            let schema = request.schema.unwrap_or(match custom_layers {
-                Some(_) if shortbread_shared > omt_shared => StyleSchema::Shortbread,
+            let has = |name: &str| archive_layers.iter().any(|layer| layer == name);
+            let (omt, shortbread) = (holds("transportation"), holds("streets"));
+            let schema = request.schema.unwrap_or(match known_layers {
+                Some(_) if shortbread && !omt => StyleSchema::Shortbread,
                 Some(_) => StyleSchema::Openmaptiles,
                 None if has("streets") && has("water_polygons") && !has("transportation") => {
                     StyleSchema::Shortbread
                 }
                 None => StyleSchema::Openmaptiles,
             });
-            let basemap = request.schema.is_some() || omt_shared.max(shortbread_shared) > 0;
+            let basemap = request.schema.is_some() || omt || shortbread;
             let qml_schema = match schema {
                 StyleSchema::Openmaptiles => QmlSchema::OpenMapTiles,
                 StyleSchema::Shortbread => QmlSchema::Shortbread,
@@ -387,7 +408,16 @@ pub fn run_style(
 fn blocks_only(style: &str) -> String {
     let mut style: serde_json::Value = serde_json::from_str(style).expect("the style is JSON");
     style["name"] = "Style blocks".into();
+    style["id"] = "style-blocks".into();
     style["layers"] = serde_json::json!([]);
+    // No icons, and no OpenMapTiles layers to credit.
+    if let Some(style) = style.as_object_mut() {
+        style.remove("sprite");
+    }
+    style["sources"]["openmaptiles"]["attribution"] =
+        "<a href=\"https://www.openstreetmap.org/copyright\" \
+         target=\"_blank\">&copy; OpenStreetMap contributors</a>"
+            .into();
     if let Some(metadata) = style.get_mut("metadata").and_then(|m| m.as_object_mut()) {
         metadata.retain(|key, _| !key.starts_with("mapbox:") && !key.starts_with("openmaptiles:"));
     }
@@ -400,6 +430,7 @@ fn with_blocks(
     style: &str,
     blocks: &[Vec<LayerStyle>],
     overlays: &[LayerStyle],
+    overlay_archive: Option<&str>,
 ) -> (String, usize) {
     if blocks.iter().all(Vec::is_empty) && overlays.is_empty() {
         return (style.to_owned(), 0);
@@ -413,9 +444,25 @@ fn with_blocks(
             "",
         ));
     }
+    let overlay_source = match overlay_archive {
+        Some(url) => {
+            let url = if url.starts_with("pmtiles://") {
+                url.to_owned()
+            } else {
+                format!("pmtiles://{url}")
+            };
+            let mut source = serde_json::json!({"type": "vector", "url": url});
+            if style["sources"]["openmaptiles"]["encoding"] == "mlt" {
+                source["encoding"] = "mlt".into();
+            }
+            style["sources"]["layer-styles"] = source;
+            "layer-styles"
+        }
+        None => "openmaptiles",
+    };
     added.extend(crate::style_blocks::maplibre_layers(
         overlays,
-        "openmaptiles",
+        overlay_source,
         "styles-",
     ));
     let count = added.len();
@@ -494,6 +541,167 @@ mod tests {
         assert!(text.contains("layer=\"streets\""));
 
         request.format = StyleFormat::Maplibre;
+        assert!(matches!(
+            run(&request),
+            Err(CompileError::InvalidRequest(_))
+        ));
+    }
+
+    const FIELD_SCHEMA: &str = r##"
+sources: {osm: {type: osm}, team: {type: geopackage, local_path: missing.gpkg}}
+layers:
+  - id: segments
+    features: [{source: team, geometry: polygon}]
+    style:
+      fill: {color: {match: status, values: {active: "#ff0000", assigned: "#ffaa00"}}, opacity: 0.3}
+      label: {text: "{team}"}
+  - id: plain
+    features: [{source: osm, geometry: point}]
+"##;
+
+    const LAYER_STYLES: &str = r##"
+layers:
+  - id: teams
+    style:
+      - when: {kind: base}
+        circle: {color: "#0000ff", radius: 6, stroke: "#ffffff"}
+      - line: {color: "#00000080", width: 2, dash: [3, 1]}
+"##;
+
+    #[test]
+    fn style_blocks_follow_the_basemap_or_stand_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let schema = directory.path().join("field.yml");
+        std::fs::write(&schema, FIELD_SCHEMA).unwrap();
+        let styles = directory.path().join("styles.yml");
+        std::fs::write(&styles, LAYER_STYLES).unwrap();
+
+        // No OpenMapTiles layer: the style holds only the blocks, even
+        // though the schema's data file is not on this machine.
+        let mut request = StyleRequest::new("field.pmtiles");
+        request.custom_schema = Some(schema.clone());
+        request.layer_styles = Some(styles.clone());
+        let report = run(&request).unwrap();
+        assert!(!report.basemap);
+        let style: serde_json::Value = serde_json::from_str(&report.style.unwrap()).unwrap();
+        let ids = style["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [
+                "segments-0-fill",
+                "segments-0-label",
+                "styles-teams-0-circle",
+                "styles-teams-1-line"
+            ]
+        );
+        assert_eq!(report.styles, 4);
+        assert_eq!(report.block_styles, 4);
+        assert_eq!(
+            style["sources"]["openmaptiles"]["url"],
+            "pmtiles://field.pmtiles"
+        );
+        assert!(style["glyphs"].as_str().unwrap().contains("{fontstack}"));
+        assert!(style["layers"][0]["paint"]["fill-color"][0] == "match");
+
+        // A schema with OpenMapTiles' roads draws OSM Bright first.
+        std::fs::write(
+            &schema,
+            FIELD_SCHEMA.replace("id: plain", "id: transportation"),
+        )
+        .unwrap();
+        let report = run(&request).unwrap();
+        assert!(report.basemap);
+        let style: serde_json::Value = serde_json::from_str(&report.style.unwrap()).unwrap();
+        let layers = style["layers"].as_array().unwrap();
+        assert_eq!(layers[0]["id"], "background");
+        assert_eq!(layers[layers.len() - 1]["id"], "styles-teams-1-line");
+        assert_eq!(report.block_styles, 4);
+        assert_eq!(report.styles, layers.len());
+
+        // The QML: one style per category (no else: other values are not
+        // drawn), labels for each geometry type, the dashes in pixels.
+        request.format = StyleFormat::Qml;
+        request.custom_schema = Some(schema.clone());
+        std::fs::write(&schema, FIELD_SCHEMA).unwrap();
+        let report = run(&request).unwrap();
+        assert!(!report.basemap);
+        let qml = report.style.unwrap();
+        assert!(!qml.contains("layer=\"transportation\""));
+        assert!(qml.contains("name=\"segments 0 fill: active\""));
+        assert!(qml.contains("to_string(&quot;status&quot;) = &apos;assigned&apos;"));
+        assert!(!qml.contains("segments 0 fill: other"));
+        assert_eq!(qml.matches("name=\"segments 0 label\"").count(), 3);
+        assert!(qml.contains("name=\"teams 1 outline\""));
+        assert!(qml.contains("value=\"6;2\""));
+        assert!(qml.contains("alpha=\"0.3\""));
+        // fills (2), a circle, a line and its outline, three labels.
+        assert_eq!(report.styles, 8);
+
+        // Mistakes in the blocks name the file and the place.
+        std::fs::write(
+            &styles,
+            "layers: [{id: a, style: {line: {colour: '#000000'}}}]",
+        )
+        .unwrap();
+        let error = run(&request).unwrap_err();
+        assert!(error.message().contains("styles.yml"), "{error}");
+        assert!(
+            error
+                .message()
+                .contains("layers[0].style.line: unknown key 'colour'"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn layer_styles_for_an_archive_of_data_layers_or_an_overlay() {
+        let directory = tempfile::tempdir().unwrap();
+        let styles = directory.path().join("styles.yml");
+        std::fs::write(&styles, LAYER_STYLES).unwrap();
+        // A local archive of data layers alone.
+        let archive = directory.path().join("teams.mbtiles");
+        let db = rusqlite::Connection::open(&archive).unwrap();
+        db.execute_batch(
+            "CREATE TABLE metadata (name TEXT, value TEXT);
+             CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER,
+                                 tile_data BLOB);
+             INSERT INTO metadata VALUES ('format', 'pbf'),
+               ('json', '{\"vector_layers\": [{\"id\": \"teams\"}]}');",
+        )
+        .unwrap();
+        drop(db);
+        let mut request = StyleRequest::new(archive.to_string_lossy());
+        request.layer_styles = Some(styles.clone());
+        for format in [StyleFormat::Maplibre, StyleFormat::Qml] {
+            request.format = format;
+            let report = run(&request).unwrap();
+            assert!(!report.basemap, "{format:?}");
+            assert_eq!(report.styles, report.block_styles, "{format:?}");
+        }
+        let qml = run(&request).unwrap().style.unwrap();
+        assert!(!qml.contains("transportation"));
+
+        // An overlay archive beside the basemap's: its own source.
+        let mut request = StyleRequest::new("https://example.com/basemap.pmtiles");
+        request.layer_styles = Some(styles);
+        request.layer_styles_archive = Some("overlay.pmtiles".into());
+        request.tile_format = crate::TileFormat::Mlt;
+        let report = run(&request).unwrap();
+        assert!(report.basemap);
+        let style: serde_json::Value = serde_json::from_str(&report.style.unwrap()).unwrap();
+        assert_eq!(
+            style["sources"]["layer-styles"],
+            serde_json::json!({"type": "vector", "url": "pmtiles://overlay.pmtiles", "encoding": "mlt"})
+        );
+        let layers = style["layers"].as_array().unwrap();
+        assert_eq!(layers[layers.len() - 1]["source"], "layer-styles");
+        assert_eq!(layers[0]["id"], "background");
+        request.format = StyleFormat::Qml;
         assert!(matches!(
             run(&request),
             Err(CompileError::InvalidRequest(_))

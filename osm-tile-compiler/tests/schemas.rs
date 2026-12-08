@@ -3,8 +3,8 @@
 //! fixture, and the requests they refuse.
 
 use osm_tile_compiler::{
-    BasemapRequest, CompileError, LayerSelection, Schema, SupplementalDataset, TileSchema, archive,
-    compile_basemap, shortbread,
+    BasemapRequest, CompileError, DataInput, DataLayer, LayerSelection, Schema, StyleFormat,
+    StyleRequest, SupplementalDataset, TileSchema, archive, compile_basemap, run_style, shortbread,
 };
 #[allow(dead_code)]
 mod common;
@@ -516,4 +516,117 @@ fn file_sources_that_cannot_be_read_fail_early() {
         other => panic!("expected a refusal, got {other:?}"),
     }
     assert!(!dir.path().join("field.pmtiles").exists());
+}
+
+const TEAMS: &str = r#"{"type": "FeatureCollection", "features": [
+  {"type": "Feature", "properties": {"name": "Alpha", "size": 3, "kind": "base"},
+   "geometry": {"type": "Point", "coordinates": [7.414, 43.731]}},
+  {"type": "Feature", "properties": {"name": "Bravo", "size": 12, "kind": "mobile"},
+   "geometry": {"type": "Point", "coordinates": [7.426, 43.738]}}
+]}"#;
+
+const LAYER_STYLES: &str = r##"
+layers:
+  - id: teams
+    style:
+      - when: {kind: base}
+        circle: {color: {steps: size, stops: [[0, "#90be6d"], [10, "#f94144"]]}, radius: 8, stroke: "#000000"}
+      - when: {kind: mobile}
+        circle: {color: "#577590", radius: 6, stroke: "#ffffff"}
+      - label: {text: "Team {name}", size: 12, halo: "#ffffffcc"}
+"##;
+
+/// Whether a headless QGIS can be run, with its Python.
+fn qgis_python() -> Option<&'static str> {
+    let python = "/usr/bin/python3.12";
+    std::process::Command::new(python)
+        .args(["-c", "import qgis.core"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|_| python)
+}
+
+#[test]
+fn style_blocks_draw_the_archive_in_maplibre_and_qgis() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_field_schema(dir.path());
+    let teams = dir.path().join("data/teams.geojson");
+    std::fs::write(&teams, TEAMS).unwrap();
+    let styles = dir.path().join("styles.yml");
+    std::fs::write(&styles, LAYER_STYLES).unwrap();
+    let schema = Arc::new(Schema::from_file(&path).unwrap());
+    let mut request = request(dir.path(), "field.mbtiles", TileSchema::Custom(schema));
+    request.sources = dir.path().join("no-sources");
+    request.zoom = osm_tile_compiler::ZoomRange::new(12, 14).unwrap();
+    request.data_layers = vec![DataLayer::new("teams", DataInput::new(&teams))];
+    let archive = compile_basemap(&request, |_| {}, || false).unwrap().archive;
+    let json: String = rusqlite::Connection::open(&archive)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM metadata WHERE name = 'json'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let in_archive = meta["vector_layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["id"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+
+    // MapLibre: the blocks alone, as the schema has no OpenMapTiles roads,
+    // each layer drawing one of the archive's.
+    let mut style = StyleRequest::new(archive.to_string_lossy());
+    style.custom_schema = Some(path.clone());
+    style.layer_styles = Some(styles.clone());
+    let report = run_style(&style, &mut |_, _, _| {}, &|| false).unwrap();
+    assert!(!report.basemap);
+    let json: serde_json::Value = serde_json::from_str(report.style.as_ref().unwrap()).unwrap();
+    assert_eq!(json["version"], 8);
+    let layers = json["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), report.styles);
+    for layer in layers {
+        assert_eq!(layer["source"], "openmaptiles");
+        let source_layer = layer["source-layer"].as_str().unwrap();
+        assert!(in_archive.iter().any(|l| l == source_layer), "{layer}");
+        assert!(
+            ["fill", "line", "circle", "symbol"].contains(&layer["type"].as_str().unwrap()),
+            "{layer}"
+        );
+    }
+    assert_eq!(layers[layers.len() - 1]["id"], "styles-teams-2-label");
+
+    // QML, loaded and drawn by a headless QGIS when there is one.
+    style.format = StyleFormat::Qml;
+    let qml = dir.path().join("field.qml");
+    style.output = Some(qml.clone());
+    let report = run_style(&style, &mut |_, _, _| {}, &|| false).unwrap();
+    assert!(!report.basemap);
+    assert_eq!(report.styles, report.block_styles);
+    let Some(python) = qgis_python() else {
+        eprintln!("no QGIS: the QML is not loaded");
+        return;
+    };
+    let png = std::env::var_os("OTC_QGIS_STYLE_PNG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.path().join("field.png"));
+    let output = std::process::Command::new(python)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/qgis_style_check.py"))
+        .arg(&archive)
+        .arg(&qml)
+        .arg(&png)
+        .args(["7.405", "43.725", "7.442", "43.750"])
+        .env("QT_QPA_PLATFORM", "offscreen")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(std::fs::metadata(&png).unwrap().len() > 10_000);
 }

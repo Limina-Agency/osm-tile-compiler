@@ -651,9 +651,17 @@ pub(super) fn compile(args: CompileArgs) -> Result<(), String> {
     }
     let mut status = Status::new();
     if !args.fetch {
+        // A configured schema reads at most the water polygons.
+        let configured = args.schema.configured();
         let missing = SupplementalDataset::ALL
             .into_iter()
             .filter(|dataset| !args.omit_sources.contains(dataset))
+            .filter(|dataset| match &configured {
+                None => true,
+                Some(schema) => {
+                    *dataset == SupplementalDataset::WaterPolygons && schema.reads_water_polygons()
+                }
+            })
             .filter(|dataset| !dataset.is_present(&args.sources))
             .map(SupplementalDataset::file_name)
             .collect::<Vec<_>>();

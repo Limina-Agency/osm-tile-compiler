@@ -302,7 +302,8 @@ impl Color {
                         )
                     })
                     .collect::<Vec<_>>();
-                if let Some(otherwise) = otherwise {
+                // A transparent `else` draws nothing, as none does.
+                if let Some(otherwise) = otherwise.filter(|c| c.0[3] > 0) {
                     let listed = values
                         .iter()
                         .map(|(value, _)| qgis_string(value))
@@ -311,7 +312,7 @@ impl Color {
                     classes.push((
                         "other".into(),
                         format!("coalesce({field} NOT IN ({listed}), true)"),
-                        *otherwise,
+                        otherwise,
                     ));
                 }
                 classes
@@ -824,6 +825,7 @@ pub(crate) fn maplibre_layers(styles: &[LayerStyle], source: &str, prefix: &str)
     let mut shapes = Vec::new();
     let mut labels = Vec::new();
     for style in styles {
+        let circles = style.rules.iter().any(|rule| rule.circle.is_some());
         for (index, rule) in style.rules.iter().enumerate() {
             let id = |kind: &str| format!("{prefix}{}-{index}-{kind}", style.layer);
             let layer = |kind: &str, kind_id: &str, geometry: Option<&[&str]>| {
@@ -918,6 +920,10 @@ pub(crate) fn maplibre_layers(styles: &[LayerStyle], source: &str, prefix: &str)
                 });
                 if label.along_lines {
                     out["layout"]["text-max-angle"] = 30.into();
+                } else if circles {
+                    // Below the layer's circles rather than over them.
+                    out["layout"]["text-anchor"] = "top".into();
+                    out["layout"]["text-offset"] = json!([0, 0.8]);
                 }
                 out["paint"] = json!({
                     "text-color": label.color.maplibre(),
