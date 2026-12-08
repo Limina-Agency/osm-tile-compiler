@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -346,42 +347,38 @@ pub(crate) fn fetch(
             }
         }
         on_event(FetchEvent::Downloading { dataset, url });
-        let mut response = agent
-            .get(url)
-            .call()
-            .map_err(|e| format!("Could not download {file}: {e}"))?;
-        cancelled()?;
-        let expected = response
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
         let partial = directory.join(format!("{file}.part"));
-        let mut output = File::create(&partial).map_err(|e| e.to_string())?;
         let mut last = Instant::now() - Duration::from_secs(1);
-        let received = transfer(
-            response.body_mut().as_reader(),
-            &mut output,
-            expected,
-            |bytes| {
+        let received = download(
+            &agent,
+            url,
+            &partial,
+            RANGED_MIN_BYTES,
+            &mut |bytes, total| {
                 cancelled()?;
                 if last.elapsed() >= Duration::from_millis(250) {
                     last = Instant::now();
                     on_event(FetchEvent::Received {
                         dataset,
                         bytes,
-                        total: expected,
+                        total,
                     });
                 }
                 Ok(())
             },
+            &cancelled,
         )
+        .map_err(|e| {
+            if e == CANCELLED {
+                e
+            } else {
+                format!("Could not download {file}: {e}")
+            }
+        })
         .and_then(|received| {
-            output.sync_all().map_err(|e| e.to_string())?;
             check_pin(dataset, &received.1)?;
             Ok(received)
         });
-        drop(output);
         let (bytes, sha256) = match received {
             Ok(received) => received,
             Err(error) => {
@@ -411,6 +408,222 @@ pub(crate) fn fetch(
         inputs.push(input);
     }
     Ok(inputs)
+}
+
+/// Downloads `url` to `partial` and returns its length and SHA-256: in
+/// parts at once (`download_parts`) when it is at least `ranged_min` bytes
+/// and the server takes byte ranges, else in one stream. `progress` gets the
+/// bytes received so far and the total, when known; an error from it or
+/// from `cancelled` stops the download.
+fn download(
+    agent: &ureq::Agent,
+    url: &str,
+    partial: &Path,
+    ranged_min: u64,
+    progress: &mut dyn FnMut(u64, Option<u64>) -> Result<(), String>,
+    cancelled: &dyn Fn() -> Result<(), String>,
+) -> Result<(u64, String), String> {
+    let mut response = agent.get(url).call().map_err(|e| e.to_string())?;
+    cancelled()?;
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let expected = header("content-length").and_then(|v| v.parse::<u64>().ok());
+    // A large file from a server that takes byte ranges comes in parts at
+    // once, each part only from the same version of the file.
+    let ranged = expected
+        .filter(|&total| total >= ranged_min)
+        .filter(|_| header("accept-ranges").as_deref() == Some("bytes"))
+        .zip(header("etag").or_else(|| header("last-modified")));
+    let mut progress = |bytes| progress(bytes, expected);
+    let whole = |reader: &mut dyn Read, progress: &mut dyn FnMut(u64) -> Result<(), String>| {
+        let mut output = File::create(partial).map_err(|e| e.to_string())?;
+        let received = transfer(reader, &mut output, expected, progress)?;
+        output.sync_all().map_err(|e| e.to_string())?;
+        Ok(received)
+    };
+    let Some((total, validator)) = ranged else {
+        return whole(&mut response.body_mut().as_reader(), &mut progress);
+    };
+    download_parts(
+        agent,
+        url,
+        &validator,
+        response.body_mut().as_reader(),
+        partial,
+        total,
+        &mut progress,
+    )
+    .and_then(|()| {
+        // Hashed once whole, as the parts arrive out of order.
+        let input = File::open(partial).map_err(|e| e.to_string())?;
+        transfer(input, std::io::sink(), Some(total), |_| cancelled())
+    })
+    .or_else(|error| {
+        if error == CANCELLED {
+            return Err(error);
+        }
+        // A server or proxy that gets ranges wrong still serves the whole
+        // file.
+        drop(response);
+        let mut retry = agent.get(url).call().map_err(|e| e.to_string())?;
+        whole(&mut retry.body_mut().as_reader(), &mut progress)
+    })
+}
+
+/// Downloads of at least this many bytes come in `RANGED_PARTS` parts at
+/// once, when the server takes byte ranges. osmdata.openstreetmap.de sends
+/// one connection 8 to 14 MB/s, so the 935 MB water polygons took 110 s of a
+/// GitHub runner's compile; in four parts they take 18 s on a cloud box that
+/// took 66 s for one stream.
+const RANGED_MIN_BYTES: u64 = 256 << 20;
+const RANGED_PARTS: u64 = 4;
+
+/// Writes the `total` bytes at `url` to `partial`, in `RANGED_PARTS` parts
+/// at once: the first is the start of `first`, the body of a whole-file
+/// request already made, and each other one a range request that the
+/// server answers only if the file is still the version `validator` (its
+/// ETag or Last-Modified) names. `progress` gets the bytes received so far
+/// in all parts, and an error from it stops every part.
+fn download_parts(
+    agent: &ureq::Agent,
+    url: &str,
+    validator: &str,
+    first: impl Read,
+    partial: &Path,
+    total: u64,
+    progress: &mut dyn FnMut(u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let output = File::create(partial).map_err(|e| e.to_string())?;
+    output.set_len(total).map_err(|e| e.to_string())?;
+    let part = total.div_ceil(RANGED_PARTS);
+    let received = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    // Copies `length` bytes from `reader` to `partial` at `start`.
+    let copy = |mut reader: Box<dyn Read + '_>, start: u64, length: u64| {
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .open(partial)
+            .map_err(|e| e.to_string())?;
+        output
+            .seek(SeekFrom::Start(start))
+            .map_err(|e| e.to_string())?;
+        let mut buffer = vec![0; 256 * 1024];
+        let mut left = length;
+        while left > 0 {
+            if stop.load(Ordering::Relaxed) {
+                return Err(CANCELLED.to_string());
+            }
+            let want = buffer
+                .len()
+                .min(usize::try_from(left).unwrap_or(usize::MAX));
+            let count = reader
+                .read(&mut buffer[..want])
+                .map_err(|e| e.to_string())?;
+            if count == 0 {
+                return Err("The download is empty or incomplete; retry".into());
+            }
+            output
+                .write_all(&buffer[..count])
+                .map_err(|e| e.to_string())?;
+            left -= count as u64;
+            received.fetch_add(count as u64, Ordering::Relaxed);
+        }
+        output.sync_all().map_err(|e| e.to_string())
+    };
+    let fetch_part = |index: u64| -> Result<(), String> {
+        let start = index * part;
+        let end = (start + part).min(total) - 1;
+        let mut response = agent
+            .get(url)
+            .header("Range", format!("bytes={start}-{end}"))
+            .header("If-Range", validator)
+            .call()
+            .map_err(|e| format!("Could not download part of {url}: {e}"))?;
+        let range = response
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok());
+        if response.status() != 206 || range != Some(&format!("bytes {start}-{end}/{total}")) {
+            return Err(format!(
+                "{url} changed during the download, or the server sent another \
+                 range than asked for; retry"
+            ));
+        }
+        copy(
+            Box::new(response.body_mut().as_reader()),
+            start,
+            end + 1 - start,
+        )
+    };
+    std::thread::scope(|scope| {
+        let parts = (1..RANGED_PARTS)
+            .filter(|&index| index * part < total)
+            .map(|index| {
+                let fetch_part = &fetch_part;
+                let stop = &stop;
+                scope.spawn(move || {
+                    let result = fetch_part(index);
+                    if result.is_err() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    result
+                })
+            })
+            .collect::<Vec<_>>();
+        let result: Result<(), String> = (|| {
+            // The first part reports progress for all of them as it goes.
+            let reader = ProgressReader {
+                inner: first,
+                progress: &mut *progress,
+                received: &received,
+            };
+            copy(Box::new(reader), 0, part.min(total))?;
+            while !parts.iter().all(|part| part.is_finished()) {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                progress(received.load(Ordering::Relaxed))?;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
+        })();
+        let mut result = result;
+        if result.is_err() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        for part in parts {
+            let joined = part
+                .join()
+                .unwrap_or_else(|_| Err("A download thread panicked".into()));
+            // A part stopped because another failed says so as a cancel:
+            // the failure is the error to report.
+            if let Err(error) = joined
+                && result.as_ref().err().is_none_or(|e| e == CANCELLED)
+            {
+                result = Err(error);
+            }
+        }
+        result
+    })
+}
+
+/// A reader that reports the bytes all parts of a download have received
+/// before each read, so that a stopped download stops this part too.
+struct ProgressReader<'a, R> {
+    inner: R,
+    progress: &'a mut dyn FnMut(u64) -> Result<(), String>,
+    received: &'a AtomicU64,
+}
+impl<R: Read> Read for ProgressReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        (self.progress)(self.received.load(Ordering::Relaxed)).map_err(std::io::Error::other)?;
+        self.inner.read(buffer)
+    }
 }
 
 #[cfg(test)]
@@ -451,6 +664,153 @@ mod tests {
             assert_eq!(SupplementalDataset::from_id(dataset.id()), Some(dataset));
         }
         assert_eq!(SupplementalDataset::from_id("coastlines"), None);
+    }
+
+    /// Serves `body` over HTTP on a local port, answering byte ranges when
+    /// `ranges` is set and with the whole body otherwise, and records each
+    /// request's Range and If-Range headers.
+    fn serve(
+        body: Vec<u8>,
+        ranges: bool,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file.zip", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let body = std::sync::Arc::new(body);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (body, log) = (body.clone(), log.clone());
+                std::thread::spawn(move || {
+                    let mut stream = stream.unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let (mut range, mut validator) = (None, None);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                            break;
+                        }
+                        let lower = line.to_ascii_lowercase();
+                        if let Some(value) = lower.strip_prefix("range: bytes=") {
+                            let (a, b) = value.trim().split_once('-').unwrap();
+                            range =
+                                Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+                        }
+                        if lower.starts_with("if-range:") {
+                            validator = Some(line[9..].trim().to_string());
+                        }
+                    }
+                    log.lock().unwrap().push(format!("{range:?} {validator:?}"));
+                    let head = |status: &str, extra: String, length: usize| {
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nAccept-Ranges: bytes\r\n\
+                             ETag: \"v1\"\r\nConnection: close\r\n{extra}\r\n"
+                        )
+                    };
+                    let reply = match range.filter(|_| ranges) {
+                        Some((a, b)) => {
+                            let extra = format!("Content-Range: bytes {a}-{b}/{}\r\n", body.len());
+                            [
+                                head("206 Partial Content", extra, b + 1 - a).into_bytes(),
+                                body[a..=b].to_vec(),
+                            ]
+                            .concat()
+                        }
+                        None => [
+                            head("200 OK", String::new(), body.len()).into_bytes(),
+                            body.to_vec(),
+                        ]
+                        .concat(),
+                    };
+                    let _ = stream.write_all(&reply);
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    #[test]
+    fn large_downloads_come_in_parts_and_fall_back_to_one_stream() {
+        let body = (0..1_000_003u32)
+            .map(|i| (i * 7 % 251) as u8)
+            .collect::<Vec<_>>();
+        let expected = hex::encode(Sha256::digest(&body));
+        for ranges in [true, false] {
+            let (url, seen) = serve(body.clone(), ranges);
+            let temp = tempfile::tempdir().unwrap();
+            let partial = temp.path().join("file.zip.part");
+            let mut last = 0;
+            let (bytes, sha256) = download(
+                &agent(),
+                &url,
+                &partial,
+                1000,
+                &mut |bytes, total| {
+                    assert_eq!(total, Some(body.len() as u64));
+                    last = bytes;
+                    Ok(())
+                },
+                &|| Ok(()),
+            )
+            .unwrap();
+            assert_eq!((bytes, &sha256), (body.len() as u64, &expected));
+            assert_eq!(fs::read(&partial).unwrap(), body);
+            let seen = seen.lock().unwrap().clone();
+            // The whole-file request, then a range for each other part,
+            // valid only for the version the first answer named.
+            assert_eq!(
+                seen.len(),
+                if ranges {
+                    RANGED_PARTS as usize
+                } else {
+                    1 + RANGED_PARTS as usize
+                },
+                "{seen:?}"
+            );
+            assert!(
+                seen[1..RANGED_PARTS as usize]
+                    .iter()
+                    .all(|s| s.ends_with("Some(\"\\\"v1\\\"\")")),
+                "{seen:?}"
+            );
+            if !ranges {
+                // Ranges answered with the whole file: downloaded again, whole.
+                assert_eq!(seen.last().unwrap(), "None None");
+                assert_eq!(last, body.len() as u64);
+            }
+        }
+        // Small files come in one stream.
+        let (url, seen) = serve(body.clone(), true);
+        let temp = tempfile::tempdir().unwrap();
+        let partial = temp.path().join("small.part");
+        let got = download(
+            &agent(),
+            &url,
+            &partial,
+            body.len() as u64 + 1,
+            &mut |_, _| Ok(()),
+            &|| Ok(()),
+        );
+        assert_eq!(got.unwrap().1, expected);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        // A cancel stops every part.
+        let (url, _) = serve(body.clone(), true);
+        let cancel = download(
+            &agent(),
+            &url,
+            &temp.path().join("cancelled.part"),
+            1000,
+            &mut |bytes, _| {
+                if bytes > 0 {
+                    Err(CANCELLED.into())
+                } else {
+                    Ok(())
+                }
+            },
+            &|| Ok(()),
+        );
+        assert_eq!(cancel, Err(CANCELLED.to_string()));
     }
 
     #[test]
