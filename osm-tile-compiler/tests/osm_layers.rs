@@ -355,3 +355,73 @@ fn counts_tags_in_the_extract_and_an_area() {
     assert!(area.relations > 0);
     assert!(area.keys.iter().all(|k| k.values.len() <= 3));
 }
+
+#[test]
+fn the_commands_print_their_reports() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("roads.gpkg");
+    let run = |args: &[&std::ffi::OsStr]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_osm-tile-compiler"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let result = run(&[
+        "osm-layers".as_ref(),
+        MONACO.as_ref(),
+        "--output".as_ref(),
+        output.as_os_str(),
+        "--filter".as_ref(),
+        "highway=primary|secondary".as_ref(),
+        "--geometry".as_ref(),
+        "line".as_ref(),
+        "--tags".as_ref(),
+        "highway,name".as_ref(),
+        "--json".as_ref(),
+    ]);
+    assert!(result.status.success(), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["format"], "gpkg");
+    assert_eq!(report["layers"][0]["name"], "lines");
+    assert!(report["layers"][0]["features"].as_u64().unwrap() > 100);
+    // Columns only: no tags column unless asked for.
+    let db = Connection::open(&output).unwrap();
+    let columns: Vec<String> = db
+        .prepare("SELECT name FROM pragma_table_info('lines')")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        columns,
+        ["fid", "geom", "osm_id", "osm_type", "highway", "name"]
+    );
+    // An existing output is a failure, a bad filter a usage error.
+    let again = run(&[
+        "osm-layers".as_ref(),
+        MONACO.as_ref(),
+        "-o".as_ref(),
+        output.as_os_str(),
+    ]);
+    assert_eq!(again.status.code(), Some(1));
+    let bad = run(&[
+        "osm-layers".as_ref(),
+        MONACO.as_ref(),
+        "-o".as_ref(),
+        "x.gpkg".as_ref(),
+        "--filter".as_ref(),
+        "a=".as_ref(),
+    ]);
+    assert_eq!(bad.status.code(), Some(2));
+    let tags = run(&[
+        "osm-tags".as_ref(),
+        MONACO.as_ref(),
+        "--key".as_ref(),
+        "highway".as_ref(),
+        "--json".as_ref(),
+    ]);
+    assert!(tags.status.success(), "{tags:?}");
+    let census: serde_json::Value = serde_json::from_slice(&tags.stdout).unwrap();
+    assert_eq!(census["keys"][0]["key"], "highway");
+}

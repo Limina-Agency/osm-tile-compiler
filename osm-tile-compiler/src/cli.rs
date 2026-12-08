@@ -1,7 +1,7 @@
 //! The human command line: `compile`, `building-levels`, `search-index`,
 //! `search`, `fetch-sources`, `style`, `inspect`, `verify`, `extract`, `diff`,
-//! `apply`, `update`, `serve`, `martin-config`, `keygen`, `sign`, `verify-signature`,
-//! `completions`, `help`, `--version`.
+//! `apply`, `update`, `serve`, `martin-config`, `osm-layers`, `osm-tags`, `keygen`, `sign`,
+//! `verify-signature`, `completions`, `help`, `--version`.
 //! Progress goes to stderr; stdout carries only what was asked for (help,
 //! the version, `--json`). Usage errors exit with 2, failures with 1, and
 //! a command stopped by Ctrl-C with 130 (see `interrupt`).
@@ -12,6 +12,7 @@ mod compile;
 mod data_layers;
 mod help;
 mod martin;
+mod osm_layers;
 mod schema;
 mod search;
 mod serve;
@@ -77,6 +78,8 @@ enum Command {
     Update(Box<UpdateArgs>),
     Serve(serve::ServeArgs),
     MartinConfig(martin::MartinArgs),
+    OsmLayers(osm_layers::OsmLayersArgs),
+    OsmTags(osm_layers::OsmTagsArgs),
     Completions(String),
     Keygen(PathBuf),
     Sign {
@@ -139,6 +142,8 @@ pub fn main(args: Vec<OsString>) -> i32 {
         Command::Update(args) => update(*args),
         Command::Serve(args) => serve::run(args),
         Command::MartinConfig(args) => martin::run(args),
+        Command::OsmLayers(args) => osm_layers::osm_layers(args),
+        Command::OsmTags(args) => osm_layers::osm_tags(args),
         Command::Keygen(path) => keygen(&path),
         Command::Sign { file, key, json } => sign(&file, &key, json),
         Command::VerifySignature {
@@ -195,6 +200,8 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         Some("update") => parse_update(rest),
         Some("serve") => serve::parse(rest),
         Some("martin-config") => martin::parse(rest),
+        Some("osm-layers") => osm_layers::parse_osm_layers(rest),
+        Some("osm-tags") => osm_layers::parse_osm_tags(rest),
         Some("keygen") => parse_keygen(rest),
         Some(name @ ("sign" | "verify-signature")) => parse_signature_command(name, rest),
         Some("completions") => parse_completions(rest),

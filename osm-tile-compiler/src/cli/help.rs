@@ -21,6 +21,8 @@ Usage:
   osm-tile-compiler update <INPUT.pbf> [CHANGES.osc...] --output <NEW.pbf> [OPTIONS]
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
+  osm-tile-compiler osm-layers <INPUT.pbf> --output <FILE.gpkg|FILE.geojson> [--filter <EXPR>]... [OPTIONS]
+  osm-tile-compiler osm-tags <INPUT.pbf> [--bounds <W S E N> | --polygon <FILE>] [--key <K>] [--top <N>] [--json]
   osm-tile-compiler keygen <FILE.key>
   osm-tile-compiler sign <FILE> --key <FILE.key> [--json]
   osm-tile-compiler verify-signature <FILE> [--trusted-key <KEY>]... [--signature <FILE.sig>] [--json]
@@ -52,6 +54,8 @@ Usage:
   osm-tile-compiler update <INPUT.pbf> [CHANGES.osc...] --output <NEW.pbf> [OPTIONS]
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
+  osm-tile-compiler osm-layers <INPUT.pbf> --output <FILE.gpkg|FILE.geojson> [--filter <EXPR>]... [OPTIONS]
+  osm-tile-compiler osm-tags <INPUT.pbf> [--bounds <W S E N> | --polygon <FILE>] [--key <K>] [--top <N>] [--json]
   osm-tile-compiler keygen <FILE.key>
   osm-tile-compiler sign <FILE> --key <FILE.key> [--json]
   osm-tile-compiler verify-signature <FILE> [--trusted-key <KEY>]... [--signature <FILE.sig>] [--json]
@@ -107,6 +111,12 @@ Commands:
   martin-config    Experimental: write a Martin tile server config that
                    serves the archives (and any later added to a directory
                    given), with an OSM Bright style for each
+  osm-layers       Write the points, lines, polygons and routes of a PBF
+                   that match tag filters, within an area, as GIS layers in a
+                   GeoPackage or GeoJSON file, for QGIS and other GIS apps
+  osm-tags         Count the tags of a PBF, or of an area of it: the tagged
+                   nodes, ways and relations, and per key how many objects
+                   carry it and its most common values
   keygen           Write a new ed25519 signing key to FILE.key and its public
                    key to FILE.key.pub, for sign, diff --sign and
                    --trusted-key
@@ -367,6 +377,33 @@ Martin config options (experimental):
   Give DIR/martin.yaml to martin as its config file. Each archive's style is
   /style/<NAME>; its tiles are /<NAME>/<Z>/<X>/<Y>. The styles name Martin by
   relative URLs, which Martin makes absolute for each client.
+
+OSM layers options (osm-layers, and osm-tags where marked *):
+  --output <FILE>       File to write: GeoJSON for .geojson or .json, else a
+                        GeoPackage; must not exist yet unless --overwrite
+  --filter <EXPR>       Keep the objects whose tags match: comma-separated
+                        terms that must all match, 'key', 'key=value',
+                        'key=v1|v2', 'key!=value', '!key' or 'key=*'. Repeat
+                        for objects matching any [default: every tagged
+                        object]
+  --bounds <W S E N>    * Keep the objects that intersect this box, whole
+  --polygon <FILE>      * Keep the objects that intersect this polygon
+                        (GeoJSON or Osmosis .poly), whole
+  --tags <A,B,...>      Write these tag keys as columns of their own
+  --all-tags            Write every tag as JSON in a 'tags' column [default:
+                        when --tags is not given]
+  --geometry <LIST>     Layers to write, of point, line and polygon, or none
+                        [default: all three]
+  --routes <A,B,...>    Also write the route relations of these types
+                        (hiking, foot, bicycle, mtb, ski, bus, ...) as
+                        merged lines in a 'routes' layer
+  --threads <N>         * Decode threads [default: available cores]
+  --temp-dir <DIR>      * Where the node store of a large PBF goes [default:
+                        the system's temporary directory]
+  --overwrite           Replace an existing --output
+  --key <K>             osm-tags: count only this key and list all its values
+  --top <N>             osm-tags: values listed per key [default: 20]
+  --json                * Print the report as JSON on stdout
 
 Building levels options:
   --threads <N>         Worker threads [default: available cores]; the archive
