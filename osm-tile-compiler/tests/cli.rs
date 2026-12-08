@@ -1726,3 +1726,55 @@ fn a_merge_cache_reuses_unchanged_tiles_and_changes_nothing() {
     );
     assert!(!wrong.exists());
 }
+
+#[cfg(feature = "geoparquet")]
+#[test]
+fn compile_and_features_write_geoparquet() {
+    let temp = tempfile::tempdir().unwrap();
+    let sources = temp.path().join("sources");
+    synthetic_sources(&sources);
+    let archive = temp.path().join("monaco.pmtiles");
+    let features = temp.path().join("features");
+    let output = run([
+        "compile".as_ref(),
+        monaco_pbf().as_os_str(),
+        "--output".as_ref(),
+        archive.as_os_str(),
+        "--sources".as_ref(),
+        sources.as_os_str(),
+        "--layers".as_ref(),
+        "poi,water".as_ref(),
+        "--features".as_ref(),
+        features.as_os_str(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(features.join("poi.parquet").is_file());
+    assert!(features.join("water.parquet").is_file());
+
+    let tiles = temp.path().join("tiles");
+    let output = run([
+        "features".as_ref(),
+        archive.as_os_str(),
+        "--output".as_ref(),
+        tiles.as_os_str(),
+        "--zoom".as_ref(),
+        "12".as_ref(),
+        "--layers".as_ref(),
+        "poi".as_ref(),
+        "--json".as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["layers"][0]["layer"], "poi");
+    assert!(report["features"].as_u64().unwrap() > 0);
+    assert!(tiles.join("poi.parquet").is_file());
+    // An existing directory is refused.
+    let again = run([
+        "features".as_ref(),
+        archive.as_os_str(),
+        "--output".as_ref(),
+        tiles.as_os_str(),
+    ]);
+    assert_eq!(again.status.code(), Some(1), "{}", text(&again.stderr));
+    assert!(text(&again.stderr).contains("refusing to replace"));
+}
