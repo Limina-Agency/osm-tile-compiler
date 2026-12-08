@@ -110,6 +110,7 @@ pub mod stage_profile;
 mod style_pack;
 mod tile_geometry;
 mod tile_list;
+mod tile_sizes;
 mod tile_slicer;
 mod tile_stats;
 mod updates;
@@ -157,6 +158,7 @@ pub use style_pack::{
     DEFAULT_GLYPHS_URL, DEFAULT_SPRITE_URL, STYLE_FONTSTACKS, StylePackEvent, StylePackReport,
     StylePackRequest, maplibre_style, with_sar_layers, with_tile_format, write_style_pack,
 };
+pub use tile_sizes::{TileSizeGridReport, TileSizeGridRequest, ZoomSizes, run_tile_size_grid};
 pub use tile_list::{CHANGED_TILE_BUFFER_PIXELS, TileAddress, read_tile_list};
 pub use tile_stats::{LayerStats, TILE_WARNING_BYTES, TileSize, TileStats, ZoomStats};
 pub use updates::{

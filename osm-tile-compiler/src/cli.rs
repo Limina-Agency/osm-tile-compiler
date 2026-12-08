@@ -19,6 +19,7 @@ mod serve;
 mod signing;
 mod status;
 mod style;
+mod tile_sizes;
 mod update;
 
 use crate::interrupt;
@@ -69,6 +70,7 @@ enum Command {
         json: bool,
     },
     DataTiles(Box<data_tiles::DataTilesArgs>),
+    TileSizes(tile_sizes::TileSizesArgs),
     Verify {
         archive: PathBuf,
         json: bool,
@@ -135,6 +137,7 @@ pub fn main(args: Vec<OsString>) -> i32 {
         Command::Inspect { archive, json } => inspect(&archive, json),
         Command::DataInfo { spec, json } => data_layers::info(&spec, json),
         Command::DataTiles(args) => data_tiles::run(*args),
+        Command::TileSizes(args) => tile_sizes::run(args),
         Command::Verify { archive, json } => verify(&archive, json),
         Command::Extract(args) => extract(*args),
         Command::Diff(args) => diff(args),
@@ -194,6 +197,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         Some(name @ ("inspect" | "verify")) => parse_archive_command(name, rest),
         Some("data-info") => parse_data_info(rest),
         Some("data-tiles") => data_tiles::parse(rest),
+        Some("tile-sizes") => tile_sizes::parse(rest),
         Some("extract") => parse_extract(rest),
         Some(name @ ("diff" | "apply")) => parse_delta_command(name, rest),
         Some("update") => parse_update(rest),
