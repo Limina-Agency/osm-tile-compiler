@@ -244,6 +244,11 @@ impl CompileArea {
         })
     }
 
+    /// The polygons, in degrees, as given.
+    pub(crate) fn polygons(&self) -> &MultiPolygon<f64> {
+        &self.polygons
+    }
+
     /// A point inside the area, as longitude (within ±180) and latitude.
     pub fn interior_point(&self) -> Option<(f64, f64)> {
         self.polygons.interior_point().map(|p| {

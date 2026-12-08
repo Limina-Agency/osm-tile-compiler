@@ -97,6 +97,7 @@ pub mod martin;
 mod memory;
 mod mlt;
 mod omt;
+mod osm_layers;
 mod output;
 mod profiling;
 mod request;
@@ -139,6 +140,11 @@ pub use omt::{
     MergeCacheStats, OMT_SCHEMA_VERSION, OsmDataInfo, PROFILE_REVISION as OMT_PROFILE_REVISION,
     SAR_LAYER, SAR_SCHEMA_VERSION, merge_cache_path,
     schema::{ExampleResult, Schema, TileSchema, shortbread},
+};
+pub use osm_layers::{
+    OsmGeometry, OsmKeyCount, OsmLayerCount, OsmLayersReport, OsmLayersRequest, OsmTagCensusReport,
+    OsmTagCensusRequest, OsmValueCount, TagFilter, TagFilters, parse_tag_filter, run_osm_layers,
+    run_osm_tag_census,
 };
 pub use output::{OutputFormat, TileCompression, TileFormat};
 pub use request::{Area, AreaPolygon, LayerName, LayerSelection, ReadScope, ZoomRange};
