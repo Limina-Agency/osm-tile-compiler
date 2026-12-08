@@ -32,6 +32,8 @@ EXPECTED = {
     "tile_size_grid": "tile_size_grid",
     "set_field_status": None,
     "apply_osm_edits": "osm_edits",
+    "new_job_from_template": None,
+    "draw_statistical_rings": None,
 }
 #: Tools that run no compiler job, so the compiler's capabilities never hide them.
 NO_JOB = {name for name, kind in EXPECTED.items() if kind is None}

@@ -434,4 +434,147 @@ def test_apply_osm_edits_needs_the_kind(fake, provider):
     by_name = {algorithm.name(): algorithm for algorithm in provider.algorithms()}
     ok, why = by_name["apply_osm_edits"].canExecute()
     assert not ok and "osm_edits" in why
-    assert by_name["set_field_status"].canExecute() == (True, "")
+    for name in ("set_field_status", "new_job_from_template", "draw_statistical_rings"):
+        assert by_name[name].canExecute() == (True, "")
+
+
+# ------------------------------------------------------------ templates
+
+
+SAR_SCHEMA = {
+    "ipp": ("point", ["kind", "time", "note"]),
+    "clues": ("point", ["kind", "time", "team", "note"]),
+    "hazards_points": ("point", ["kind", "note"]),
+    "tracks": ("line", ["team", "time"]),
+    "hazards_lines": ("line", ["kind", "note"]),
+    "assignments_lines": ("line", ["team", "task", "start", "end"]),
+    "assignments_areas": ("polygon", ["team", "task", "start", "end"]),
+    "segments": ("polygon", ["name", "status", "team", "pod", "priority"]),
+    "rings": ("polygon", ["percent"]),
+}
+DISASTER_SCHEMA = {
+    "damage": ("point", ["grade", "kind", "note", "photo"]),
+    "sites": ("point", ["kind", "capacity", "note"]),
+    "road_status": ("line", ["status", "note"]),
+    "access": ("polygon", ["status"]),
+}
+
+
+@pytest.mark.parametrize(
+    "choice,template,schema", [(0, "sar", SAR_SCHEMA), (1, "disaster", DISASTER_SCHEMA)], ids=["sar", "disaster"]
+)
+def test_new_job_from_template(fake, provider, tmp_path, choice, template, schema):
+    import yaml
+    from qgis.core import QgsCategorizedSymbolRenderer, QgsProject, QgsVectorLayer, QgsWkbTypes
+
+    from osm_tile_compiler_qgis import templates
+
+    fake()
+    gpkg = tmp_path / "job.gpkg"
+    result = _run("osmtilecompiler:new_job_from_template", {"TEMPLATE": choice, "NAME": "Job 7", "OUTPUT": str(gpkg)})
+    assert result["OUTPUT"] == str(gpkg) and result["STYLES"] == str(tmp_path / "job-styles.yml")
+    assert {item["table"]: item["geometry"] for item in templates.template_schema(template)} == {
+        name: geometry for name, (geometry, _) in schema.items()
+    }
+    kinds = {"point": "Point", "line": "Line", "polygon": "Polygon"}
+    for table, (geometry, columns) in schema.items():
+        layer = QgsVectorLayer(f"{gpkg}|layername={table}", table, "ogr")
+        assert layer.isValid(), table
+        assert [field.name() for field in layer.fields()][1:] == columns
+        assert QgsWkbTypes.geometryType(layer.wkbType()).name == kinds[geometry]
+        # The style and form were saved in the GeoPackage as the default.
+        assert layer.renderer().type() in ("singleSymbol", "categorizedSymbol")
+    group = QgsProject.instance().layerTreeRoot().findGroup("Job 7")
+    assert group is not None and len(group.findLayers()) == len(schema)
+    styles = yaml.safe_load(open(result["STYLES"]))
+    assert [entry["id"] for entry in styles["layers"]] == list(schema)
+    assert json.loads(result["REPORT"])["warnings"] == []
+
+    by_table = {entry["id"]: entry["style"] for entry in styles["layers"]}
+    if template == "sar":
+        segments = _project_layer("segments")
+        status = segments.fields().indexFromName("status")
+        assert segments.editorWidgetSetup(status).type() == "ValueMap"
+        assert isinstance(segments.renderer(), QgsCategorizedSymbolRenderer)
+        assert segments.editorWidgetSetup(segments.fields().indexFromName("pod")).type() == "Range"
+        assert by_table["segments"]["fill"]["color"]["match"] == "status"
+        assert set(by_table["segments"]["fill"]["color"]["values"]) == {"assigned", "active", "searched", "cleared"}
+        assert by_table["rings"]["label"]["text"] == "{percent}%"
+        assert by_table["assignments_lines"]["label"]["text"] == "{team}: {task}"
+        ipp = _project_layer("ipp")
+        assert ipp.editorWidgetSetup(ipp.fields().indexFromName("time")).type() == "DateTime"
+    else:
+        damage = _project_layer("damage")
+        assert damage.editorWidgetSetup(damage.fields().indexFromName("photo")).type() == "ExternalResource"
+        assert by_table["damage"]["circle"]["color"]["values"]["destroyed"] == "#a50026"
+        assert set(by_table["road_status"]["line"]["color"]["values"]) == {
+            "open",
+            "closed",
+            "blocked",
+            "flooded",
+            "damaged",
+            "destroyed",
+        }
+        assert by_table["sites"]["circle"]["color"]["match"] == "kind"
+
+
+def _project_layer(table):
+    from osm_tile_compiler_qgis.field_edit import layer_path_and_table
+
+    for layer in _project_layers():
+        if layer_path_and_table(layer)[1] == table:
+            return layer
+    raise AssertionError(table)
+
+
+def test_statistical_rings(qgis_app):
+    from qgis.core import QgsDistanceArea, QgsPointXY, QgsProject
+
+    from osm_tile_compiler_qgis import templates
+
+    rings = templates.ring_polygons(QgsPointXY(19.94, 50.06), [(25, 1.1), (50, 3), (75, 6.5), (95, 12)])
+    assert [percent for percent, _ in rings] == [25, 50, 75, 95]
+    measure = QgsDistanceArea()
+    measure.setEllipsoid("WGS84")
+    measure.setSourceCrs(qgis_core.QgsCoordinateReferenceSystem("EPSG:4326"), QgsProject.instance().transformContext())
+    inner = 0.0
+    import math
+
+    for (percent, geometry), km in zip(rings, (1.1, 3, 6.5, 12)):
+        assert geometry.isGeosValid()
+        area = measure.measureArea(geometry) / 1e6
+        expected = math.pi * (km**2) - inner
+        assert abs(area - expected) / expected < 0.01, percent
+        inner = math.pi * km**2
+    assert rings[0][1].intersection(rings[1][1]).area() < 1e-12
+    with pytest.raises(ValueError):
+        templates.ring_polygons(QgsPointXY(0, 0), [(25, 2), (50, 1)])
+
+
+def test_draw_statistical_rings_into_a_sar_job(fake, provider, tmp_path):
+    from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsProcessingException, QgsProject, QgsVectorLayer
+
+    fake()
+    gpkg = tmp_path / "sar.gpkg"
+    _run("osmtilecompiler:new_job_from_template", {"TEMPLATE": 0, "OUTPUT": str(gpkg)})
+    ipp = _project_layer("ipp")
+    rings = _project_layer("rings")
+    feature = QgsFeature(ipp.fields())
+    feature.setAttribute("kind", "ipp")
+    feature.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(20.0, 49.3)))
+    assert ipp.dataProvider().addFeatures([feature])[0]
+    result = _run(
+        "osmtilecompiler:draw_statistical_rings",
+        {"IPP": ipp.id(), "D25": 0.8, "D50": 2, "D75": 4, "D95": 9.5, "RINGS_LAYER": rings.id(), "OUTPUT": "memory:"},
+    )
+    out = result["OUTPUT"]
+    out = out if isinstance(out, QgsVectorLayer) else QgsProject.instance().mapLayer(out) or QgsVectorLayer(out)
+    assert sorted(f["percent"] for f in out.getFeatures()) == [25, 50, 75, 95]
+    assert rings.isEditable() and rings.featureCount() == 4
+    assert rings.commitChanges()
+    assert sorted(f["percent"] for f in rings.getFeatures()) == [25, 50, 75, 95]
+    with pytest.raises(QgsProcessingException, match="grow"):
+        _run(
+            "osmtilecompiler:draw_statistical_rings",
+            {"IPP": ipp.id(), "D25": 3, "D50": 2, "D75": 4, "D95": 9.5, "OUTPUT": "memory:"},
+        )

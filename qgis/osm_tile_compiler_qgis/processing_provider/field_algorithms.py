@@ -8,20 +8,32 @@ from datetime import date
 
 from qgis.core import (
     Qgis,
+    QgsCoordinateTransform,
+    QgsFeature,
+    QgsFeatureSink,
+    QgsField,
+    QgsFields,
+    QgsGeometry,
     QgsProcessingException,
+    QgsProcessingOutputFile,
     QgsProcessingOutputNumber,
     QgsProcessingOutputVectorLayer,
     QgsProcessingParameterBoolean,
     QgsProcessingParameterEnum,
+    QgsProcessingParameterFeatureSink,
+    QgsProcessingParameterFeatureSource,
     QgsProcessingParameterFile,
     QgsProcessingParameterFileDestination,
     QgsProcessingParameterMultipleLayers,
+    QgsProcessingParameterNumber,
     QgsProcessingParameterString,
     QgsProcessingParameterVectorLayer,
     QgsProviderRegistry,
+    QgsWkbTypes,
 )
+from qgis.PyQt.QtCore import QMetaType
 
-from .. import field_edit
+from .. import field_edit, templates
 from ..backend import field_jobs
 from .base import OtcAlgorithm, tr
 
@@ -311,4 +323,177 @@ class ApplyOsmEdits(FieldAlgorithm):
         return results
 
 
-FIELD_ALGORITHMS = (SetFieldStatus, ApplyOsmEdits)
+# ==========================================================================
+# Job templates
+
+
+class NewJobFromTemplate(_MainThreadAlgorithm):
+    NAME = "new_job_from_template"
+    DISPLAY = "New job from template"
+    HELP = (
+        "Creates a GeoPackage for a new job with a layer per kind of feature, each with a form "
+        "(lists of values to pick from) and a style, adds the layers to the project in a group, "
+        "and writes a layer styles file (-styles.yml) beside the GeoPackage, which the package "
+        "step uses to draw the layers the same way on devices.<br>"
+        "<b>SAR incident</b>: ipp, clues, hazards (points and lines), tracks, assignments (lines "
+        "and areas), segments, statistical rings.<br>"
+        "<b>Disaster response</b>: damage, sites, road status, access."
+    )
+    CHOICES = ("sar", "disaster")
+
+    def define(self):
+        self.addParameter(
+            QgsProcessingParameterEnum(
+                "TEMPLATE",
+                tr("Template"),
+                options=[tr(templates.TEMPLATES[key]["title"]) for key in self.CHOICES],
+                defaultValue=0,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString("NAME", tr("Job name (the layer group; empty: the template's)"), optional=True)
+        )
+        self.addParameter(QgsProcessingParameterFileDestination("OUTPUT", tr("Job GeoPackage"), "GeoPackage (*.gpkg)"))
+        self.addParameter(
+            _advanced(
+                QgsProcessingParameterBoolean("LOAD_OUTPUT", tr("Open the layers in the project"), defaultValue=True)
+            )
+        )
+        self.addOutput(QgsProcessingOutputFile("STYLES", tr("Layer styles file")))
+
+    def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
+        template = self.CHOICES[self.parameterAsEnum(parameters, "TEMPLATE", context)]
+        output = self.parameterAsFileOutput(parameters, "OUTPUT", context)
+        if not output.lower().endswith(".gpkg"):
+            output += ".gpkg"
+        try:
+            layers, report = templates.create_job(template, output, context.transformContext())
+        except (OSError, ValueError) as error:
+            raise QgsProcessingException(str(error)) from error
+        for warning in report["warnings"]:
+            feedback.pushWarning(warning)
+        feedback.pushInfo(tr("Layer styles: {path}").format(path=report["styles"]))
+        name = self.parameterAsString(parameters, "NAME", context).strip() or tr(templates.TEMPLATES[template]["title"])
+        project = context.project()
+        if self.parameterAsBool(parameters, "LOAD_OUTPUT", context) and project is not None:
+            templates.add_to_project(layers, name, project)
+        return {"OUTPUT": output, "STYLES": report["styles"], "REPORT": json.dumps(report, ensure_ascii=False)}
+
+
+class DrawStatisticalRings(_MainThreadAlgorithm):
+    NAME = "draw_statistical_rings"
+    DISPLAY = "Draw statistical rings"
+    HELP = (
+        "Draws search rings around an initial planning point (IPP) from the distances within which "
+        "25, 50, 75 and 95% of lost persons of the subject's category were found, in kilometres. "
+        "Enter the numbers from the statistics you use; the plugin has none built in. The first "
+        "ring is a disc, each next one the band out to its distance. With a rings layer (the "
+        "rings layer of a SAR job), the rings are also added to it, in its edit session."
+    )
+    PERCENTS = (25, 50, 75, 95)
+
+    def define(self):
+        self.addParameter(
+            QgsProcessingParameterFeatureSource(
+                "IPP", tr("Initial planning point (the first point is used)"), [Qgis.ProcessingSourceType.VectorPoint]
+            )
+        )
+        for percent in self.PERCENTS:
+            self.addParameter(
+                QgsProcessingParameterNumber(
+                    f"D{percent}",
+                    tr("{percent}% distance (km)").format(percent=percent),
+                    Qgis.ProcessingNumberParameterType.Double,
+                    minValue=0.0,
+                )
+            )
+        self.addParameter(
+            QgsProcessingParameterVectorLayer(
+                "RINGS_LAYER",
+                tr("Also add the rings to this layer (with a 'percent' column)"),
+                [Qgis.ProcessingSourceType.VectorPolygon],
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFeatureSink("OUTPUT", tr("Rings"), Qgis.ProcessingSourceType.VectorPolygon)
+        )
+
+    def processAlgorithm(self, parameters, context, feedback):  # noqa: N802
+        source = self.parameterAsSource(parameters, "IPP", context)
+        if source is None:
+            raise QgsProcessingException(tr("Choose the layer with the initial planning point"))
+        point = None
+        count = 0
+        for feature in source.getFeatures():
+            geometry = feature.geometry()
+            if geometry is None or geometry.isEmpty():
+                continue
+            count += 1
+            if point is None:
+                point = geometry.centroid().asPoint()
+        if point is None:
+            raise QgsProcessingException(tr("The layer has no point"))
+        if count > 1:
+            feedback.pushWarning(
+                tr("The layer has {count} points; the rings are drawn around the first").format(count=count)
+            )
+        distances = [(percent, self.parameterAsDouble(parameters, f"D{percent}", context)) for percent in self.PERCENTS]
+        try:
+            rings = templates.ring_polygons(point, distances, source.sourceCrs(), context.transformContext())
+        except ValueError as error:
+            raise QgsProcessingException(str(error)) from error
+
+        fields = QgsFields()
+        fields.append(QgsField("percent", QMetaType.Type.Int))
+        fields.append(QgsField("distance_km", QMetaType.Type.Double))
+        sink, dest = self.parameterAsSink(
+            parameters, "OUTPUT", context, fields, Qgis.WkbType.Polygon, source.sourceCrs()
+        )
+        if sink is None:
+            raise QgsProcessingException(self.invalidSinkError(parameters, "OUTPUT"))
+        for (percent, geometry), (_, km) in zip(rings, distances):
+            feature = QgsFeature(fields)
+            feature.setGeometry(geometry)
+            feature.setAttributes([percent, km])
+            sink.addFeature(feature, QgsFeatureSink.Flag.FastInsert)
+
+        target = self.parameterAsVectorLayer(parameters, "RINGS_LAYER", context)
+        added = 0
+        if target is not None:
+            added = self._add_to_layer(target, rings, source.sourceCrs(), context)
+            feedback.pushInfo(
+                tr("Added {count} rings to {name}; save its edits to keep them.").format(
+                    count=added, name=target.name()
+                )
+            )
+        report = {"rings": [{"percent": p, "distanceKm": km} for p, km in distances], "addedTo": added}
+        return {"OUTPUT": dest, "REPORT": json.dumps(report)}
+
+    @staticmethod
+    def _add_to_layer(layer, rings, crs, context):
+        index = layer.fields().indexFromName("percent")
+        if index < 0:
+            raise QgsProcessingException(tr("{name} has no 'percent' column").format(name=layer.name()))
+        transform = QgsCoordinateTransform(crs, layer.crs(), context.transformContext())
+        if not layer.isEditable() and not layer.startEditing():
+            raise QgsProcessingException(tr("{name} cannot be edited").format(name=layer.name()))
+        layer.beginEditCommand("Statistical rings")
+        features = []
+        for percent, geometry in rings:
+            copy = QgsGeometry(geometry)
+            copy.transform(transform)
+            if QgsWkbTypes.isMultiType(layer.wkbType()):
+                copy.convertToMultiType()
+            feature = QgsFeature(layer.fields())
+            feature.setGeometry(copy)
+            feature.setAttribute(index, percent)
+            features.append(feature)
+        ok = layer.addFeatures(features)
+        layer.endEditCommand()
+        if not ok:
+            raise QgsProcessingException(tr("Could not add the rings to {name}").format(name=layer.name()))
+        return len(features)
+
+
+FIELD_ALGORITHMS = (SetFieldStatus, ApplyOsmEdits, NewJobFromTemplate, DrawStatisticalRings)
