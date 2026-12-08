@@ -220,6 +220,25 @@ serves the archives as they are; `martin-config` writes its config and a style
 for each archive, and `apply --in-place` updates an archive while Martin
 serves it (experimental, see [docs/martin.md](docs/martin.md)).
 
+### QGIS
+
+QGIS opens an MBTiles archive as a vector tile layer. It reads a PMTiles
+archive from `serve`, through a Vector Tiles connection with the tile URL
+`serve` prints, `http://127.0.0.1:8080/tiles/<NAME>/{z}/{x}/{y}.mvt`, and
+the style URL `http://127.0.0.1:8080/styles/<NAME>.json`.
+`serve --mlt-as-mvt` serves MLT archives as MVT, which QGIS can read. For a
+style made for QGIS rather than imported from MapLibre, write a QML file and
+load it in the layer's Symbology:
+
+```sh
+osm-tile-compiler style berlin.mbtiles --format qml --output berlin.qml
+```
+
+See [docs/qgis.md](docs/qgis.md) for the steps, and for what QGIS's import
+of the MapLibre style leaves out. `--layer-styles teams.yml` adds styles for
+data layers and overlays, written as [style blocks](docs/styles.md), to
+either format.
+
 ### Shell completions
 
 ```sh
@@ -313,7 +332,11 @@ Planetiler's custom map YAML: which layers, which OSM tags go into them,
 which attributes and from which zoom. A schema written for Planetiler's
 `generate-custom` compiles as it is, within the subset
 [docs/schemas.md](docs/schemas.md) lists, and `schema verify my-map.yml`
-runs the examples it carries. Shortbread is Planetiler 0.10.2's own
+runs the examples it carries. Besides OSM, a schema can read your own
+GeoJSON, GeoPackage, Shapefile, FlatGeobuf, GeoParquet or CSV files through
+the same feature rules, and a layer can say how it is drawn (`style`, see
+[docs/styles.md](docs/styles.md)), which `style --schema-file` turns into
+MapLibre layers or a QGIS style. Shortbread is Planetiler 0.10.2's own
 `shortbread.yml`; on Berlin the archive has the same features and geometry
 as Planetiler's in all 26 layers. Schemas are data, not scripts, so they are
 as safe to load on a phone as any other input.
@@ -337,6 +360,22 @@ like the profile's layers, and its attribution is added to the archive's.
 readers are pure Rust, so apps get them through the library, the C ABI
 (`dataLayers`) and Python (`data_layers`) too. See
 [docs/data-layers.md](docs/data-layers.md).
+
+`data-tiles` tiles the same layers into an archive of their own, without an
+OSM extract, as an overlay for any basemap:
+
+```sh
+osm-tile-compiler data-tiles --data "districts=bezirke.json,zoom=8-14" --output districts.pmtiles
+```
+
+`append-layers` adds layers to an archive that is already compiled, for
+someone who has the `.pmtiles` but not the extract, as Tippecanoe's
+`tile-join` does. The tiles the new features reach take a new layer, tiled
+as `data-tiles` tiles it; every other tile is copied byte for byte:
+
+```sh
+osm-tile-compiler append-layers berlin.pmtiles --data "teams=sectors.gpkg" --output berlin-teams.pmtiles
+```
 
 ### Without the supplemental datasets
 
@@ -404,8 +443,12 @@ drinking water, emergency points (mountain rescue, access points with their
 numbers, phones, defibrillators), helicopter landing sites, hazards (power
 lines, cliffs, caves, mine shafts) and trails graded by `sac_scale`, at zooms
 10 to 14 with no label grid dropping any. The OpenMapTiles layers are the
-same with or without it, and the metadata says `"sar_schema": 1`. `style
---sar` draws it above the basemap. Its schema is in [docs/sar.md](docs/sar.md).
+same with or without it, and the metadata says `"sar_schema": 2`. Version 2
+adds the `status` class: roads, paths and bridges a field team marked with
+`field:status` (`open`, `closed`, `blocked`, `flooded`, `damaged`,
+`destroyed`), with when, who and a note, and `obstacle=*`. `style --sar`
+draws it above the basemap, status lines coloured by status. Its schema is
+in [docs/sar.md](docs/sar.md).
 
 ## Offline search
 
@@ -424,6 +467,105 @@ osm-tile-compiler search tatras.pmtiles murowaniec --near 20.00 49.24
 From Rust, `SearchIndex::open` and `SearchIndex::search`. How it matches
 and its file format are in [docs/search.md](docs/search.md).
 
+## OSM layers for QGIS
+
+`osm-layers` writes the objects of a PBF that match tag filters, within an
+area, as GIS layers: points, lines, polygons (with multipolygons assembled
+as the compile assembles them) and, if asked, routes merged into lines, in
+a GeoPackage with a spatial index or a GeoJSON file. It needs no network and
+no database, and on the Berlin extract it writes its roads in 3 s, where
+`ogr2ogr` takes 5.5 s, and the buildings of the city centre in under a
+second. `osm-tags` counts the tags of the file or the area, to see what to
+filter for:
+
+```sh
+osm-tile-compiler osm-layers berlin.osm.pbf --output roads.gpkg --filter highway --tags highway,name
+osm-tile-compiler osm-layers malopolskie.osm.pbf --output huts.gpkg \
+  --filter "tourism=alpine_hut|wilderness_hut" --filter "amenity=shelter,access!=private" \
+  --routes hiking --bounds 19.7 49.15 20.3 49.35
+osm-tile-compiler osm-tags berlin.osm.pbf --key amenity
+```
+
+Objects that intersect the area are kept whole. From Rust,
+`run_osm_layers` and `run_osm_tag_census`. Filters, layers and attributes
+are in [docs/osm-layers.md](docs/osm-layers.md).
+
+### Edits from the field
+
+A team that fixes the map in QGIS edits the GeoPackage `osm-layers` wrote:
+tags (a corrected name, or its own `field:status=blocked`), moved points,
+reshaped ways, new points, lines and polygons, deleted features. `osm-edits`
+applies those edits to a copy of the extract, so the normal compile draws
+them, and can write them as OsmChange files, one without the team's
+`field:*` tags for upload to OpenStreetMap with JOSM. Edits from several
+teams' files are merged; an object two files change differently is listed
+as a conflict and left as it was:
+
+```sh
+osm-tile-compiler osm-layers region.osm.pbf --output team-a.gpkg --filter highway --filter amenity
+# ... edit team-a.gpkg (and team-b.gpkg) in QGIS ...
+osm-tile-compiler osm-edits region.osm.pbf --edits team-a.gpkg --edits team-b.gpkg \
+  --output region-edited.osm.pbf --change edits.osc --upload-change upload.osc
+```
+
+From Rust, `run_osm_edits`. What counts as an edit, and how ways keep their
+nodes, are in [docs/osm-edits.md](docs/osm-edits.md).
+
+## Features for GIS tools
+
+`compile --features <DIR>` also writes every feature the compile renders as
+GeoParquet, one file per layer, whole and with the zooms it shows at, for
+GeoPandas, DuckDB, QGIS or BigQuery. `features <ARCHIVE> --output <DIR>`
+does the same for the tiles of any archive at one zoom, cut at the tile
+edges so the pieces meet without overlapping. See
+[docs/features.md](docs/features.md).
+
+```sh
+osm-tile-compiler compile monaco.osm.pbf --output monaco.pmtiles --sources omt-sources --features monaco-features
+duckdb -c "SELECT class, count(*) FROM 'monaco-features/poi.parquet' GROUP BY ALL"
+```
+
+## Elevation tiles and reprojection
+
+`dem` turns elevation rasters (GeoTIFF or Cloud Optimized GeoTIFF, in any
+coordinate system, local or over HTTP) into raster-dem tiles for MapLibre
+hillshade and 3D terrain, in PMTiles or MBTiles:
+
+```sh
+osm-tile-compiler dem glo30/ -o terrain.pmtiles          # Terrarium PNG, zooms up to the data's
+osm-tile-compiler dem utm.tif -o terrain.mbtiles --encoding mapbox --max-zoom 13
+osm-tile-compiler serve terrain.pmtiles                  # hillshade over 3D terrain
+```
+
+`contours` traces contour lines from the same rasters into a vector layer,
+and `style` adds hillshade, 3D terrain and contours to the basemap's style:
+
+```sh
+osm-tile-compiler contours glo30/ -o contours.pmtiles     # z9–z14, intervals by zoom
+osm-tile-compiler style basemap.pmtiles --terrain terrain.pmtiles --contours contours.pmtiles > style.json
+```
+
+`reproject` moves coordinates, vector files and rasters between coordinate
+systems, for example a UTM DEM onto the Web Mercator tile grid as a COG:
+
+```sh
+osm-tile-compiler reproject 426857.988 5427937.523 --from EPSG:32634 --to EPSG:4326
+osm-tile-compiler reproject utm34.tif -o dem-3857.tif --align web-mercator
+```
+
+Several sources merge into one DEM: a drone or LiDAR survey over a national
+DEM over GLO-30, each source with a priority and the datum its heights are
+measured from (ellipsoidal heights are moved onto the EGM2008 geoid, bundled),
+and `--blend` feathers the seams so that hillshade shows no steps:
+
+```sh
+osm-tile-compiler dem "drone.tif,vertical=ellipsoid,offset=-1.5" glo30/ -o terrain.pmtiles --blend 50
+```
+
+No GDAL or PROJ is needed. Options, sizes, the GDAL comparison and the job
+kinds (`dem`, `contours`, `raster_mosaic`) are in
+[docs/raster.md](docs/raster.md).
+
 ## Checking archives
 
 ```sh
@@ -434,7 +576,16 @@ osm-tile-compiler verify monaco.pmtiles    # exits with 1 if anything is wrong
 Both read any PMTiles v3 archive. `verify` checks the layout (sections,
 directories, entry order, clustering, the header's counts) and decodes every
 tile, checking its MVT encoding and that its layers are declared in the
-metadata. Tiles over 1 MiB compressed produce a warning at compile time.
+metadata; for raster archives, each image's signature and size. Tiles over 1 MiB compressed produce a warning at compile time.
+
+To see where tiles are large, and which layers make them so,
+`tile-sizes` writes a GeoJSON grid of an archive's tiles. Each tile has its
+bytes, and each layer's features and bytes, so it can be drawn over the map
+in QGIS:
+
+```sh
+osm-tile-compiler tile-sizes berlin.pmtiles --output berlin-tiles.geojson --zoom 14
+```
 
 ## Cutting an area out of an archive
 
@@ -550,6 +701,37 @@ cloud VM, without the supplemental datasets). The rest of the compile (reading
 the extract, rendering and sorting) is unchanged. The index is 1.9 MB beside
 a 153 MB archive.
 
+## Inspecting, merging and cutting PBFs
+
+Four commands do what would otherwise need osmium (`docs/pbf-tools.md`):
+
+```sh
+# The header: bounds, data timestamp, replication sequence and server, features
+osm-tile-compiler pbf-info malopolskie.osm.pbf
+# Two extracts as one sorted file, as osmium merge writes it
+osm-tile-compiler pbf-merge malopolskie.osm.pbf slaskie.osm.pbf --output south.osm.pbf
+# A box with whole ways, as osmium extract --strategy complete_ways cuts it
+osm-tile-compiler pbf-clip malopolskie.osm.pbf --output krakow.osm.pbf --bounds 19.80 49.97 20.08 50.15
+# Only roads and huts, as osmium tags-filter keeps them
+osm-tile-compiler pbf-clip malopolskie.osm.pbf --output roads.osm.pbf --filter highway --filter 'amenity=hut|shelter'
+# Where change files change the map, as GeoJSON boxes and a z/x/y list
+osm-tile-compiler changed-area malopolskie.osm.pbf --changes 124335.osc.gz --output changed.geojson \
+  --tiles changed-tiles.txt --zoom 14
+```
+
+`pbf-info` reads only the header and block framing, so it is instant on any
+file. `pbf-clip` keeps the nodes in a box or polygon, every way that reaches
+into it with all its nodes, and the relations with a member there; `--filter`
+keeps only the objects whose tags match (`key`, `key=value`, `key=v1|v2`,
+`key!=value`, `!key`, comma-separated terms all matching, repeated filters
+any). The clip's header carries its box and the input's replication fields.
+Cutting a 20 by 20 km box around Kraków out of Małopolskie takes 3.4 s on 4
+threads, against 5.8 s for osmium, which writes the same objects.
+`changed-area` reads and clips change files as `update` does and writes the
+boxes `update --changed-tiles` turns into tiles, without updating the PBF.
+From Rust, the same are `run_pbf_info`, `run_pbf_merge`, `run_pbf_clip` and
+`run_changed_area`.
+
 ## Updating archives in the field (experimental)
 
 A device that already holds an archive can update to a newer compile by
@@ -661,17 +843,30 @@ Apps that would rather run a separate process can start the binary as a
 worker (`--request <request.json>`), which reports progress as JSON lines on
 stdout. `compile --request <request.json>` runs the same request from a
 terminal, with the command line's progress instead, and writes the manifest
-where the request says: handy to rerun what an app asked for. [`docs/formats.md`](docs/formats.md) describes the request, the manifest and the other
+where the request says: handy to rerun what an app asked for.
+
+The worker also takes the C ABI's envelope, `{"abiVersion": 1, "kind":
+"inspect", "request": {"archive": "/data/monaco.pmtiles"}}`, for every kind
+the C ABI runs ([`docs/c-abi.md`](docs/c-abi.md)): it prints `progress`
+events, then one `result` event holding the kind's result or one `error`
+event. With `--parent-stdin`, closing stdin cancels the job, as it does a
+compile. `osm-tile-compiler capabilities --json` lists the kinds, tile
+formats, schemas and archive formats a build has, so a host such as a QGIS
+plugin can offer only what the binary it found can do. [`docs/formats.md`](docs/formats.md) describes the request, the manifest and the other
 formats the compiler writes, and how their versions change.
 
 ### From Python
 
 [`osm-tile-compiler-python`](osm-tile-compiler-python/README.md) wraps
-`compile`, `extract`, `update`, `diff`, `apply`, `inspect` and `verify` for
-Python 3.10 and later as abi3 wheels built with maturin, with progress
-callbacks, a `CancelToken` and Ctrl-C cancelling. It is not on PyPI yet: CI
-builds the wheels, and `scripts/check-python.sh` builds and tests one
-locally.
+`compile`, `extract`, `update`, `diff`, `apply`, `inspect`, `verify`, the
+downloads, search, building levels, styles, Martin config and the tile
+server for Python 3.10 and later as abi3 wheels built with maturin, with
+progress callbacks, a `CancelToken` and Ctrl-C cancelling. Archives read
+into GeoPandas, PyArrow, Polars and DuckDB as Arrow tables
+(`read_features`), and GeoDataFrames and Arrow tables can be data layers.
+It is not on PyPI yet: each GitHub release carries the wheels for Linux
+(manylinux, x86_64 and arm64), macOS (arm64 and x86_64) and Windows
+(x86_64), and `scripts/check-python.sh` builds and tests one locally.
 
 ```python
 import osm_tile_compiler as otc
@@ -680,6 +875,15 @@ result = otc.compile(pbf, output, sources_dir, temp_dir, max_zoom=12,
                      exclude_layers=["housenumber"], progress=print)
 otc.verify(result["archive"])
 ```
+
+### From QGIS
+
+[`qgis/`](qgis/README.md) holds a QGIS plugin (QGIS 3.40 to 4.x, pure Python,
+GPL 2.0 or later): Processing tools for every job kind, a dock panel that
+compiles an area and opens the basemap styled, shares archives with phones
+and shows PMTiles through `serve`, and an offline place search in the
+locator bar. It drives the command line tool you install, through the
+worker envelope, or the Python wheel, and never downloads programs.
 
 ## Performance
 

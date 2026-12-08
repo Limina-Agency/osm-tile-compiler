@@ -285,111 +285,19 @@ fn update(
         sorted: base.is_sorted(),
     });
     cancelled()?;
-    let clip = match request.clip {
-        ClipTo::Nothing => None,
-        ClipTo::Bounds(bounds) => Some(clip_to(&base, bounds)?),
-        ClipTo::HeaderBounds { fallback } => match (base.header().bounds, fallback) {
-            (Some(bounds), _) => Some(Clip::new(&base, bounds).map_err(CompileError::other)?),
-            (None, Some(bounds)) => Some(clip_to(&base, bounds)?),
-            (None, None) => {
-                return Err(CompileError::InvalidRequest(format!(
-                    "{} has no bounding box in its header to clip the changes to; \
-                     pass bounds, or apply every change",
-                    request.input.display()
-                )));
-            }
-        },
+    let sources = ChangeSources {
+        files: &request.change_files,
+        replication: request.replication.as_ref(),
+        until: request.until,
+        max_diffs: request.max_diffs,
+        clip: request.clip,
     };
-
-    // What to download, settled before reading anything.
-    let agent = agent();
-    let mut plan = None;
-    if let Some(replication) = &request.replication {
-        let header = base.header();
-        let url = match replication {
-            Replication::Url(url) => url.clone(),
-            Replication::Header => header.replication_base_url.clone().ok_or_else(|| {
-                CompileError::InvalidRequest(format!(
-                    "{} names no replication server in its header; give one",
-                    request.input.display()
-                ))
-            })?,
-        };
-        let latest = fetch_state(&agent, &url, None)?;
-        let last = request
-            .until
-            .map_or(latest.sequence, |until| until.min(latest.sequence));
-        let same_server = header
-            .replication_base_url
-            .as_deref()
-            .map(|base| base.trim_end_matches('/'))
-            == Some(url.as_str());
-        let first = match (same_server, header.replication_sequence_number) {
-            (true, Some(sequence)) => sequence as u64 + 1,
-            _ => {
-                let timestamp = header.replication_timestamp.ok_or_else(|| {
-                    CompileError::InvalidRequest(format!(
-                        "{} has no replication timestamp in its header, so where to start \
-                         in {url} is unknown",
-                        request.input.display()
-                    ))
-                })?;
-                first_after(&agent, &url, timestamp, latest, &cancelled)?
-            }
-        };
-        on_event(UpdateEvent::Replication {
-            url: &url,
-            latest: latest.sequence,
-            first,
-            last,
-        });
-        if first <= last && last - first + 1 > request.max_diffs {
-            return Err(CompileError::InvalidRequest(format!(
-                "{} diffs are needed from {url}, more than the limit of {}; raise the limit, \
-                 use a server with longer intervals (hour, day) or start from a newer extract",
-                last - first + 1,
-                request.max_diffs
-            )));
-        }
-        plan = Some((url, first, last));
-    }
-
-    let diffs = plan.as_ref().map_or(0, |(_, first, last)| {
-        (last + 1).saturating_sub(*first) as usize
-    });
-    let total = request.change_files.len() + diffs;
-    let mut changes = ChangeSet::new();
-    let mut read = 0;
-    let mut kept = 0;
-    let mut record = |name: &str,
-                      index: usize,
-                      report: ReadReport,
-                      on_event: &mut dyn FnMut(UpdateEvent<'_>)| {
-        read += report.objects;
-        kept += report.kept;
-        on_event(UpdateEvent::Read {
-            name,
-            index,
-            total,
-            report,
-        });
-    };
-    for (index, file) in request.change_files.iter().enumerate() {
-        cancelled()?;
-        let report = changes
-            .read_osc(file, clip.as_ref())
-            .map_err(CompileError::InvalidRequest)?;
-        record(&file.display().to_string(), index, report, on_event);
-    }
+    let read = read_changes(&base, &request.input, &sources, on_event, &cancelled)?;
+    let changes = read.changes;
     let mut options = ApplyOptions {
         writing_program: Some(concat!("osm-tile-compiler ", env!("CARGO_PKG_VERSION")).to_string()),
         ..ApplyOptions::default()
     };
-    // A change file downloaded with its state file beside it (`123.osc.gz`
-    // and `123.state.txt`, as Osmosis names them) says when its data ends.
-    // The newest such time moves the header's timestamp, so the archive
-    // compiled from the output says how current it is. The sequence number
-    // and server are left as they were: a state file doesn't name its server.
     let base_timestamp = base.header().replication_timestamp;
     options.replication_timestamp = request
         .change_files
@@ -398,26 +306,16 @@ fn update(
         .map(|state| state.timestamp)
         .max()
         .filter(|timestamp| base_timestamp.is_none_or(|base| *timestamp > base));
-    let mut applied = None;
-    if let Some((url, first, last)) = &plan {
-        for sequence in *first..=*last {
-            cancelled()?;
-            let diff_url = sequence_url(url, sequence, "osc.gz");
-            let bytes = download(&agent, &diff_url, 1 << 30)?;
-            let report = changes
-                .read_osc_bytes(&bytes, clip.as_ref())
-                .map_err(|message| CompileError::Download(format!("{diff_url}: {message}")))?;
-            let index = request.change_files.len() + (sequence - first) as usize;
-            record(&diff_url, index, report, on_event);
-        }
-        if first <= last {
-            let state = fetch_state(&agent, url, Some(*last))?;
-            options.replication_timestamp = Some(state.timestamp);
-            options.replication_sequence_number = Some(*last as i64);
-            options.replication_base_url = Some(url.clone());
-            applied = Some([*first, *last]);
-        }
+    if let (Some([_, last]), Some(state), Some(url)) =
+        (read.diffs, read.replicated_state, &read.replication_url)
+    {
+        options.replication_timestamp = Some(state.timestamp);
+        options.replication_sequence_number = Some(last as i64);
+        options.replication_base_url = Some(url.clone());
     }
+    let applied = read.diffs;
+    let plan = read.replication_url;
+    let (read, kept) = (read.read, read.kept);
     cancelled()?;
     // Worked out before the PBF is written, so a failure leaves nothing.
     let changed_tiles = match &request.changed_tiles {
@@ -448,7 +346,7 @@ fn update(
         input: request.input.clone(),
         output: request.output.clone(),
         change_files: request.change_files.len(),
-        replication_url: plan.map(|(url, _, _)| url),
+        replication_url: plan,
         diffs: applied,
         replication_timestamp: options
             .replication_timestamp
@@ -472,7 +370,163 @@ fn update(
 
 /// The area tiles are listed for: the clip's box, or the input's header box
 /// when every change is applied.
-fn tile_clip(clip: ClipTo, base: &BaseIndex) -> Option<CompileBounds> {
+/// Where an update or a changed area reads its changes from.
+pub(crate) struct ChangeSources<'a> {
+    pub files: &'a [PathBuf],
+    pub replication: Option<&'a Replication>,
+    pub until: Option<u64>,
+    pub max_diffs: u64,
+    pub clip: ClipTo,
+}
+
+/// The changes read from a [`ChangeSources`].
+pub(crate) struct ReadChanges {
+    pub changes: ChangeSet,
+    /// Changes in the files and diffs, and those the clip kept.
+    pub read: usize,
+    pub kept: usize,
+    /// The replication server asked, when there was one.
+    pub replication_url: Option<String>,
+    /// The diffs read, first and last, and the server's state after the last.
+    pub diffs: Option<[u64; 2]>,
+    pub replicated_state: Option<ReplicationState>,
+}
+
+/// Reads the change files in order, then the replication server's diffs
+/// since `base`'s header, clipped as `sources.clip` says. `base` must have
+/// been scanned with its ids unless nothing is clipped.
+pub(crate) fn read_changes(
+    base: &BaseIndex,
+    input: &std::path::Path,
+    sources: &ChangeSources<'_>,
+    on_event: &mut impl FnMut(UpdateEvent<'_>),
+    cancelled: &impl Fn() -> Result<(), CompileError>,
+) -> Result<ReadChanges, CompileError> {
+    let clip = match sources.clip {
+        ClipTo::Nothing => None,
+        ClipTo::Bounds(bounds) => Some(clip_to(base, bounds)?),
+        ClipTo::HeaderBounds { fallback } => match (base.header().bounds, fallback) {
+            (Some(bounds), _) => Some(Clip::new(base, bounds).map_err(CompileError::other)?),
+            (None, Some(bounds)) => Some(clip_to(base, bounds)?),
+            (None, None) => {
+                return Err(CompileError::InvalidRequest(format!(
+                    "{} has no bounding box in its header to clip the changes to; \
+                     pass bounds, or apply every change",
+                    input.display()
+                )));
+            }
+        },
+    };
+
+    // What to download, settled before reading anything.
+    let agent = agent();
+    let mut plan = None;
+    if let Some(replication) = sources.replication {
+        let header = base.header();
+        let url = match replication {
+            Replication::Url(url) => url.clone(),
+            Replication::Header => header.replication_base_url.clone().ok_or_else(|| {
+                CompileError::InvalidRequest(format!(
+                    "{} names no replication server in its header; give one",
+                    input.display()
+                ))
+            })?,
+        };
+        let latest = fetch_state(&agent, &url, None)?;
+        let last = sources
+            .until
+            .map_or(latest.sequence, |until| until.min(latest.sequence));
+        let same_server = header
+            .replication_base_url
+            .as_deref()
+            .map(|base| base.trim_end_matches('/'))
+            == Some(url.as_str());
+        let first = match (same_server, header.replication_sequence_number) {
+            (true, Some(sequence)) => sequence as u64 + 1,
+            _ => {
+                let timestamp = header.replication_timestamp.ok_or_else(|| {
+                    CompileError::InvalidRequest(format!(
+                        "{} has no replication timestamp in its header, so where to start \
+                         in {url} is unknown",
+                        input.display()
+                    ))
+                })?;
+                first_after(&agent, &url, timestamp, latest, &cancelled)?
+            }
+        };
+        on_event(UpdateEvent::Replication {
+            url: &url,
+            latest: latest.sequence,
+            first,
+            last,
+        });
+        if first <= last && last - first + 1 > sources.max_diffs {
+            return Err(CompileError::InvalidRequest(format!(
+                "{} diffs are needed from {url}, more than the limit of {}; raise the limit, \
+                 use a server with longer intervals (hour, day) or start from a newer extract",
+                last - first + 1,
+                sources.max_diffs
+            )));
+        }
+        plan = Some((url, first, last));
+    }
+
+    let diffs = plan.as_ref().map_or(0, |(_, first, last)| {
+        (last + 1).saturating_sub(*first) as usize
+    });
+    let total = sources.files.len() + diffs;
+    let mut changes = ChangeSet::new();
+    let mut read = 0;
+    let mut kept = 0;
+    let mut record = |name: &str,
+                      index: usize,
+                      report: ReadReport,
+                      on_event: &mut dyn FnMut(UpdateEvent<'_>)| {
+        read += report.objects;
+        kept += report.kept;
+        on_event(UpdateEvent::Read {
+            name,
+            index,
+            total,
+            report,
+        });
+    };
+    for (index, file) in sources.files.iter().enumerate() {
+        cancelled()?;
+        let report = changes
+            .read_osc(file, clip.as_ref())
+            .map_err(CompileError::InvalidRequest)?;
+        record(&file.display().to_string(), index, report, on_event);
+    }
+    let mut replicated_state = None;
+    let mut applied = None;
+    if let Some((url, first, last)) = &plan {
+        for sequence in *first..=*last {
+            cancelled()?;
+            let diff_url = sequence_url(url, sequence, "osc.gz");
+            let bytes = download(&agent, &diff_url, 1 << 30)?;
+            let report = changes
+                .read_osc_bytes(&bytes, clip.as_ref())
+                .map_err(|message| CompileError::Download(format!("{diff_url}: {message}")))?;
+            let index = sources.files.len() + (sequence - first) as usize;
+            record(&diff_url, index, report, on_event);
+        }
+        if first <= last {
+            replicated_state = Some(fetch_state(&agent, url, Some(*last))?);
+            applied = Some([*first, *last]);
+        }
+    }
+    Ok(ReadChanges {
+        changes,
+        read,
+        kept,
+        replication_url: plan.map(|(url, _, _)| url),
+        diffs: applied,
+        replicated_state,
+    })
+}
+
+pub(crate) fn tile_clip(clip: ClipTo, base: &BaseIndex) -> Option<CompileBounds> {
     let header = base
         .header()
         .bounds
@@ -486,6 +540,17 @@ fn tile_clip(clip: ClipTo, base: &BaseIndex) -> Option<CompileBounds> {
 
 /// The tiles the changes reach, and the report on them but for the count
 /// written.
+/// What `changed_area_with` boxes for this compiler: also the ways whose
+/// route relations a changed relation can reorder, as the profile orders
+/// them.
+pub(crate) fn area_options() -> AreaOptions<'static> {
+    let mut options = AreaOptions::default();
+    options.indexed_relations =
+        Some(&crate::omt::profile_relation_tags_eligible::<osm_pbf_ingest::Tags>);
+    options.ordered_relations = Some(&crate::omt::profile_route_relation::<osm_pbf_ingest::Tags>);
+    options
+}
+
 fn find_changed_tiles(
     base: &BaseIndex,
     changes: &ChangeSet,
@@ -503,12 +568,8 @@ fn find_changed_tiles(
     // The profile lists a way's routes in the order of an index over every
     // eligible relation membership, whose size any such relation's change
     // moves, so a changed relation can reorder the routes of ways anywhere.
-    let mut options = AreaOptions::default();
-    options.indexed_relations =
-        Some(&crate::omt::profile_relation_tags_eligible::<osm_pbf_ingest::Tags>);
-    options.ordered_relations = Some(&crate::omt::profile_route_relation::<osm_pbf_ingest::Tags>);
     let area = pool
-        .install(|| changed_area_with(base, changes, options))
+        .install(|| changed_area_with(base, changes, area_options()))
         .map_err(CompileError::other)?;
     let boxes: Vec<Degrees> = area
         .boxes

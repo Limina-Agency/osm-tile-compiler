@@ -25,16 +25,18 @@ mod cli;
 mod completions;
 mod interrupt;
 mod worker_request;
+use osm_tile_compiler::jobs::{self, JobError, PROTOCOL_VERSION, Progress};
 use osm_tile_compiler::{CompileError, CompileStage, compile_basemap};
 use serde_json::json;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// The worker protocol: the request JSON and the JSON lines on stdout. See
-/// `docs/formats.md` for when it changes.
-const PROTOCOL_VERSION: u32 = 1;
+/// A job's progress events are written at most this often, but each new
+/// stage at once.
+const JOB_PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Raised when the host closes stdin: the compile stops and cleans up.
 static CANCELLED: AtomicBool = AtomicBool::new(false);
@@ -60,10 +62,17 @@ fn progress(message: &str, percent: Option<f64>) {
 }
 
 /// Why the worker stopped: the error event's `message` and `errorKind`
-/// (one of [`CompileError::kind`]'s identifiers).
+/// (one of [`CompileError::kind`]'s identifiers, or `internal`), and for an
+/// envelope, the job's kind and the stage it failed in.
 struct WorkerError {
     kind: &'static str,
     message: String,
+    /// Whether the request was an envelope, whose error event also carries
+    /// `kind` and `stage`.
+    envelope: bool,
+    /// The envelope's kind, once it is known.
+    job: Option<&'static str>,
+    stage: Option<&'static str>,
 }
 
 impl WorkerError {
@@ -71,6 +80,19 @@ impl WorkerError {
         Self {
             kind: "invalid_request",
             message: message.into(),
+            envelope: false,
+            job: None,
+            stage: None,
+        }
+    }
+
+    fn job(job: Option<&'static str>, error: JobError) -> Self {
+        Self {
+            kind: error.kind,
+            message: error.message,
+            envelope: true,
+            job,
+            stage: error.stage,
         }
     }
 }
@@ -80,6 +102,9 @@ impl From<String> for WorkerError {
         Self {
             kind: "failed",
             message,
+            envelope: false,
+            job: None,
+            stage: None,
         }
     }
 }
@@ -89,8 +114,59 @@ impl From<CompileError> for WorkerError {
         Self {
             kind: error.kind(),
             message: error.to_string(),
+            envelope: false,
+            job: None,
+            stage: None,
         }
     }
+}
+
+fn cancelled() -> bool {
+    CANCELLED.load(Ordering::Relaxed) || interrupt::requested()
+}
+
+/// Runs the job an envelope asks for: progress events while it runs, then
+/// one `result` event, or the error.
+fn run_job(text: &str) -> Result<(), WorkerError> {
+    // A request refused before it runs still names its kind, when known.
+    let named = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|envelope| {
+            let kind = envelope.get("kind")?.as_str()?.to_string();
+            jobs::KINDS.iter().copied().find(|known| *known == kind)
+        });
+    let (kind, work) = jobs::parse(text).map_err(|e| WorkerError::job(named, e))?;
+    // The last event's stage and when it was written.
+    let last: Mutex<Option<(Option<String>, Instant)>> = Mutex::new(None);
+    let report = |progress: Progress| {
+        let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+        let stage = progress.stage.as_deref().map(str::to_string);
+        if let Some((last_stage, at)) = &*last
+            && *last_stage == stage
+            && at.elapsed() < JOB_PROGRESS_INTERVAL
+        {
+            return;
+        }
+        let _ = emit(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "event": "progress",
+            "kind": kind,
+            "stage": stage,
+            "message": progress.message,
+            "fraction": progress.fraction,
+            "overall": progress.overall,
+        }));
+        *last = Some((stage, Instant::now()));
+    };
+    let result =
+        jobs::run(work, &report, &cancelled).map_err(|e| WorkerError::job(Some(kind), e))?;
+    emit(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "event": "result",
+        "kind": kind,
+        "result": result,
+    }))?;
+    Ok(())
 }
 
 fn run() -> Result<(), WorkerError> {
@@ -125,8 +201,14 @@ fn run() -> Result<(), WorkerError> {
     if args.next().is_some() {
         return Err(WorkerError::invalid(USAGE));
     }
+    let bytes = worker_request::read_bytes(&request_path).map_err(WorkerError::invalid)?;
+    if worker_request::is_envelope(&bytes) {
+        let text = String::from_utf8(bytes)
+            .map_err(|_| WorkerError::invalid("The request envelope is not UTF-8"))?;
+        return run_job(&text);
+    }
     let (compile, manifest_path) =
-        worker_request::read(&request_path).map_err(WorkerError::invalid)?;
+        worker_request::parse(&bytes, &request_path).map_err(WorkerError::invalid)?;
     // Each stage is reported once, as before; downloads also with their
     // fraction.
     let mut last = None;
@@ -141,7 +223,7 @@ fn run() -> Result<(), WorkerError> {
                 progress(&report.message, report.fraction);
             }
         },
-        || CANCELLED.load(Ordering::Relaxed) || interrupt::requested(),
+        cancelled,
     )?;
     std::fs::write(
         &manifest_path,
@@ -174,19 +256,30 @@ fn main() {
         let message = osm_tile_compiler::panic_message(&*payload);
         Err(format!("The compiler crashed: {message}").into())
     });
-    if let Err(WorkerError { kind, message }) = result {
-        let _ = emit(json!({
+    if let Err(WorkerError {
+        kind,
+        message,
+        envelope,
+        job,
+        stage,
+    }) = result
+    {
+        let mut event = json!({
             "protocolVersion": PROTOCOL_VERSION,
             "event": "error",
             "message": message,
             "errorKind": kind,
-        }));
-        std::process::exit(
-            if CANCELLED.load(Ordering::Relaxed) || interrupt::requested() {
-                interrupt::EXIT_STATUS
-            } else {
-                1
-            },
-        );
+        });
+        // An envelope's error also names its kind, once known, and stage.
+        if envelope {
+            event["kind"] = json!(job);
+            event["stage"] = json!(stage);
+        }
+        let _ = emit(event);
+        std::process::exit(if cancelled() {
+            interrupt::EXIT_STATUS
+        } else {
+            1
+        });
     }
 }

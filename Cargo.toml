@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["osm-tile-compiler", "osm-tile-compiler-ffi", "osm-tile-compiler-python"]
+members = ["osm-raster", "osm-tile-compiler", "osm-tile-compiler-ffi", "osm-tile-compiler-python"]
 
 [workspace.package]
 version = "0.6.0"
@@ -41,9 +41,8 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 
-# osm-pbf-ingest's matching merge branch (random-access hint on the mapped
-# node store, the built-in splitter for sharded compiles, batched node lookups
-# and relation filtering for the read stage). Drop this once those changes are
-# released.
+# osm-pbf-ingest's feat/pbf-extract-writer branch (extract::extract_pbf, which
+# pbf-clip writes with; it builds on the continent-scale merge). Drop this once
+# it is released.
 [patch.crates-io]
-osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", branch = "chore/merge-continent-scale" }
+osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", branch = "feat/pbf-extract-writer" }

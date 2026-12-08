@@ -18,8 +18,32 @@ base=${1:-origin/main}
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
-cargo semver-checks check-release --package osm-tile-compiler \
-  --baseline-rev "$base" --color never > "$log" 2>&1
+# cargo-semver-checks builds each side in a scratch project of its own under
+# target/semver-checks, which the workspace's [patch] section does not reach:
+# a crate built against an unreleased dependency's git branch would build
+# against its last release there instead. Cargo also takes patches from the
+# config files of the directory cargo runs in and those above it, so the
+# workspace's patches are written to a config file there and the check runs
+# from that directory.
+patched=target/semver-checks
+mkdir -p "$patched/.cargo"
+python3 - Cargo.toml > "$patched/.cargo/config.toml" <<'PY'
+import json, os, sys, tomllib
+
+with open(sys.argv[1], "rb") as manifest:
+    patch = tomllib.load(manifest).get("patch", {})
+root = os.path.dirname(os.path.abspath(sys.argv[1]))
+for registry, crates in patch.items():
+    print(f"[patch.{json.dumps(registry)}]")
+    for name, spec in crates.items():
+        if "path" in spec:
+            spec = {**spec, "path": os.path.join(root, spec["path"])}
+        fields = ", ".join(f"{key} = {json.dumps(value)}" for key, value in spec.items())
+        print(f"{json.dumps(name)} = {{ {fields} }}")
+PY
+
+(cd "$patched" && cargo semver-checks check-release --manifest-path ../../Cargo.toml \
+  --package osm-tile-compiler --baseline-rev "$base" --color never) > "$log" 2>&1
 status=$?
 
 summary=$(sed -n 's/^ *Summary //p' "$log" | tail -n 1)

@@ -5,6 +5,8 @@ use super::reader::{ArchiveReader, Entry, compression_name, decompress, tile_typ
 /// The PMTiles tile types this check decodes.
 const TILE_TYPE_MVT: u8 = 1;
 const TILE_TYPE_MLT: u8 = 6;
+const TILE_TYPE_PNG: u8 = 2;
+const TILE_TYPE_WEBP: u8 = 4;
 use crate::CompileBounds;
 use crate::tile_stats::{TILE_WARNING_BYTES, TileStats, TileStatsBuilder};
 use pmtiles::{TileCoord, TileId};
@@ -105,6 +107,10 @@ pub(super) fn inspect(path: &Path) -> Result<ArchiveReport, String> {
         }
     };
 
+    // Raster tiles: the side every tile must have.
+    let mut image_side: Option<u32> = report.metadata["tileSize"]
+        .as_u64()
+        .and_then(|side| u32::try_from(side).ok());
     let mut stats = TileStatsBuilder::new(TILE_WARNING_BYTES);
     let mut previous: Option<Entry> = None;
     let (mut addressed, mut entries) = (0u64, 0u64);
@@ -170,6 +176,22 @@ pub(super) fn inspect(path: &Path) -> Result<ArchiveReport, String> {
             TILE_TYPE_MLT => Some(check_mlt),
             _ => None,
         };
+        if matches!(header.tile_type, TILE_TYPE_PNG | TILE_TYPE_WEBP) {
+            let size = decompress(&stored, header.tile_compression)
+                .and_then(|tile| image_size(&tile, header.tile_type));
+            match size {
+                Ok((width, height)) => {
+                    // Every tile is the size of the first, or of tileSize.
+                    let side = *image_side.get_or_insert(width);
+                    if width != side || height != side {
+                        problems.push(format!(
+                            "{name} is {width} × {height} pixels, not {side} × {side}"
+                        ));
+                    }
+                }
+                Err(e) => problems.push(format!("{name}: {e}")),
+            }
+        }
         if let Some(check) = check {
             match decompress(&stored, header.tile_compression)
                 .and_then(|tile| check(&tile, layer_names.as_ref()))
@@ -300,6 +322,37 @@ fn check_metadata(
         report.problem("vector_layers has an entry without an id, or a repeated id".into());
     }
     Some(names)
+}
+
+/// The width and height a PNG or lossless WebP tile's header gives, after
+/// checking its signature.
+fn image_size(tile: &[u8], tile_type: u8) -> Result<(u32, u32), String> {
+    let be = |at: usize| u32::from_be_bytes([tile[at], tile[at + 1], tile[at + 2], tile[at + 3]]);
+    if tile_type == TILE_TYPE_PNG {
+        if tile.len() < 24 || &tile[..8] != b"\x89PNG\r\n\x1a\n" || &tile[12..16] != b"IHDR" {
+            return Err("not a PNG image".into());
+        }
+        return Ok((be(16), be(20)));
+    }
+    if tile.len() < 30 || &tile[..4] != b"RIFF" || &tile[8..12] != b"WEBP" {
+        return Err("not a WebP image".into());
+    }
+    match &tile[12..16] {
+        b"VP8L" if tile[20] == 0x2f => {
+            let bits = u32::from_le_bytes([tile[21], tile[22], tile[23], tile[24]]);
+            Ok(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+        }
+        b"VP8 " => {
+            let le16 = |at: usize| u32::from(u16::from_le_bytes([tile[at], tile[at + 1]]) & 0x3fff);
+            Ok((le16(26), le16(28)))
+        }
+        b"VP8X" => {
+            let le24 =
+                |at: usize| u32::from_le_bytes([tile[at], tile[at + 1], tile[at + 2], 0]) + 1;
+            Ok((le24(24), le24(27)))
+        }
+        _ => Err("a WebP image of an unknown kind".into()),
+    }
 }
 
 /// Whether a tile's square touches the bounds.

@@ -18,8 +18,57 @@
    not match the crate version, runs the CI checks, then builds the compiler
    binary for Linux (x86_64 and arm64), macOS (arm64 and x86_64) and Windows
    (x86_64) and attaches the archives and their SHA-256 checksums to the
-   GitHub release.
+   GitHub release. It signs the macOS and Windows binaries first when the
+   signing secrets below are set, and also attaches the Python bindings'
+   abi3 wheels for the same five targets (manylinux_2_28 on Linux), each with
+   its SHA-256. The wheels are not published to PyPI.
 4. Publish `osm-tile-compiler` to crates.io.
+5. Fill the Homebrew formula and winget manifests in `packaging/` for the
+   release, from the checksums it attached:
+
+   ```sh
+   scripts/fill-packaging.py <version>
+   # or offline: gh release download v<version> --pattern '*.sha256' --dir sums
+   #             scripts/fill-packaging.py <version> --checksums sums
+   ```
+
+   It writes `target/packaging/<version>/homebrew/Formula/osm-tile-compiler.rb`,
+   for the tap, and `target/packaging/<version>/winget/manifests/...`, laid
+   out for a pull request to `microsoft/winget-pkgs`.
+
+## Signing secrets
+
+Each signing step runs only when its secrets are set in the repository (or
+the `release` environment's) Actions secrets; without them the binaries are
+released unsigned, as before.
+
+macOS (Developer ID signature with the hardened runtime, then notarization
+with `notarytool`; a bare binary cannot be stapled, so Gatekeeper checks the
+ticket online on first run):
+
+| Secret | What it holds |
+|---|---|
+| `APPLE_CERTIFICATE_P12` | The Developer ID Application certificate and its private key, exported as `.p12` and base64-encoded |
+| `APPLE_CERTIFICATE_PASSWORD` | The `.p12` file's password |
+| `APPLE_SIGNING_IDENTITY` | The identity to sign with, such as `Developer ID Application: Example Ltd (TEAMID1234)` |
+| `APPLE_NOTARY_APPLE_ID` | The Apple ID that submits for notarization |
+| `APPLE_NOTARY_PASSWORD` | An app-specific password for that Apple ID |
+| `APPLE_TEAM_ID` | The developer team's ID |
+
+The macOS steps run when `APPLE_CERTIFICATE_P12` and `APPLE_NOTARY_APPLE_ID`
+are set.
+
+Windows (Authenticode with `signtool`, SHA-256 and an RFC 3161 timestamp):
+
+| Secret | What it holds |
+|---|---|
+| `WINDOWS_CERTIFICATE_PFX` | The code-signing certificate and its private key as `.pfx`, base64-encoded |
+| `WINDOWS_CERTIFICATE_PASSWORD` | The `.pfx` file's password |
+
+The timestamp server is `http://timestamp.digicert.com` unless the
+repository variable `WINDOWS_TIMESTAMP_URL` names another. A certificate
+whose key lives in a hardware token or a cloud HSM cannot be exported as a
+`.pfx`; that needs the provider's signing tool in place of this step.
 
 Each archive carries `THIRD-PARTY-LICENSES`, the licenses of the crates
 the binary includes, which the release workflow writes with cargo-about from

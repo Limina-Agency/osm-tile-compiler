@@ -17,6 +17,9 @@ const MAX_ZOOM: u8 = 14;
 pub(crate) struct Example {
     name: String,
     source: String,
+    /// `feature.source_layer`, for a file source [default: the source's
+    /// id].
+    source_layer: Option<String>,
     geometry: Geometry<f64>,
     tags: Vec<(String, String)>,
     outputs: Vec<ExpectedFeature>,
@@ -58,6 +61,10 @@ fn parse_example(node: &Node) -> Result<Example, String> {
     let name = node.get("name").map(Node::text).unwrap_or_default();
     let input = node.get("input").ok_or("an example needs an input")?;
     let source = input.get("source").map(Node::text).unwrap_or_default();
+    let source_layer = input
+        .get("source_layer")
+        .filter(|n| !n.is_null())
+        .map(Node::text);
     let geometry = geometry(&input.get("geometry").map(Node::text).unwrap_or_default())
         .map_err(|e| format!("{name}: {e}"))?;
     let tags = match input.get("tags") {
@@ -76,6 +83,7 @@ fn parse_example(node: &Node) -> Result<Example, String> {
     Ok(Example {
         name,
         source,
+        source_layer,
         geometry,
         tags,
         outputs,
@@ -245,11 +253,12 @@ impl Schema {
     }
 
     fn run_example(&self, profile: &SchemaProfile, example: &Example) -> Vec<String> {
-        let Some(input) = self
+        let Some((index, input)) = self
             .sources
             .iter()
-            .find(|s| s.id == example.source)
-            .map(|s| s.input)
+            .enumerate()
+            .find(|(_, s)| s.id == example.source)
+            .map(|(i, s)| (i, s.input))
         else {
             return vec![format!("unknown source '{}'", example.source)];
         };
@@ -263,6 +272,10 @@ impl Schema {
                 "osm",
             ),
             SourceInput::WaterPolygons => (SourceKind::Supplement, "water_polygons"),
+            SourceInput::File => (
+                SourceKind::Supplement,
+                example.source_layer.as_deref().unwrap_or(&example.source),
+            ),
         };
         let source = Source {
             id: 10,
@@ -274,7 +287,7 @@ impl Schema {
             relations: vec![],
         };
         let mut actual = Vec::new();
-        profile.features(&source, &mut actual);
+        profile.features_from(index, &source, &mut actual);
         let mut issues = Vec::new();
         if actual.len() != example.outputs.len() {
             issues.push(format!(
