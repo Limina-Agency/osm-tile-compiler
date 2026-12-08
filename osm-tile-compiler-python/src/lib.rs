@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod tools;
+
 create_exception!(
     osm_tile_compiler,
     Error,
@@ -834,5 +836,14 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(read_delta_manifest, module)?)?;
     module.add_function(wrap_pyfunction!(inspect, module)?)?;
     module.add_function(wrap_pyfunction!(verify, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::fetch_sources, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::fetch_extract, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::write_search_index, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::write_building_levels, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::style, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::write_style_pack, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::write_martin_config, module)?)?;
+    module.add_class::<tools::SearchIndex>()?;
+    module.add_class::<tools::TileServer>()?;
     Ok(())
 }
