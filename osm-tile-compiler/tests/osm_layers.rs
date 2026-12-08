@@ -107,6 +107,14 @@ fn writes_filtered_layers_as_a_geopackage_gdal_reads() {
             count(&format!("SELECT count(*) FROM rtree_{layer}_geom")),
             *rows
         );
+        let check: String = db
+            .query_row(
+                &format!("SELECT rtreecheck('rtree_{layer}_geom')"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(check, "ok", "{layer}");
     }
     assert_eq!(
         db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))

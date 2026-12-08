@@ -195,6 +195,15 @@ const AREA_KEYS: [&str; 19] = [
     "water",
 ];
 
+/// Whether a closed way's tags make it an area when its `area` tag does not
+/// say: one of [`AREA_KEYS`], or a platform (GDAL's `highway=platform` and
+/// `public_transport=platform`).
+fn area_tags(tags: &Tags) -> bool {
+    AREA_KEYS.iter().any(|key| tags.contains_key(key))
+        || tags.get("highway") == Some("platform")
+        || tags.get("public_transport") == Some("platform")
+}
+
 /// What a run writes, from the request.
 struct Plan {
     filters: Arc<TagFilters>,
@@ -732,8 +741,7 @@ impl WaySink<'_> {
                         );
                         // A closed way that may be either is an area if a key
                         // says so.
-                        let polygon = polygon
-                            && (!line || AREA_KEYS.iter().any(|k| way.tags.contains_key(k)));
+                        let polygon = polygon && (!line || area_tags(&way.tags));
                         let layer = if polygon { POLYGONS } else { LINES };
                         if let Some(&layer) = plan.layer_of.get(layer) {
                             let line = LineString::new(coords);
