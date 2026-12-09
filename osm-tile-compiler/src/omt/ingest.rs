@@ -1559,7 +1559,11 @@ mod tests {
             (state % range as u64) as i32
         };
         // Rings on a coarse grid touch, share edges and cross each other
-        // often; some are self-intersecting.
+        // often; some are self-intersecting. Adding 0.0 turns the -0.0 that
+        // rounding leaves into 0.0: geo 0.34's relate panics ("found partial
+        // label") on a ring whose last point differs from its first only in
+        // the sign of a zero, which `Polygon::new` leaves unclosed. Projected
+        // OSM coordinates are never -0.0.
         let ring = |next: &mut dyn FnMut(i32) -> i32| {
             let (cx, cy, r) = (next(12), next(12), 1 + next(8));
             let n = 3 + next(6) as usize;
@@ -1568,8 +1572,8 @@ mod tests {
                     let a = i as f64 / n as f64 * std::f64::consts::TAU;
                     let radius = f64::from(r) * (0.5 + f64::from(next(3)) / 4.0);
                     (
-                        (f64::from(cx) + radius * a.cos()).round(),
-                        (f64::from(cy) + radius * a.sin()).round(),
+                        (f64::from(cx) + radius * a.cos()).round() + 0.0,
+                        (f64::from(cy) + radius * a.sin()).round() + 0.0,
                     )
                 })
                 .collect::<Vec<_>>();
