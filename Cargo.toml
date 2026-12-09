@@ -41,8 +41,9 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 
-# osm-pbf-ingest's feat/pbf-extract-writer branch (extract::extract_pbf, which
-# pbf-clip writes with; it builds on the continent-scale merge). Drop this once
-# it is released.
+# osm-pbf-ingest's chore/roaring-0.12 branch: main (extract::extract_pbf, which
+# pbf-clip writes with) plus roaring 0.12, which osm-pbf-ingest's API exposes
+# and this workspace needs to match. Drop this once osm-pbf-ingest 0.8.0 is
+# released, and require that version above.
 [patch.crates-io]
-osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", branch = "feat/pbf-extract-writer" }
+osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", branch = "chore/roaring-0.12" }
