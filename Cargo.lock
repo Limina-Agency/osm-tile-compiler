@@ -1898,7 +1898,7 @@ dependencies = [
 [[package]]
 name = "osm-pbf-ingest"
 version = "0.7.0"
-source = "git+https://github.com/Limina-Agency/osm-pbf-ingest?branch=chore%2Froaring-0.12#14975dd04a0f914c3d2cd790d7ad3c5fc4bb83c2"
+source = "git+https://github.com/Limina-Agency/osm-pbf-ingest?rev=14975dd04a0f914c3d2cd790d7ad3c5fc4bb83c2#14975dd04a0f914c3d2cd790d7ad3c5fc4bb83c2"
 dependencies = [
  "buffa",
  "compact_str",
