@@ -1,16 +1,31 @@
 # osm-tile-compiler for Python
 
 Python bindings for [osm-tile-compiler](https://github.com/Limina-Agency/osm-tile-compiler):
-compile an OpenStreetMap `.osm.pbf` extract into an OpenMapTiles-schema
-basemap (one PMTiles or MBTiles archive), bring an extract up to date with
-change files, and cut, diff, patch, inspect and verify the archives; make
-elevation tiles from GeoTIFF or COG rasters, and reproject points and rasters
-without GDAL or PROJ.
+compile an OpenStreetMap `.osm.pbf` extract into an OpenMapTiles or
+Shortbread basemap (one PMTiles or MBTiles archive), with your own GeoJSON,
+GeoPackage, GeoParquet or GeoDataFrame layers; read the tiles back as Arrow
+tables for GeoPandas, DuckDB and Polars, or write them as GeoParquet; pull
+OSM objects into GeoPackages, count tags, clip and merge PBFs and apply edits
+back; bring an extract up to date with change files, and cut, diff, patch,
+sign and verify the archives; make elevation and contour tiles from GeoTIFF
+or COG rasters, and reproject points and rasters without GDAL or PROJ.
 
 The bindings are built with [PyO3](https://pyo3.rs) and
 [maturin](https://www.maturin.rs) as abi3 wheels: one wheel per platform
-serves CPython 3.10 and later. They are not on PyPI yet; build a wheel from
-this directory:
+serves CPython 3.10 and later, with nothing else to install (no GDAL, PROJ
+or PyArrow).
+
+## Install
+
+```sh
+pip install osm-tile-compiler              # from PyPI, once a release is published there
+pip install "osm-tile-compiler[geopandas]" # with GeoPandas, PyArrow and Shapely
+```
+
+Wheels are built for Linux (x86_64 and arm64, glibc 2.28 or later), macOS
+(arm64 and x86_64) and Windows (x86_64); each GitHub release also carries
+them. Elsewhere pip builds the source distribution, which needs a Rust
+toolchain. To build a wheel from a checkout:
 
 ```sh
 pip install maturin
@@ -93,6 +108,22 @@ dicts, the same fields the command line prints with `--json`.
 | `warp_raster(sources, output, **options)` | Warps rasters to a float32 Cloud Optimized GeoTIFF in another system | yes | yes |
 | `reproject_points(x, y, from_crs, to_crs)` | Transforms numbers, lists or numpy arrays of coordinates | no | no |
 | `point_to_tile(x, y, zoom, crs="EPSG:4326")` | The `(z, x, y)` of the XYZ tile holding a point | no | no |
+| `osm_layers(input, output, *, filters, bounds, polygon, geometry, routes, tags, all_tags, threads, temp_dir, overwrite)` | Writes the OSM objects matching tag filters as point, line, polygon and route layers of a GeoPackage (or GeoJSON) | yes | yes |
+| `osm_tag_census(input, *, bounds, polygon, key, top, threads, temp_dir)` | Counts tag keys, with each key's most common values | yes | yes |
+| `osm_edits(extract, edits, output=None, *, change_output, upload_change_output, dry_run, threads)` | Applies edits made to `osm_layers` GeoPackages back to the extract, and writes the OsmChange | yes | yes |
+| `pbf_info(input)` | A PBF's header: box, replication state, writing program | no | no |
+| `pbf_clip(input, output, *, bounds, polygon, filters, references, overwrite, threads)` | Cuts an area or the objects matching tag filters into a new PBF | yes | yes |
+| `pbf_merge(inputs, output, *, overwrite, threads)` | Merges sorted PBFs | yes | yes |
+| `changed_area(input, output, *, changes, replication, until, max_diffs, bounds, clip, tiles, zoom, min_zoom, overwrite, threads)` | Writes where change files or diffs change the data, as GeoJSON boxes and a tile list | yes | yes |
+| `data_info(source, *, temp_dir)` | What a data file (or GeoDataFrame) holds, read as a data layer would read it | no | no |
+| `compile_data_layers(data_layers, output, *, tile_format, min_zoom, max_zoom, bounds, name, description, attribution, temp_dir)` | Tiles data layers into an archive of their own, without OSM data | yes | yes |
+| `append_layers(archive, data_layers, output, *, min_zoom, max_zoom, temp_dir)` | Adds data layers to an existing archive's tiles, as a new archive | yes | yes |
+| `tile_size_grid(archive, output, *, zooms)` | Writes every tile as a GeoJSON square with its size | yes | yes |
+| `schema_layers(schema="openmaptiles")` | The layers a schema (`"openmaptiles"`, `"shortbread"` or a YAML file) writes | no | no |
+| `verify_schema(schema)` | Runs a YAML schema's examples | no | no |
+| `keygen(path)`, `sign(file, key)`, `verify_signature(file, *, trusted_keys, signature)` | Ed25519 keys and signatures for archives, deltas and extracts | no | no |
+| `capabilities()` | This build's version, job kinds, tile formats, schemas and output formats | no | no |
+| `run_job(kind, request=None)` | Runs any request of the C ABI (`docs/c-abi.md`), as a dict | yes | yes |
 
 `compile`'s options mirror the Rust `BasemapRequest`: `extra_inputs`,
 `format` (`"pmtiles"`/`"mbtiles"`, default by extension), `sources_policy`
@@ -174,6 +205,69 @@ otc.warp_raster("utm34.tif", "dem-3857.tif", align="web-mercator")
 x, y = otc.reproject_points(easting, northing, "EPSG:32634", "EPSG:4326")
 ```
 
+## OSM data, PBF tools and edits
+
+These are the operations the QGIS plugin runs. Reports are the library's
+own, with camelCase keys, as the command line prints them with `--json`.
+
+```python
+otc.pbf_info("poland.osm.pbf")["replicationSequenceNumber"]
+
+# What is in the area, before choosing what to extract or compile.
+census = otc.osm_tag_census("poland.osm.pbf", bounds=(19.79, 49.97, 20.22, 50.13), top=5)
+for key in census["keys"][:10]:
+    print(key["key"], key["count"], [v["value"] for v in key["values"]])
+
+# OSM objects into a GeoPackage: points, lines, polygons and hiking routes.
+otc.osm_layers("poland.osm.pbf", "krakow.gpkg", bounds=(19.79, 49.97, 20.22, 50.13),
+               filters=["amenity", "shop", "highway=footway|path"], routes=["hiking"],
+               tags=["name", "amenity", "shop", "highway"])
+gdf = geopandas.read_file("krakow.gpkg", layer="points")
+
+# A smaller PBF to compile from: the area, with every way kept whole.
+otc.pbf_clip("poland.osm.pbf", "krakow.osm.pbf", bounds=(19.79, 49.97, 20.22, 50.13))
+```
+
+Edits made in the GeoPackage (in QGIS, or with GeoPandas and Fiona) go back
+into the extract with `osm_edits`, which also writes them as an OsmChange
+for JOSM; `changed_area` then lists the tiles they touch, for a partial
+rebuild. The repository's `docs/osm-layers.md`, `docs/osm-edits.md` and
+`docs/pbf-tools.md` describe the filters and files.
+
+## Your own data, with or without OSM
+
+`data_info` reads a file as a data layer would, so you see its coordinate
+system, geometry kinds, extent and attributes before a compile. A GeoPackage
+with several tables needs `{"path": ..., "table": ...}`.
+
+```python
+otc.data_info({"path": "parcels.gpkg", "table": "parcels"})
+# {'format': 'geopackage', 'crs': 'EPSG:2180', 'features': 18234,
+#  'geometries': {'polygon': 18234}, 'bounds': [...], 'attributes': {...}}
+
+# An archive of only your layers: no OSM extract, no supplemental datasets.
+otc.compile_data_layers(
+    [{"layer": "parcels", "source": parcels_gdf, "min_zoom": 12},
+     {"layer": "sensors", "source": "sensors.csv"}],
+    "parcels.pmtiles", max_zoom=15,
+)
+
+# Or added to a basemap you already have; "merge": True puts the features
+# into the archive's layer of the same name.
+otc.append_layers("krakow.pmtiles", [{"layer": "sensors", "source": "sensors.geojson"}],
+                  "krakow-sensors.pmtiles")
+otc.tile_size_grid("krakow-sensors.pmtiles", "sizes.geojson", zooms=[14])
+```
+
+`schema_layers("shortbread")` lists a schema's layers, for `layers=` and
+`exclude_layers=`. A layer's `source` is a path, a dict, a GeoDataFrame or an
+Arrow table, as for `compile`.
+
+`run_job(kind, request)` runs any request the C ABI takes, in the camelCase
+form `docs/c-abi.md` gives, for anything without a function here; for
+example `otc.run_job("style", {...})`. `capabilities()["jobKinds"]` lists
+them.
+
 ## Progress and cancellation
 
 `progress` is called on the calling thread with a `Progress`: `stage` (for
@@ -189,7 +283,8 @@ at its output. Ctrl-C on the main thread stops `compile`, `extract` and
 `update` the same way and raises `KeyboardInterrupt`. An exception raised by
 `progress` or `cancel` stops the call and is raised from it.
 
-`diff`, `apply`, `inspect` and `verify` take no callbacks: the library offers
+`diff`, `apply`, `inspect`, `verify`, `pbf_info`, `data_info` and the
+signing functions take no callbacks: the library offers
 none for them. They release the GIL; a Ctrl-C is raised when they return.
 
 ## Errors
@@ -208,4 +303,17 @@ pytest
 ```
 
 The tests compile `../fixtures/monaco.osm.pbf` without the supplemental
-datasets and work on the archive.
+datasets and work on the archive, and run the scripts in `examples/`. The
+GeoPandas, PyArrow, Polars and DuckDB tests are skipped unless those are
+installed; `OTC_TEST_GIS=1 scripts/check-python.sh` installs them.
+
+## Examples
+
+`examples/` holds scripts that run on any extract (Monaco's is in
+`../fixtures`):
+
+- `basemap.py`: compile, verify, search, and read buildings into GeoPandas.
+- `osm_to_geopackage.py`: count tags, write amenities and shops as a
+  GeoPackage and footpaths as GeoJSON, and cut a smaller PBF.
+- `own_data.py`: tile a GeoDataFrame and a GeoJSON polygon without OSM data,
+  then measure and read the tiles.
