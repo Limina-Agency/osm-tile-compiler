@@ -26,7 +26,10 @@ osm-tile-compiler osm-tags berlin.osm.pbf --key amenity --json
 
 From Rust, `run_osm_layers(&OsmLayersRequest, progress, cancelled)` and
 `run_osm_tag_census(&OsmTagCensusRequest, progress, cancelled)`; the
-GeoPackage and GeoJSON writer is `vector_out::VectorWriter`.
+GeoPackage and GeoJSON writer is `vector_out::VectorWriter`. From Python,
+`osm_tile_compiler.osm_layers(input, output, filters=[...], ...)` and
+`osm_tag_census(input, key=..., top=...)`, with the request's options as
+snake_case keywords.
 
 ## Filters
 

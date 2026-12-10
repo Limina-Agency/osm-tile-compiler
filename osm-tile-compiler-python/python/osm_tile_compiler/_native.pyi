@@ -308,3 +308,144 @@ def warp_raster(
 ) -> _Report: ...
 def point_to_tile(x: float, y: float, zoom: int, crs: str = "EPSG:4326") -> tuple[int, int, int] | None: ...
 def _reproject_xy(xy: bytes, from_crs: str, to_crs: str) -> bytes: ...
+
+# The OSM and PBF tools, data-only archives and the rest of the job kinds.
+_ProgressCallback = Callable[[Progress], object] | None
+_DataLayers = Sequence[Mapping[str, Any]]
+_Geometry = Literal["point", "line", "polygon"]
+
+def osm_layers(
+    input: _Path,
+    output: _Path,
+    *,
+    filters: Sequence[str] = ...,
+    bounds: _Bounds | None = None,
+    polygon: _Path | None = None,
+    geometry: Sequence[_Geometry] | None = None,
+    routes: Sequence[str] = ...,
+    tags: Sequence[str] = ...,
+    all_tags: bool | None = None,
+    threads: int | None = None,
+    temp_dir: _Path | None = None,
+    overwrite: bool = False,
+    progress: _ProgressCallback = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def osm_tag_census(
+    input: _Path,
+    *,
+    bounds: _Bounds | None = None,
+    polygon: _Path | None = None,
+    key: str | None = None,
+    top: int | None = None,
+    threads: int | None = None,
+    temp_dir: _Path | None = None,
+    progress: _ProgressCallback = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def pbf_info(input: _Path) -> _Report: ...
+def pbf_merge(
+    inputs: Sequence[_Path],
+    output: _Path,
+    *,
+    overwrite: bool = False,
+    threads: int | None = None,
+    progress: _ProgressCallback = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def pbf_clip(
+    input: _Path,
+    output: _Path,
+    *,
+    bounds: _Bounds | None = None,
+    polygon: _Path | None = None,
+    filters: Sequence[str] = ...,
+    references: Literal["none", "way-nodes", "multipolygons"] = "way-nodes",
+    overwrite: bool = False,
+    threads: int | None = None,
+    progress: _ProgressCallback = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def changed_area(
+    input: _Path,
+    output: _Path,
+    *,
+    changes: Sequence[_Path] = ...,
+    replication: str | None = None,
+    until: int | None = None,
+    max_diffs: int | None = None,
+    bounds: _Bounds | None = None,
+    clip: bool = True,
+    tiles: _Path | None = None,
+    zoom: int | None = None,
+    min_zoom: int | None = None,
+    overwrite: bool = False,
+    threads: int | None = None,
+    progress: _ProgressCallback = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def compile_data_layers(
+    data_layers: _DataLayers,
+    output: _Path,
+    *,
+    tile_format: Literal["mvt", "mlt"] = "mvt",
+    min_zoom: int | None = None,
+    max_zoom: int | None = None,
+    bounds: _Bounds | None = None,
+    name: str | None = None,
+    description: str | None = None,
+    attribution: str | None = None,
+    temp_dir: _Path | None = None,
+    progress: _ProgressCallback = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def append_layers(
+    archive: _Path,
+    data_layers: _DataLayers,
+    output: _Path,
+    *,
+    min_zoom: int | None = None,
+    max_zoom: int | None = None,
+    temp_dir: _Path | None = None,
+    progress: _ProgressCallback = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def tile_size_grid(
+    archive: _Path,
+    output: _Path,
+    *,
+    zooms: Sequence[int] = ...,
+    progress: _ProgressCallback = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def osm_edits(
+    extract: _Path,
+    edits: Sequence[_Path],
+    output: _Path | None = None,
+    *,
+    change_output: _Path | None = None,
+    upload_change_output: _Path | None = None,
+    dry_run: bool = False,
+    threads: int | None = None,
+    progress: _ProgressCallback = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
+def data_info(source: _Path | Mapping[str, Any] | Any, *, temp_dir: _Path | None = None) -> _Report: ...
+def schema_layers(schema: str = "openmaptiles") -> list[str]: ...
+def verify_schema(schema: str) -> _Report: ...
+def capabilities() -> _Report: ...
+def keygen(path: _Path) -> str: ...
+def sign(file: _Path, key: _Path) -> _Report: ...
+def verify_signature(
+    file: _Path,
+    *,
+    trusted_keys: Sequence[str] = ...,
+    signature: _Path | None = None,
+) -> _Report: ...
+def run_job(
+    kind: str,
+    request: Mapping[str, Any] | None = None,
+    *,
+    progress: _ProgressCallback = None,
+    cancel: _Cancel = None,
+) -> _Report: ...

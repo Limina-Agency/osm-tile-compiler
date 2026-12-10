@@ -3,17 +3,19 @@
 Four commands work on `.osm.pbf` files themselves, for desktop GIS users
 (the QGIS plugin runs them) and scripts that would otherwise need osmium:
 
-| Command | Library | Job kind | What it does |
-| --- | --- | --- | --- |
-| `pbf-info` | `run_pbf_info` | `pbf_info` | the header and block layout, at once |
-| `pbf-merge` | `run_pbf_merge` | `pbf_merge` | several extracts as one sorted PBF |
-| `pbf-clip` | `run_pbf_clip` | `pbf_clip` | a box or polygon, optionally by tags, as a new PBF |
-| `changed-area` | `run_changed_area` | `changed_area` | where change files change the map, as GeoJSON boxes and tiles |
+| Command | Library | Job kind | Python | What it does |
+| --- | --- | --- | --- | --- |
+| `pbf-info` | `run_pbf_info` | `pbf_info` | `pbf_info` | the header and block layout, at once |
+| `pbf-merge` | `run_pbf_merge` | `pbf_merge` | `pbf_merge` | several extracts as one sorted PBF |
+| `pbf-clip` | `run_pbf_clip` | `pbf_clip` | `pbf_clip` | a box or polygon, optionally by tags, as a new PBF |
+| `changed-area` | `run_changed_area` | `changed_area` | `changed_area` | where change files change the map, as GeoJSON boxes and tiles |
 
 Each library function takes a request that reads from the worker's JSON
 (camelCase fields, unknown fields refused), reports progress as a stage, a
 message and the stage's fraction, and returns a report that `--json` prints.
 When the cancel callback returns true it stops with `CompileError::Cancelled`.
+The Python functions take the same options as snake_case keywords, with a
+box as `(west, south, east, north)` and `clip=False` for `noClip`.
 A cancelled or failed run leaves no output: files are written under
 `<OUTPUT>.partial` beside the output and moved into place when complete. An
 existing output is refused unless `--overwrite` (`"overwrite": true`) is

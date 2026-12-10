@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod arrow_input;
 mod features;
+mod jobs;
 mod tools;
 
 create_exception!(
@@ -866,5 +867,23 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(raster::warp_raster, module)?)?;
     module.add_function(wrap_pyfunction!(raster::_reproject_xy, module)?)?;
     module.add_function(wrap_pyfunction!(raster::point_to_tile, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::osm_layers, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::osm_tag_census, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::pbf_info, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::pbf_merge, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::pbf_clip, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::changed_area, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::compile_data_layers, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::append_layers, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::tile_size_grid, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::osm_edits, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::data_info, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::schema_layers, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::verify_schema, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::capabilities, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::keygen, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::sign, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::verify_signature, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::run_job, module)?)?;
     Ok(())
 }
