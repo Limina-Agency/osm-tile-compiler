@@ -1919,7 +1919,7 @@ dependencies = [
 
 [[package]]
 name = "osm-raster"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "contour",
  "crs-definitions",
@@ -1946,7 +1946,7 @@ dependencies = [
 
 [[package]]
 name = "osm-tile-compiler"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "bincode",
  "crossbeam-channel",
@@ -1996,7 +1996,7 @@ dependencies = [
 
 [[package]]
 name = "osm-tile-compiler-ffi"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "osm-tile-compiler",
  "serde",
@@ -2006,7 +2006,7 @@ dependencies = [
 
 [[package]]
 name = "osm-tile-compiler-python"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",

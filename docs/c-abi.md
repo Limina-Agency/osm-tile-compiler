@@ -413,7 +413,7 @@ build runs, as `osm-tile-compiler capabilities --json` prints it:
 
 ```json
 {
-  "version": "0.6.0",
+  "version": "0.7.0",
   "protocolVersion": 1,
   "abiVersion": 1,
   "jobKinds": ["compile_basemap", "write_style_pack", "extract", "…", "capabilities"],

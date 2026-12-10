@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.0 (2026-12-10)
+
 ### New
 
 - The QGIS plugin shows what a run will use before it runs: Compile OSM
@@ -174,6 +176,29 @@
   ([docs/data-layers.md](docs/data-layers.md)). From Rust, use
   `run_append_layers` with an `AppendLayersRequest`.
 
+- One memory budget for a compile: `--memory` (`BasemapRequest::memory`),
+  by default what the machine has available less a tenth or 512 MiB.
+  `ResourcePlan` splits it between the read stage, threads, the tile sort
+  and page cache for the node store; `--plan` prints the split, the disk
+  space the compile needs and its warnings, and exits. On Linux, page cache
+  no process maps no longer counts as used memory. A compile refuses to
+  start when the scratch disk cannot hold the node store
+  ([docs/performance.md](docs/performance.md)).
+- Python:
+  `osm_layers`, `osm_tag_census`, `osm_edits`, `pbf_info`, `pbf_clip`,
+  `pbf_merge`, `changed_area`, `data_info`, `compile_data_layers`,
+  `append_layers`, `tile_size_grid`, `schema_layers`, `verify_schema`,
+  `capabilities`, `keygen`, `sign` and `verify_signature`, with snake_case
+  keywords and progress and cancel where the operation reports them, and
+  `run_job(kind, request)` for any C ABI job. GeoDataFrames and Arrow
+  tables work as data sources, as in `compile`. Releases attach an sdist
+  beside the abi3 wheels and publish both to PyPI as `osm-tile-compiler`
+  once the repository is set up for it (`RELEASING.md`); both carry
+  LICENSE, NOTICE and the licenses of the crates the extension includes. `data-info`'s summary is in the
+  library as `DataInput::info`.
+- `osm-raster`, the raster pipeline behind `dem`, `contours` and
+  `reproject`, is a crate of its own on crates.io.
+
 ### Changed
 
 - The `sar` layer's schema is at version 2 (`"sar_schema": 2`,
@@ -207,10 +232,35 @@
   convention, with requests that mirror the commands' options in camelCase
   and source entries as paths or `{"path", "verticalDatum",
   "verticalOffset", "priority"}` objects.
+- Compiles take less time and memory. Poland on 4 threads went from 293 s
+  to about 185 s, and under a 2.6 GB memory limit from 404 s to 204 s; a
+  Małopolskie compile on 16 threads from 10.1 s to 8.8 s. Archives are byte
+  for byte those of 0.6.0 on Berlin, Pomorskie, Małopolskie and Poland. The
+  read stage keeps only the relations the profile uses (175,000 of Poland's
+  292,000), works out a feature's attributes once per version rather than
+  once per zoom, and looks up many node locations at once; the tile sort
+  orders spilled runs on integer keys, and its final merge takes up to 256
+  runs, so a spill that outruns its estimate skips the intermediate pass;
+  encoders stay busy past heavy tiles, encode repeated small tiles once and
+  reuse one deflate state. Supplemental downloads of 256 MB or more are
+  fetched as 4 range requests checked against the first ETag.
+- Experiment: `OTC_SHARDS` compiles from spatial shard extracts (as
+  osm-pbf-ingest's splitter writes them) into one sort, for Europe-sized
+  inputs.
 - Depends on osm-pbf-ingest 0.8.0 from crates.io (no more git patch),
   roaring 0.12 and geo 0.34. geo 0.34 calls a ring with overlapping
   neighbouring segments (a spike, or a zero-area ring that doubles back)
   invalid, and the polygon validity checks now agree with it.
+
+### Fixed
+
+- Crafted archives that made reading panic now give errors.
+- Python's `extract` raises when `min_zoom` is above `max_zoom`.
+- `admin_level`, `population`, the lengths of merged lines and the overlay
+  fallback are read as Planetiler reads them.
+- The crate's NOTICE credits Planetiler's Shortbread schema, which the crate
+  ships; 0.5.0 and 0.6.0 on crates.io went out without it. The published
+  crate no longer lists test targets that cannot build from it.
 
 ## 0.6.0 (2026-12-02)
 

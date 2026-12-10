@@ -89,7 +89,7 @@ parquet = { version = "60.2", default-features = false, features = ["snap", "fla
 # Coordinate systems (always) and the raster pipeline (the `raster` feature).
 # The version lets the library publish with it (cargo-deny's wildcard check);
 # it follows the workspace version.
-osm-raster = { path = "../osm-raster", version = "0.6.0", default-features = false }
+osm-raster = { path = "../osm-raster", version = "0.7.0", default-features = false }
 
 # The stage profiler's CPU clocks (getrusage, clock_gettime).
 [target.'cfg(unix)'.dependencies]

@@ -81,7 +81,7 @@ way. Ctrl-C, SIGTERM and SIGHUP cancel it too.
 
 `capabilities --json` prints what a build runs, and the `capabilities` kind
 returns the same:
-`{"version":"0.6.0","protocolVersion":1,"abiVersion":1,"jobKinds":[...],"tileFormats":["mvt","mlt"],"schemas":["openmaptiles","shortbread"],"outputFormats":["pmtiles","mbtiles"]}`.
+`{"version":"0.7.0","protocolVersion":1,"abiVersion":1,"jobKinds":[...],"tileFormats":["mvt","mlt"],"schemas":["openmaptiles","shortbread"],"outputFormats":["pmtiles","mbtiles"]}`.
 New kinds and formats are added to its lists without a version change.
 
 The command line's `--json` output (`compile`, `inspect`, `verify`,
