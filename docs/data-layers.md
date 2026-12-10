@@ -314,6 +314,12 @@ for it go in a dict with the table as `data`:
 table is written to GeoParquet in the compile's temporary directory and
 read like any other GeoParquet file.
 
+The same layers go to Python's `compile_data_layers` (an archive of only
+data layers) and `append_layers` (added to an archive; a layer may carry
+`"merge": True`), and a `source` alone to `data_info`, which reports what
+a compile would read from it: format, coordinate system, features by
+geometry kind, extent and attributes, as `data-info --json` does.
+
 ## Limits
 
 - Only GeoParquet's WKB encoding is read, not GeoArrow's native encodings;

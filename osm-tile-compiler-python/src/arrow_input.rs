@@ -16,6 +16,7 @@ use pyo3::types::{PyCapsule, PyDict, PyList, PyString};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Where a compile's Arrow sources are written, removed when dropped.
 pub(crate) struct Scratch(Option<PathBuf>);
@@ -50,7 +51,29 @@ pub(crate) fn data_layers_from(
     layers: &Bound<'_, PyAny>,
     temp_dir: &Path,
 ) -> PyResult<(Vec<osm_tile_compiler::DataLayer>, Scratch)> {
-    let directory = temp_dir.join("python-data-layers");
+    let (json, scratch) = data_layers_json(py, layers, temp_dir)?;
+    let layers = serde_json::from_value(json)
+        .map_err(|error| to_py_err(py, &invalid(format!("data_layers: {error}"))))?;
+    Ok((layers, scratch))
+}
+
+/// The data layers as JSON, with each GeoDataFrame or Arrow source written
+/// to a GeoParquet file in a directory of its own under `temp_dir`, removed
+/// when the returned scratch is dropped. Other keys pass through, so a
+/// request type may take more than a `DataLayer` has (`merge`).
+pub(crate) fn data_layers_json(
+    py: Python<'_>,
+    layers: &Bound<'_, PyAny>,
+    temp_dir: &Path,
+) -> PyResult<(Value, Scratch)> {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    // One directory per call, so calls sharing a temporary directory (the
+    // system's, by default) do not meet.
+    let directory = temp_dir.join(format!(
+        "python-data-layers-{}-{}",
+        std::process::id(),
+        CALLS.fetch_add(1, Ordering::Relaxed)
+    ));
     let mut scratch = Scratch(None);
     let copied = PyList::empty(py);
     for (index, layer) in layers.try_iter()?.enumerate() {
@@ -87,20 +110,39 @@ pub(crate) fn data_layers_from(
                 let options = PyDict::new(py);
                 options.set_item("path", path.to_string_lossy())?;
                 layer.set_item("source", options)?;
+            } else if !source.is_instance_of::<PyString>()
+                && source.is_instance(&py.import("os")?.getattr("PathLike")?)?
+            {
+                // A pathlib.Path as the whole source: the file, read as its
+                // extension says.
+                let options = PyDict::new(py);
+                options.set_item("path", py.import("os")?.call_method1("fspath", (source,))?)?;
+                layer.set_item("source", options)?;
+            } else if source.is_instance_of::<PyString>() {
+                let options = PyDict::new(py);
+                options.set_item("path", source)?;
+                layer.set_item("source", options)?;
             }
         }
         copied.append(layer)?;
     }
-    let json = py.import("json")?;
-    let options = PyDict::new(py);
-    // Paths may be pathlib.Path objects.
-    options.set_item("default", py.import("builtins")?.getattr("str")?)?;
-    let text: String = json
-        .call_method("dumps", (copied,), Some(&options))?
-        .extract()?;
-    let layers = serde_json::from_str(&text)
-        .map_err(|error| to_py_err(py, &invalid(format!("data_layers: {error}"))))?;
-    Ok((layers, scratch))
+    let json = to_json(py, copied.as_any())
+        .map_err(|message| to_py_err(py, &invalid(format!("data_layers: {message}"))))?;
+    Ok((json, scratch))
+}
+
+/// A Python value of dicts, lists, strings, numbers and paths as JSON.
+pub(crate) fn to_json(py: Python<'_>, value: &Bound<'_, PyAny>) -> Result<Value, String> {
+    let dumps = || -> PyResult<String> {
+        let options = PyDict::new(py);
+        // Paths may be pathlib.Path objects.
+        options.set_item("default", py.import("os")?.getattr("fspath")?)?;
+        py.import("json")?
+            .call_method("dumps", (value,), Some(&options))?
+            .extract()
+    };
+    let text = dumps().map_err(|error| error.to_string())?;
+    serde_json::from_str(&text).map_err(|error| error.to_string())
 }
 
 fn is_geodataframe(object: &Bound<'_, PyAny>) -> PyResult<bool> {

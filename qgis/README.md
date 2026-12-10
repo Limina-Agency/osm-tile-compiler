@@ -57,6 +57,42 @@ A tool whose job kind the installed compiler does not list is disabled, with
 the reason in its help and when you try to run it; the "Hide tools the
 installed compiler does not offer" setting hides them instead.
 
+## Seeing what a run will use
+
+Before you run them, Compile OSM basemap, Data layers to vector tiles,
+Append layers to archive, Package for teams and the dock's compile section
+list what the run will take in and write. The list follows the dialog's
+fields as you change them (the "What this run will use" panel), and the
+same list is written at the top of the run's log:
+
+- **OSM data**: the extract (size and date), or the Geofabrik region that is
+  downloaded first.
+- **Area and zooms**: the extent, the polygon layer, and whether only the
+  data near the area is read.
+- **Basemap layers**: which of the schema's layers are written and which
+  are left out (OpenMapTiles and Shortbread are built in; a custom YAML
+  schema's layers come from `osm-tile-compiler schema layers`, or from the
+  file), the `sar` layer, and the `name:<language>` tags kept.
+- **Supplemental datasets**: which are read, downloaded first, or left out,
+  and what the map lacks without them.
+- **Project layers**: for each layer, the tile layer name it gets, its
+  geometry, how many features it has and how many lie in the area, its
+  zooms, the attributes that become tile properties, its CRS, and whether
+  its file is read or it is saved to a GeoPackage first (memory, database
+  and filtered layers).
+- Edits, elevation rasters (in priority order), layer styles, and the files
+  the run writes, with how QGIS will show them.
+
+"Check before running" at the top lists what would surprise: a layer with
+no features, or none in the area; a layer without a CRS; all features used
+when some are selected; unsaved edits the compiler would not see; a tile
+layer name the archive already has; datasets left out; MLT tiles QGIS
+cannot draw; an output that exists. What the dialog would refuse (zooms the
+wrong way round, a search index for MBTiles) shows in red.
+
+The panel is the widget of an optional `INPUTS_PREVIEW` parameter whose
+value is never used; scripts and `qgis_process` leave it out.
+
 ## Processing tools
 
 | Tool | Job kind |
@@ -232,8 +268,9 @@ widths. Layer ids are the tile layer names the data layer step uses.
 
 - **Compile a basemap**: pick an extract or type a Geofabrik region, limit
   it to an area (canvas extent, a layer's, or drawn on the map), choose
-  zooms and where to save it, then Compile; progress shows below and the
-  result opens when it is done. Cancel stops it cleanly.
+  zooms and where to save it, tick the project layers to add as tile
+  layers, check "What this compile will use", then Compile; progress shows
+  below and the result opens when it is done. Cancel stops it cleanly.
 - **Share to phones**: serves an archive (and optionally an offline style
   pack) to the network with `serve --host 0.0.0.0` and shows the address to
   open on a phone. Anyone on the network can reach it while it is on; Stop
