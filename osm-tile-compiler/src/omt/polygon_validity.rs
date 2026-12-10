@@ -1,18 +1,20 @@
-//! Completes geo's polygon validation with the connected-interior check.
-//! A cycle in the bipartite graph of rings and distinct touch points disconnects
-//! a polygon interior. Using touch-point nodes permits several rings to touch
-//! at one shared point without falsely treating that contact as a cycle.
+//! geo's polygon validation, with fast paths that skip its quadratic ring scan
+//! and graph-based `relate` where the answer is plain. geo (since 0.34) also
+//! checks that the interior is connected; the fast paths only decide polygons
+//! whose rings share no point, whose interiors are connected, and leave rings
+//! that touch to geo.
 use geo::{
     BoundingRect, Intersects, Line, Rect, Relate, Validation,
     algorithm::coordinate_position::coord_pos_relative_to_ring,
     algorithm::kernels::{Kernel, Orientation, RobustKernel},
+    algorithm::line_intersection::{LineIntersection, line_intersection},
     algorithm::{coordinate_position::CoordPos, dimensions::Dimensions},
 };
 use geo_types::{Coord, LineString, MultiPolygon, Polygon};
-use std::collections::{BTreeMap, BTreeSet};
 
+/// Same result as geo's `MultiPolygon::is_valid`.
 pub(super) fn is_valid(polygons: &MultiPolygon<f64>) -> bool {
-    multi_polygon_valid(polygons) && polygons.0.iter().all(connected_interior)
+    multi_polygon_valid(polygons)
 }
 
 /// Same result as geo's `MultiPolygon::is_valid`: every polygon is valid and no
@@ -143,9 +145,9 @@ fn ring_points_valid(ring: &[Coord<f64>]) -> bool {
 /// disjoint boundaries a hole is contained exactly when one of its vertices is
 /// inside the shell, and two holes share area exactly when one contains the
 /// other. Two rings that cross, or share a stretch of boundary, are invalid
-/// whatever else holds. `None` leaves the polygon to geo: rings that only touch
-/// at points, and rings whose vertices are all collinear (zero area, which
-/// geo's checks accept).
+/// whatever else holds. A ring whose vertices are all collinear (zero area)
+/// doubles back on itself, which the sweep finds as a self-intersection. `None`
+/// leaves the polygon to geo: rings that only touch at points.
 fn holed_polygon_valid(polygon: &Polygon<f64>) -> Option<bool> {
     let shell = polygon.exterior();
     if shell.0.is_empty() {
@@ -154,9 +156,6 @@ fn holed_polygon_valid(polygon: &Polygon<f64>) -> Option<bool> {
     let rings = non_empty_rings(polygon);
     if !rings.iter().all(|ring| ring_valid(ring)) {
         return Some(false);
-    }
-    if rings.iter().any(|ring| all_collinear(ring)) {
-        return None;
     }
     match sweep_rings(&rings, None, None) {
         Sweep::Invalid => return Some(false),
@@ -215,11 +214,12 @@ fn all_collinear(ring: &LineString<f64>) -> bool {
         .all(|&c| RobustKernel::orient2d(first, second, c) == Orientation::Collinear)
 }
 
-/// geo's `linestring_has_self_intersection`: some pair of segments (i, j) with
-/// i != j intersects while `start_i != end_j` and `end_i != start_j`. A pair of
-/// segments whose bounding boxes are disjoint cannot intersect (the kernel is
-/// exact, so an intersection implies a shared point), so only pairs whose boxes
-/// overlap are tested, found by sweeping segments sorted by minimum x.
+/// geo's `linestring_has_self_intersection`: two segments of the ring meet
+/// other than as neighbours touching only at their shared point (see
+/// `ring_segments_meet`). A pair of segments whose bounding boxes are disjoint
+/// cannot intersect (the kernel is exact, so an intersection implies a shared
+/// point), so only pairs whose boxes overlap are tested, found by sweeping
+/// segments sorted by minimum x.
 #[cfg(test)]
 fn ring_self_intersects(ring: &LineString<f64>) -> bool {
     ring_points_self_intersect(&ring.0)
@@ -229,9 +229,36 @@ fn ring_self_intersects(ring: &LineString<f64>) -> bool {
 /// pairs pass the box test, without sorting or allocating.
 const SMALL_RING_SEGMENTS: usize = 32;
 
+/// Whether two segments of one ring meet in a way geo counts as a
+/// self-intersection: anywhere but at a point they share as neighbours, so
+/// neighbours that overlap (a spike, or a ring that doubles back) count.
+/// Symmetric in `a` and `b`.
+#[inline]
+fn ring_segments_meet(a: &Line<f64>, b: &Line<f64>) -> bool {
+    let other = if a.end == b.start {
+        b.end
+    } else if a.start == b.end {
+        b.start
+    } else {
+        return a.intersects(b);
+    };
+    // Segments that share an end and turn there meet only at that end (and
+    // geo's intersection copies it exactly). Only collinear ones can overlap.
+    if RobustKernel::orient2d(a.start, a.end, other) != Orientation::Collinear {
+        return false;
+    }
+    let shared =
+        |p: Coord<f64>| (a.end == b.start && p == a.end) || (a.start == b.end && p == a.start);
+    match line_intersection(*a, *b) {
+        None => false,
+        Some(LineIntersection::SinglePoint { intersection, .. }) => !shared(intersection),
+        Some(LineIntersection::Collinear { intersection }) => {
+            intersection.start != intersection.end || !shared(intersection.start)
+        }
+    }
+}
+
 fn ring_points_self_intersect(ring: &[Coord<f64>]) -> bool {
-    let hit =
-        |a: &Line<f64>, b: &Line<f64>| a.start != b.end && a.end != b.start && a.intersects(b);
     if ring.len() <= SMALL_RING_SEGMENTS + 1 {
         // The sweep below tests exactly the pairs whose closed boxes overlap.
         let mut boxes = [[0.0; 4]; SMALL_RING_SEGMENTS];
@@ -255,7 +282,7 @@ fn ring_points_self_intersect(ring: &[Coord<f64>]) -> bool {
                     & (a_min_x <= b_max_x)
                     & (b_min_y <= a_max_y)
                     & (a_min_y <= b_max_y)
-                    && (hit(&lines[i], &lines[j]) || hit(&lines[j], &lines[i]))
+                    && ring_segments_meet(&lines[i], &lines[j])
                 {
                     return true;
                 }
@@ -289,10 +316,7 @@ fn ring_points_self_intersect(ring: &[Coord<f64>]) -> bool {
             if b.min_x > a.max_x {
                 break;
             }
-            if b.min_y <= a.max_y
-                && a.min_y <= b.max_y
-                && (hit(&a.line, &b.line) || hit(&b.line, &a.line))
-            {
+            if b.min_y <= a.max_y && a.min_y <= b.max_y && ring_segments_meet(&a.line, &b.line) {
                 return true;
             }
         }
@@ -356,8 +380,6 @@ fn sweep_rings(
     // Which of two segments with the same minimum x comes first makes no
     // difference: the pair is tested either way, so no stable sort is needed.
     segments.sort_unstable_by(|a, b| a.min_x.total_cmp(&b.min_x));
-    let hit =
-        |a: &Line<f64>, b: &Line<f64>| a.start != b.end && a.end != b.start && a.intersects(b);
     let mut touch = false;
     for (i, a) in segments.iter().enumerate() {
         for b in &segments[i + 1..] {
@@ -371,7 +393,7 @@ fn sweep_rings(
                 continue;
             }
             if a.ring == b.ring {
-                if hit(&a.line, &b.line) || hit(&b.line, &a.line) {
+                if ring_segments_meet(&a.line, &b.line) {
                     return Sweep::Invalid;
                 }
             } else if a.line.intersects(&b.line) {
@@ -408,77 +430,11 @@ fn sweep_rings(
     if touch { Sweep::Touch } else { Sweep::Clear }
 }
 
-fn connected_interior(polygon: &Polygon<f64>) -> bool {
-    if polygon.interiors().is_empty() {
-        return true;
-    }
-    let rings = std::iter::once(polygon.exterior())
-        .chain(polygon.interiors())
-        .collect::<Vec<_>>();
-    let mut vertices = rings
-        .iter()
-        .enumerate()
-        .flat_map(|(i, r)| r.0.iter().copied().map(move |p| (p, i)))
-        .collect::<Vec<_>>();
-    vertices.sort_by(|a, b| {
-        a.0.x
-            .total_cmp(&b.0.x)
-            .then(a.0.y.total_cmp(&b.0.y))
-            .then(a.1.cmp(&b.1))
-    });
-    vertices.dedup();
-    let bits = |v: f64| if v == 0. { 0 } else { v.to_bits() };
-    let mut contacts = BTreeMap::<(u64, u64), BTreeSet<usize>>::new();
-    for (index, ring) in rings.iter().enumerate() {
-        for edge in ring.0.windows(2) {
-            let (a, b) = (edge[0], edge[1]);
-            if a == b {
-                continue;
-            }
-            let minx = a.x.min(b.x);
-            let maxx = a.x.max(b.x);
-            let miny = a.y.min(b.y);
-            let maxy = a.y.max(b.y);
-            let start = vertices.partition_point(|(p, _)| p.x < minx);
-            let end = vertices.partition_point(|(p, _)| p.x <= maxx);
-            for &(point, other) in &vertices[start..end] {
-                if index == other || point.y < miny || point.y > maxy {
-                    continue;
-                }
-                if RobustKernel::orient2d(a, b, point) == Orientation::Collinear {
-                    let rings = contacts.entry((bits(point.x), bits(point.y))).or_default();
-                    rings.insert(index);
-                    rings.insert(other);
-                }
-            }
-        }
-    }
-    let mut parent = (0..rings.len() + contacts.len()).collect::<Vec<_>>();
-    fn root(parent: &mut [usize], mut node: usize) -> usize {
-        while parent[node] != node {
-            parent[node] = parent[parent[node]];
-            node = parent[node];
-        }
-        node
-    }
-    for (point_index, incident) in contacts.values().enumerate() {
-        let contact = rings.len() + point_index;
-        for &ring in incident {
-            let a = root(&mut parent, contact);
-            let b = root(&mut parent, ring);
-            if a == b {
-                return false;
-            }
-            parent[b] = a;
-        }
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use geo_types::LineString;
+    use std::collections::BTreeMap;
     fn ring(p: &[(f64, f64)]) -> LineString<f64> {
         LineString::from(p.to_vec())
     }
@@ -1056,16 +1012,14 @@ mod tests {
             shell(),
             vec![ring(&[(0., 5.), (5., 3.), (10., 5.), (5., 7.), (0., 5.)])],
         );
-        assert!(
-            polygon.is_valid(),
-            "geo omits the connected-interior condition"
-        );
-        assert!(!is_valid(&MultiPolygon(vec![polygon])));
+        assert!(!is_valid(&MultiPolygon(vec![polygon.clone()])));
+        assert_matches_geo(vec![polygon]);
         let polygon = Polygon::new(
             shell(),
             vec![ring(&[(0., 2.), (2., 3.), (1., 4.), (0., 2.)])],
         );
-        assert!(connected_interior(&polygon));
+        assert!(is_valid(&MultiPolygon(vec![polygon.clone()])));
+        assert_matches_geo(vec![polygon]);
     }
     #[test]
     fn shared_contact_is_one_graph_node() {
@@ -1077,6 +1031,7 @@ mod tests {
                 ring(&[(5., 5.), (8., 6.), (8., 4.), (5., 5.)]),
             ],
         );
-        assert!(is_valid(&MultiPolygon(vec![polygon])));
+        assert!(is_valid(&MultiPolygon(vec![polygon.clone()])));
+        assert_matches_geo(vec![polygon]);
     }
 }

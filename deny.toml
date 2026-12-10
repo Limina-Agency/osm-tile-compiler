@@ -50,6 +50,3 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# The `[patch.crates-io]` in Cargo.toml takes osm-pbf-ingest from git until
-# its merged changes are released. Drop this with that patch.
-allow-git = ["https://github.com/Limina-Agency/osm-pbf-ingest"]

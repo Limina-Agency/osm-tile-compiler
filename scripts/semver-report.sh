@@ -24,14 +24,22 @@ trap 'rm -f "$log"' EXIT
 # against its last release there instead. Cargo also takes patches from the
 # config files of the directory cargo runs in and those above it, so the
 # workspace's patches are written to a config file there and the check runs
-# from that directory.
+# from that directory. The base revision's patches go in too, under this
+# revision's, so that a baseline built against a git branch that has since
+# been released still builds: cargo applies each patch only where the
+# version requirement matches.
 patched=target/semver-checks
 mkdir -p "$patched/.cargo"
-python3 - Cargo.toml > "$patched/.cargo/config.toml" <<'PY'
+base_manifest="$patched/base-Cargo.toml"
+git show "$base:Cargo.toml" > "$base_manifest" 2>/dev/null || : > "$base_manifest"
+python3 - Cargo.toml "$base_manifest" > "$patched/.cargo/config.toml" <<'PY'
 import json, os, sys, tomllib
 
-with open(sys.argv[1], "rb") as manifest:
-    patch = tomllib.load(manifest).get("patch", {})
+patch = {}
+for path in reversed(sys.argv[1:]):
+    with open(path, "rb") as manifest:
+        for registry, crates in tomllib.load(manifest).get("patch", {}).items():
+            patch.setdefault(registry, {}).update(crates)
 root = os.path.dirname(os.path.abspath(sys.argv[1]))
 for registry, crates in patch.items():
     print(f"[patch.{json.dumps(registry)}]")
