@@ -4,6 +4,16 @@
 
 ### New
 
+- The QGIS plugin shows what a run will use before it runs: Compile OSM
+  basemap, Data layers to vector tiles, Append layers to archive, Package
+  for teams and the dock list the OSM extract, area and zooms, the schema
+  layers written and left out, the supplemental datasets read or left out,
+  each project layer's tile layer name, features (in the area too),
+  attributes, CRS and how it is read, rasters, edits and the files written,
+  with what to check first (empty layers, layers outside the area, unsaved
+  edits, datasets left out, MLT tiles QGIS cannot draw). The list follows
+  the dialog's fields and opens the run's log. The dock can add project
+  layers as tile layers.
 - The QGIS plugin edits OSM layers locally: layers of a GeoPackage written
   by Extract OSM layers get a form for the field tags and a style showing
   `field:status`; Set field status sets them on the selected features; Apply

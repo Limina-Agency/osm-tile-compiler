@@ -19,8 +19,11 @@ from qgis.core import (
     QgsProviderRegistry,
 )
 
+from .. import inputs
 from ..backend import jobs
+from ..layers import archive_tile_format
 from .base import OtcAlgorithm, tr
+from .preview_widget import add_preview_parameter
 
 ENCODINGS = ("terrarium", "mapbox")
 IMAGE_FORMATS = ("png", "webp")
@@ -352,6 +355,7 @@ class AppendLayers(OtcAlgorithm):
         self.addParameter(
             QgsProcessingParameterMultipleLayers("LAYERS", tr("Vector layers to add"), Qgis.ProcessingSourceType.Vector)
         )
+        add_preview_parameter(self)
         self.addParameter(
             _advanced(
                 QgsProcessingParameterString("DATA_ZOOMS", tr("Zooms per layer (name=min-max; ...)"), optional=True)
@@ -366,7 +370,47 @@ class AppendLayers(OtcAlgorithm):
             _advanced(QgsProcessingParameterBoolean("LOAD_OUTPUT", tr("Open it in the project"), defaultValue=True))
         )
 
+    def input_summary(self, parameters, context):
+        from ..backend.pmtiles import archive_metadata, vector_layer_names
+
+        summary = inputs.Summary(tr("What this run will use"))
+        archive = self.parameterAsFile(parameters, "ARCHIVE", context)
+        section = summary.section(tr("Archive read"))
+        existing = []
+        if not archive:
+            section.add(tr("No archive chosen yet"), "", inputs.WARNING)
+        elif not os.path.isfile(archive):
+            section.add(os.path.basename(archive), tr("does not exist"), inputs.WARNING)
+        else:
+            info = archive_metadata(archive) or {}
+            existing = vector_layer_names(archive)
+            detail = [inputs.file_size(os.path.getsize(archive))]
+            if info.get("min_zoom") is not None:
+                detail.append(inputs.zoom_range(info.get("min_zoom"), info.get("max_zoom")))
+            detail.append(tr("its tiles are kept"))
+            section.add(os.path.basename(archive), "; ".join(detail) + f"; {archive}", inputs.INCLUDED)
+            section.add(
+                tr("Layers it has"),
+                ", ".join(existing) if existing else tr("none listed in its metadata"),
+            )
+        added = summary.append(
+            self.preview_layers(
+                parameters, "LAYERS", "DATA_ZOOMS", context, summary, title=tr("Layers added"), reserved=existing
+            )
+        )
+        if not added.count(inputs.INCLUDED) and not added.count(inputs.WARNING):
+            summary.error(tr("Choose at least one vector layer"))
+        output = self.preview_output(parameters, "OUTPUT", context)
+        if output and archive and os.path.abspath(output) == os.path.abspath(archive):
+            summary.error(tr("Write to a new archive, not over the one read"))
+        tile_format = "mlt" if archive and archive_tile_format(archive) == "mlt" else "mvt"
+        summary.section(tr("Written")).items.append(
+            inputs.output_item(output, tile_format, self.parameterAsBool(parameters, "LOAD_OUTPUT", context), summary)
+        )
+        return summary
+
     def prepareAlgorithm(self, parameters, context, feedback):  # noqa: N802
+        self.log_inputs(parameters, context, feedback)
         layers = self.parameterAsLayerList(parameters, "LAYERS", context) or []
         if not layers:
             raise QgsProcessingException(tr("Choose at least one vector layer"))
