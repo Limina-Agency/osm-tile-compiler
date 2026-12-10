@@ -23,6 +23,14 @@ updates:
       # bytes bincode 1 wrote for them.
       - dependency-name: bincode
         update-types: [version-update:semver-major]
+      # libdeflate-sys 1.27 (libdeflate 1.25) includes <stdatomic.h> wherever
+      # __STDC_NO_ATOMICS__ is unset, which MSVC 14.52 (Visual Studio 18) no
+      # longer sets yet still refuses without /std:c11, so Windows builds
+      # fail. Held at 1.26.1, the version osm-pbf-ingest builds with.
+      - dependency-name: libdeflate-sys
+        versions: [">= 1.27"]
+      - dependency-name: libdeflater
+        versions: [">= 1.27"]
 
   # Actions are pinned by commit; Dependabot bumps the hash and the version
   # comment together.
