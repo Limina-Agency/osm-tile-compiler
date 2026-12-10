@@ -44,16 +44,18 @@ jobs:
 
   # The Python bindings: the abi3 wheel built with maturin and the Python
   # tests run against it, on the oldest Python it supports and, on Linux, a
-  # current one too. The wheels are kept as artifacts; nothing is published.
-  # The Linux wheel is tagged for the runner's glibc; a wheel for PyPI would
-  # need a manylinux container build.
+  # current one too, with the GIS libraries the Arrow tests use. The wheels
+  # are kept as artifacts; nothing is published. The Linux wheel is tagged
+  # for the runner's glibc; the release workflow builds the manylinux wheels
+  # PyPI takes.
   python:
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: ubuntu-24.04, python: "3.10", wheel: linux-x86_64 }
-          - { os: ubuntu-24.04, python: "3.13" }
+          # With GeoPandas, PyArrow, Polars and DuckDB, for the Arrow tests.
+          - { os: ubuntu-24.04, python: "3.13", gis: "1" }
           - { os: macos-15, python: "3.10", wheel: macos-arm64 }
           - { os: windows-2025, python: "3.10", wheel: windows-x86_64 }
     runs-on: ${{ matrix.os }}
@@ -71,6 +73,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: scripts/check-python.sh "${{ steps.python.outputs.python-path }}"
+        env:
+          OTC_TEST_GIS: ${{ matrix.gis }}
       - if: matrix.wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
