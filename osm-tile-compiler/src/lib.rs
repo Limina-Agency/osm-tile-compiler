@@ -154,8 +154,8 @@ pub use compile_area::CompileArea;
 pub use compile_bounds::{ArchiveCenter, CompileBounds};
 pub use control::{CompileError, CompileProgress, CompileStage};
 pub use data_sources::{
-    CsvColumns, DataFormat, DataInput, DataLayer, DataLayerReport, DataReadReport, PropertyValue,
-    SourceFeature,
+    CsvColumns, DataFormat, DataInfo, DataInput, DataLayer, DataLayerReport, DataReadReport,
+    PropertyValue, SourceFeature,
 };
 pub use data_tiles::{CompileDataLayersReport, CompileDataLayersRequest, run_compile_data_layers};
 pub use extracts::{
