@@ -9,11 +9,16 @@ from qgis.core import (
     QgsApplication,
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
+    QgsProcessingContext,
+    QgsProcessingFeedback,
+    QgsProcessingUtils,
     QgsProject,
+    QgsRectangle,
     QgsTask,
+    QgsVectorLayer,
 )
 from qgis.gui import QgsDockWidget, QgsExtentGroupBox, QgsFileWidget
-from qgis.PyQt.QtCore import Qt, pyqtSignal
+from qgis.PyQt.QtCore import Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import QGuiApplication
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
@@ -22,17 +27,21 @@ from qgis.PyQt.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QProgressBar,
     QPushButton,
     QRadioButton,
     QScrollArea,
     QSpinBox,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
-from .. import serving, settings
+from .. import inputs, serving, settings
 from ..backend import BackendError, CompilerNotFound, JobCancelled, JobError, jobs
+from ..layer_inputs import describe_vector_layers
 from ..layers import archive_tile_format, fetch_style, vector_tile_layer
 from .install_dialog import open_settings, show_install_help
 
@@ -101,8 +110,16 @@ class OsmTileCompilerDock(QgsDockWidget):
         self.task = None
         self.last_output = None
         self.last_style = None
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(400)
+        self._preview_timer.timeout.connect(self.refresh_preview)
         self._build()
         self.refresh_backend()
+        project = QgsProject.instance()
+        project.layersAdded.connect(self.refresh_layer_list)
+        project.layersRemoved.connect(self.refresh_layer_list)
+        self.refresh_layer_list()
 
     # ------------------------------------------------------------------
     # Layout
@@ -169,6 +186,20 @@ class OsmTileCompilerDock(QgsDockWidget):
         form.addRow(self.fetch_sources)
         form.addRow(self.search_index)
 
+        self.layer_list = QListWidget()
+        self.layer_list.setObjectName("otcDockLayers")
+        self.layer_list.setToolTip("Tick project vector layers to add to the basemap, each as a tile layer of its own")
+        self.layer_list.setMaximumHeight(110)
+        form.addRow(QLabel("Project layers to add as tile layers"))
+        form.addRow(self.layer_list)
+
+        self.preview = QTextBrowser()
+        self.preview.setObjectName("otcDockPreview")
+        self.preview.setOpenLinks(False)
+        self.preview.setMinimumHeight(170)
+        form.addRow(QLabel("<b>What this compile will use</b>"))
+        form.addRow(self.preview)
+
         buttons = QHBoxLayout()
         self.compile_button = QPushButton("Compile")
         self.compile_button.clicked.connect(self.start_compile)
@@ -190,6 +221,20 @@ class OsmTileCompilerDock(QgsDockWidget):
         form.addRow(self.progress)
         form.addRow(self.progress_label)
         layout.addWidget(compile_box)
+        for signal in (
+            self.from_file.toggled,
+            self.pbf.fileChanged,
+            self.area_name.textChanged,
+            self.extent.toggled,
+            self.extent.extentChanged,
+            self.min_zoom.valueChanged,
+            self.max_zoom.valueChanged,
+            self.output.fileChanged,
+            self.fetch_sources.toggled,
+            self.search_index.toggled,
+            self.layer_list.itemChanged,
+        ):
+            signal.connect(self.schedule_preview)
 
         share_box = QGroupBox("Share to phones")
         share = QFormLayout(share_box)
@@ -308,6 +353,129 @@ class OsmTileCompilerDock(QgsDockWidget):
         return jobs.bounds(rectangle.xMinimum(), rectangle.yMinimum(), rectangle.xMaximum(), rectangle.yMaximum())
 
     # ------------------------------------------------------------------
+    # Project layers and the preview
+
+    def refresh_layer_list(self, *_args):
+        """Lists the project's vector layers, keeping the ticks."""
+        ticked = set(self.checked_layer_ids())
+        self.layer_list.blockSignals(True)
+        self.layer_list.clear()
+        layers = [
+            layer
+            for layer in QgsProject.instance().mapLayers().values()
+            if isinstance(layer, QgsVectorLayer) and layer.isSpatial()
+        ]
+        for layer in sorted(layers, key=lambda item: item.name().lower()):
+            item = QListWidgetItem(layer.name())
+            item.setData(Qt.ItemDataRole.UserRole, layer.id())
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if layer.id() in ticked else Qt.CheckState.Unchecked)
+            self.layer_list.addItem(item)
+        if not layers:
+            item = QListWidgetItem("No vector layers in the project")
+            item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.layer_list.addItem(item)
+        self.layer_list.blockSignals(False)
+        self.schedule_preview()
+
+    def checked_layer_ids(self):
+        ids = []
+        for index in range(self.layer_list.count()):
+            item = self.layer_list.item(index)
+            if item.checkState() == Qt.CheckState.Checked and item.data(Qt.ItemDataRole.UserRole):
+                ids.append(item.data(Qt.ItemDataRole.UserRole))
+        return ids
+
+    def checked_layers(self):
+        project = QgsProject.instance()
+        return [layer for layer in (project.mapLayer(layer_id) for layer_id in self.checked_layer_ids()) if layer]
+
+    def schedule_preview(self, *_args):
+        self._preview_timer.start()
+
+    def _output_path(self):
+        output = self.output.filePath().strip()
+        if output and not output.lower().endswith((".mbtiles", ".pmtiles")):
+            output += ".mbtiles"
+        return output or None
+
+    def input_summary(self):
+        """What a compile with the panel's fields would use."""
+        summary = inputs.Summary("What this compile will use")
+        sources = settings.sources_dir()
+        pbf = self.pbf.filePath().strip() if self.from_file.isChecked() else None
+        region = self.area_name.text().strip() if self.from_area.isChecked() else None
+        summary.append(inputs.extract_section(pbf or None, region or None, os.path.join(sources, "extracts")))
+        if self.min_zoom.value() > self.max_zoom.value():
+            summary.error("The lowest zoom is above the highest")
+        try:
+            bounds = self._bounds()
+        except Exception:  # noqa: BLE001 - a half-typed extent
+            bounds = None
+        summary.append(inputs.area_section(bounds, min_zoom=self.min_zoom.value(), max_zoom=self.max_zoom.value()))
+        summary.append(
+            inputs.schema_section("openmaptiles", inputs.schema_layer_names("openmaptiles"), summary=summary)
+        )
+        summary.append(
+            inputs.datasets_section(
+                sources, "fetch" if self.fetch_sources.isChecked() else "present", "openmaptiles", summary=summary
+            )
+        )
+        area = QgsRectangle(bounds["west"], bounds["south"], bounds["east"], bounds["north"]) if bounds else None
+        described = describe_vector_layers(self.checked_layers(), area=area)
+        summary.append(
+            inputs.data_layers_section(
+                described, summary=summary, reserved=[name for name, _ in inputs.OPENMAPTILES_LAYERS]
+            )
+        )
+        written = summary.section("Written")
+        output = self._output_path()
+        if output:
+            written.items.append(inputs.output_item(output, "mvt", True, summary=summary))
+        else:
+            written.add("A new .mbtiles file in the scratch directory", settings.temp_dir())
+        if self.search_index.isChecked():
+            if not output or not output.lower().endswith(".pmtiles"):
+                summary.error("A search index needs a PMTiles basemap (.pmtiles)")
+            else:
+                written.add(
+                    os.path.basename(os.path.splitext(output)[0]) + "-search.idx", "search index for the locator"
+                )
+        return summary
+
+    def refresh_preview(self):
+        try:
+            summary = self.input_summary()
+            text = summary.html()
+        except Exception as error:  # noqa: BLE001 - shown in the panel instead
+            text = f"<p style='color:#b00020'>Could not list the inputs: {error}</p>"
+        bar = self.preview.verticalScrollBar()
+        position = bar.value()
+        self.preview.setHtml(text)
+        bar.setValue(position)
+
+    def _data_layer_entries(self):
+        """``dataLayers`` for the ticked layers; layers the compiler cannot
+        read are saved to a GeoPackage first, as the Processing tools do."""
+        layers = self.checked_layers()
+        if not layers:
+            return []
+        context = QgsProcessingContext()
+        context.setProject(QgsProject.instance())
+        feedback = QgsProcessingFeedback()
+        entries = []
+        assigned = jobs.assign_tile_layers([layer.name() for layer in layers])
+        for layer, (name, low, high) in zip(layers, assigned):
+            path, table = QgsProcessingUtils.convertToCompatibleFormatAndLayerName(
+                layer, False, name, ["gpkg", "geojson", "shp", "fgb", "parquet"], "gpkg", context, feedback
+            )
+            crs = layer.crs().authid() if layer.crs().isValid() else None
+            if crs and not crs.upper().startswith("EPSG:"):
+                crs = layer.crs().toWkt()
+            entries.append(jobs.data_layer(name, path, table=table or None, crs=crs, min_zoom=low, max_zoom=high))
+        return entries
+
+    # ------------------------------------------------------------------
     # Compile
 
     def build_request(self):
@@ -349,6 +517,7 @@ class OsmTileCompilerDock(QgsDockWidget):
             min_zoom=self.min_zoom.value(),
             max_zoom=self.max_zoom.value(),
             search_index=self.search_index.isChecked(),
+            data_layers=self._data_layer_entries(),
         )
         return request, area_name
 
@@ -517,5 +686,12 @@ class OsmTileCompilerDock(QgsDockWidget):
         return layer
 
     def shutdown(self):
+        self._preview_timer.stop()
+        project = QgsProject.instance()
+        for signal in (project.layersAdded, project.layersRemoved):
+            try:
+                signal.disconnect(self.refresh_layer_list)
+            except (TypeError, RuntimeError):
+                pass
         if self.task is not None:
             self.task.cancel()

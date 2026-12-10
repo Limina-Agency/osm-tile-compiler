@@ -9,6 +9,8 @@ import tempfile
 from qgis.core import (
     QgsCoordinateReferenceSystem,
     QgsCoordinateTransform,
+    QgsProcessing,
+    QgsProcessingOutputLayerDefinition,
     QgsProcessingAlgorithm,
     QgsProcessingException,
     QgsProcessingOutputString,
@@ -19,11 +21,14 @@ from qgis.PyQt.QtGui import QIcon
 
 from .. import settings
 from ..backend import BackendError, CompilerNotFound, JobCancelled, JobError, jobs
+from .. import inputs
 from ..layers import fetch_style, report_html, vector_layers, vector_tile_layer
 
 PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICON = os.path.join(PLUGIN_DIR, "icons", "icon.svg")
 WGS84 = "EPSG:4326"
+#: Vector formats the compiler reads, as Processing names them.
+COMPATIBLE_FORMATS = ("gpkg", "geojson", "shp", "fgb", "parquet")
 
 INSTALL_HELP = (
     "osm-tile-compiler is not installed. This plugin drives it as an external tool, "
@@ -210,26 +215,109 @@ class OtcAlgorithm(QgsProcessingAlgorithm):
         a format the compiler reads are passed by path; others (memory layers,
         databases, filtered layers) are saved to a GeoPackage first."""
         try:
-            zooms = jobs.parse_layer_zooms(zooms_text)
+            assigned = jobs.assign_tile_layers([layer.name() for layer in layers], zooms_text, default_min, default_max)
         except ValueError as error:
             raise QgsProcessingException(str(error)) from error
         entries = []
-        used = set()
-        for layer in layers:
-            name = jobs.tile_layer_name(layer.name())
-            while name in used:
-                name += "_2"
-            used.add(name)
+        for layer, (name, low, high) in zip(layers, assigned):
             path, table = QgsProcessingUtils.convertToCompatibleFormatAndLayerName(
-                layer, False, name, ["gpkg", "geojson", "shp", "fgb", "parquet"], "gpkg", context, feedback
+                layer, False, name, list(COMPATIBLE_FORMATS), "gpkg", context, feedback
             )
-            low, high = zooms.get(layer.name(), zooms.get(name, (default_min, default_max)))
             crs = layer.crs().authid() if layer.crs().isValid() else None
             if crs and not crs.upper().startswith("EPSG:"):
                 crs = layer.crs().toWkt()
             entries.append(jobs.data_layer(name, path, table=table or None, crs=crs, min_zoom=low, max_zoom=high))
             feedback.pushInfo(tr("Data layer {name}: {path}").format(name=name, path=path))
         return entries
+
+    # ------------------------------------------------------------------
+    # What the run will use
+
+    def input_summary(self, parameters, context):
+        """What a run with ``parameters`` will use, as an ``inputs.Summary``,
+        worked out without writing anything; None for tools without a
+        preview. Runs on the main thread (it reads project layers)."""
+        return None
+
+    def preview_summary(self, parameters, context):
+        """``input_summary``, with a failure shown in the summary instead of
+        raised (a half-filled dialog must not break the preview)."""
+        try:
+            return self.input_summary(parameters, context)
+        except Exception as error:  # noqa: BLE001 - shown to the user instead
+            summary = inputs.Summary(tr("What this run will use"))
+            summary.error(tr("Could not list the inputs: {error}").format(error=error))
+            return summary
+
+    def log_inputs(self, parameters, context, feedback):
+        """Writes the summary at the top of the run's log, so the log (and
+        the history) records what the run used."""
+        summary = self.preview_summary(parameters, context)
+        if summary is None:
+            return None
+        push = getattr(feedback, "pushFormattedMessage", None)
+        if push is not None:
+            push(summary.html(), summary.text())
+        else:
+            feedback.pushInfo(summary.text())
+        return summary
+
+    def preview_backend(self):
+        try:
+            return settings.get_backend()
+        except BackendError:
+            return None
+
+    def preview_output(self, parameters, name, context):
+        """The path a destination parameter names, or None while it is a
+        temporary output (whose path is made when the run starts)."""
+        value = parameters.get(name)
+        if isinstance(value, QgsProcessingOutputLayerDefinition):
+            value = value.sink.staticValue()
+        if value in (None, "", QgsProcessing.TEMPORARY_OUTPUT):
+            return None
+        return self.parameterAsFileOutput(parameters, name, context) or None
+
+    def preview_area(self, parameters, context, extent="EXTENT", polygon="POLYGON"):
+        """``(bounds, polygon description, area)`` for the preview: the
+        extent as a request box, the polygon layer as "name: N polygons",
+        and the area as a WGS84 rectangle to count features in (the
+        extent, else the polygons' extent), each None when not set."""
+        bounds = self.bounds(parameters, extent, context) if extent else None
+        description, area = None, None
+        if polygon and parameters.get(polygon) not in (None, ""):
+            source = self.parameterAsSource(parameters, polygon, context)
+            if source is not None:
+                total = source.featureCount()
+                name = source.sourceName() or tr("polygon layer")
+                description = f"{name}: " + (inputs.count(total, "polygon") if total >= 0 else tr("polygons"))
+                if not bounds:
+                    transform = QgsCoordinateTransform(
+                        source.sourceCrs(), QgsCoordinateReferenceSystem(WGS84), context.transformContext()
+                    )
+                    try:
+                        area = transform.transformBoundingBox(source.sourceExtent())
+                    except Exception:  # noqa: BLE001 - QgsCsException: leave the area out
+                        area = None
+        if bounds:
+            from qgis.core import QgsRectangle
+
+            area = QgsRectangle(bounds["west"], bounds["south"], bounds["east"], bounds["north"])
+        return bounds, description, area
+
+    def preview_layers(self, parameters, name, zooms_name, context, summary, area=None, title=None, reserved=()):
+        """The data layers section for a multiple-layers parameter."""
+        from ..layer_inputs import describe_vector_layers
+
+        layers = (self.parameterAsLayerList(parameters, name, context) or []) if parameters.get(name) else []
+        zooms = self.parameterAsString(parameters, zooms_name, context) if zooms_name else None
+        try:
+            described = describe_vector_layers(layers, zooms, area=area, project=context.project())
+        except ValueError as error:
+            summary.error(str(error))
+            described = []
+        kwargs = {"title": title} if title else {}
+        return inputs.data_layers_section(described, summary=summary, reserved=reserved, **kwargs)
 
     # ------------------------------------------------------------------
     # Outputs

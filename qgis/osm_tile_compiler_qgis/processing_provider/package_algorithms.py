@@ -25,9 +25,10 @@ from qgis.core import (
     QgsVectorLayer,
 )
 
-from .. import package, settings
+from .. import inputs, package, settings
 from ..backend import BackendError, JobCancelled, jobs
 from .base import OtcAlgorithm, tr
+from .preview_widget import add_preview_parameter
 from .terrain_algorithms import TERRAIN_ALGORITHMS, add_dem_parameters, blend_width, dem_sources
 
 PBF_FILTER = "OSM PBF (*.osm.pbf *.pbf);;All files (*.*)"
@@ -189,6 +190,7 @@ class PackageForTeams(OtcAlgorithm):
                 defaultValue=False,
             )
         )
+        add_preview_parameter(self)
         self.addParameter(
             _advanced(
                 QgsProcessingParameterNumber(
@@ -269,8 +271,142 @@ class PackageForTeams(OtcAlgorithm):
                     tr("{layer} has unsaved edits; save them before packaging").format(layer=layer.name())
                 )
 
+    def _unsaved(self, paths):
+        """Those of ``paths`` with unsaved edits in the project."""
+        wanted = {os.path.normcase(os.path.abspath(path)): path for path in paths}
+        found = set()
+        for layer in QgsProject.instance().mapLayers().values():
+            if isinstance(layer, QgsVectorLayer) and layer.isModified():
+                path = os.path.normcase(os.path.abspath(layer.source().split("|", 1)[0]))
+                if path in wanted:
+                    found.add(wanted[path])
+        return found
+
+    def input_summary(self, parameters, context):
+        from ..layer_inputs import describe_raster_layer
+
+        summary = inputs.Summary(tr("What this package will use"))
+        folder = self.preview_output(parameters, "OUTPUT", context)
+        overlay_only = self.parameterAsBool(parameters, "OVERLAY_ONLY", context)
+        sources = settings.sources_dir()
+        extract = self.parameterAsFile(parameters, "INPUT", context)
+        region = self.parameterAsString(parameters, "AREA", context).strip()
+        manifest = package.read_manifest(folder) if folder else None
+        if overlay_only:
+            osm = summary.section(tr("OSM data"))
+            if manifest:
+                osm.add(tr("Basemap and terrain kept from the package in the folder"), "", inputs.INFO)
+            else:
+                osm.add(tr("Overlay only, but the folder has no package yet"), "", inputs.WARNING)
+                summary.warn(tr("'Overlay only' keeps a basemap and terrain, but the folder has no package yet."))
+        else:
+            summary.append(
+                inputs.extract_section(extract, None if extract else region, os.path.join(sources, "extracts"))
+            )
+        min_zoom = self.parameterAsInt(parameters, "MIN_ZOOM", context)
+        max_zoom = self.parameterAsInt(parameters, "MAX_ZOOM", context)
+        if min_zoom > max_zoom:
+            summary.error(tr("The lowest zoom is above the highest"))
+        bounds, polygon, area = self.preview_area(parameters, context)
+        if not bounds and not polygon:
+            summary.error(tr("Give the package's area: an extent or a polygon layer"))
+        summary.append(inputs.area_section(bounds, polygon, min_zoom=min_zoom, max_zoom=max_zoom))
+        sar = self.parameterAsBool(parameters, "SAR", context)
+        if not overlay_only:
+            schema_layers = inputs.schema_layer_names("openmaptiles")
+            summary.append(inputs.schema_section("openmaptiles", schema_layers, sar=sar, summary=summary))
+            mode = SOURCE_MODES[self.parameterAsEnum(parameters, "SOURCES", context)]
+            summary.append(inputs.datasets_section(sources, mode, "openmaptiles", summary=summary))
+            edits = self.parameterAsFileList(parameters, "EDITS", context) if parameters.get("EDITS") else []
+            summary.append(
+                inputs.files_section(
+                    edits,
+                    tr("OSM edits applied first"),
+                    empty=tr("None: the extract as it is"),
+                    summary=summary,
+                    unsaved=self._unsaved(edits),
+                )
+            )
+        reserved = [name for name, _ in inputs.OPENMAPTILES_LAYERS] + (["sar"] if sar else [])
+        basemap = summary.append(
+            self.preview_layers(
+                parameters,
+                "BASEMAP_LAYERS",
+                "DATA_ZOOMS",
+                context,
+                summary,
+                area=area,
+                title=tr("Project layers in the basemap"),
+                reserved=reserved,
+            )
+        )
+        overlay = summary.append(
+            self.preview_layers(
+                parameters,
+                "OVERLAY_LAYERS",
+                "DATA_ZOOMS",
+                context,
+                summary,
+                area=area,
+                title=tr("Project layers in the overlay"),
+            )
+        )
+        both = {item.label for item in basemap.items if item.state != inputs.LEFT_OUT} & {
+            item.label for item in overlay.items if item.state != inputs.LEFT_OUT
+        }
+        if both:
+            summary.error(
+                tr("A layer cannot be in both the basemap and the overlay: {names}").format(
+                    names=", ".join(sorted(both))
+                )
+            )
+        rasters = []
+        if parameters.get("DEMS") not in (None, "", []):
+            datums = jobs.split_list(self.parameterAsString(parameters, "VERTICAL_DATUMS", context)) or []
+            default = "ellipsoidal" if self.parameterAsBool(parameters, "ELLIPSOIDAL", context) else None
+            for index, layer in enumerate(self.parameterAsLayerList(parameters, "DEMS", context) or []):
+                rasters.append(describe_raster_layer(layer, datums[index] if index < len(datums) else default))
+        contours = self.parameterAsBool(parameters, "CONTOURS", context)
+        terrain = summary.append(
+            inputs.rasters_section(rasters, tr("Elevation rasters, highest priority first"), summary)
+        )
+        if rasters and overlay_only:
+            terrain.note = tr("Overlay only: the terrain in the folder is kept")
+        styles = summary.section(tr("Layer styles"))
+        layer_styles = self.parameterAsFile(parameters, "LAYER_STYLES", context)
+        if layer_styles:
+            styles.add(os.path.basename(layer_styles), layer_styles, inputs.INCLUDED)
+        elif self.parameterAsBool(parameters, "CONVERT_STYLES", context):
+            styles.add(tr("Converted from the layers' QGIS styles"), tr("what cannot be converted is logged"))
+        else:
+            styles.add(tr("Default styles"), tr("no layer styles file"), inputs.INFO)
+        written = summary.section(tr("Written into {folder}").format(folder=folder) if folder else tr("Written"))
+        if not folder:
+            written.add(tr("Package folder not chosen yet"), tr("a temporary folder is used"), inputs.INFO)
+        written.add(package.BASEMAP, tr("OSM for the area with the basemap's layers"))
+        if overlay.count(inputs.INCLUDED) or overlay.count(inputs.WARNING):
+            written.add(package.OVERLAY, tr("the overlay's layers"))
+        if rasters:
+            written.add(package.TERRAIN, tr("terrain tiles"))
+            if contours:
+                written.add(package.CONTOURS, tr("contour lines"))
+        written.add(package.STYLE_DIR + "/", tr("offline MapLibre style pack"))
+        mbtiles = package.MBTILES_MODES[self.parameterAsEnum(parameters, "MBTILES", context)]
+        if mbtiles != "none":
+            how = tr("copied from the PMTiles") if mbtiles == "convert" else tr("compiled again")
+            written.add(package.QGIS_DIR + "/", tr("MBTiles and QML for QGIS and QField, {how}").format(how=how))
+        if self.parameterAsBool(parameters, "README", context):
+            written.add(package.README, "")
+        written.add(package.MANIFEST, tr("what each part was made from"))
+        if manifest:
+            written.note = tr(
+                "A package is in this folder already: parts whose inputs did not change are kept, the rest rebuilt."
+            )
+        return summary
+
     def prepareAlgorithm(self, parameters, context, feedback):  # noqa: N802
         # Project layers are read here, on the main thread.
+        self.log_inputs(parameters, context, feedback)
         zooms = self.parameterAsString(parameters, "DATA_ZOOMS", context)
         basemap = self.parameterAsLayerList(parameters, "BASEMAP_LAYERS", context) or []
         overlay = self.parameterAsLayerList(parameters, "OVERLAY_LAYERS", context) or []

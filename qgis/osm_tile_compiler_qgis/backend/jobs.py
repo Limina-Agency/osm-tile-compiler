@@ -148,6 +148,24 @@ def parse_layer_zooms(text):
     return zooms
 
 
+def assign_tile_layers(names, zooms_text=None, default_min=None, default_max=None):
+    """The tile layer name and zooms each of ``names`` (project layer names,
+    in order) gets: ``[(tile_layer, min_zoom, max_zoom)]``. Names are made
+    unique with ``_2``; ``zooms_text`` is ``parse_layer_zooms``'s text, keyed
+    by the project layer's name or its tile layer name. Raises ValueError
+    for zooms it cannot read."""
+    zooms = parse_layer_zooms(zooms_text)
+    assigned, used = [], set()
+    for name in names:
+        tile = tile_layer_name(name)
+        while tile in used:
+            tile += "_2"
+        used.add(tile)
+        low, high = zooms.get(name, zooms.get(tile, (default_min, default_max)))
+        assigned.append((tile, low, high))
+    return assigned
+
+
 # --------------------------------------------------------------------------
 # Requests
 

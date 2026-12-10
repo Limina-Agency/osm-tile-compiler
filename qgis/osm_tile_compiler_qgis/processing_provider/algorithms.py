@@ -21,10 +21,11 @@ from qgis.core import (
     QgsProcessingParameterString,
 )
 
-from .. import settings
+from .. import inputs, settings
 from ..backend import field_jobs, jobs
 from ..layers import archive_tile_format
 from .base import OtcAlgorithm, tr
+from .preview_widget import add_preview_parameter
 
 PBF_FILTER = "OSM PBF (*.osm.pbf *.pbf);;All files (*.*)"
 ARCHIVE_FILTER = "PMTiles or MBTiles (*.pmtiles *.mbtiles)"
@@ -190,6 +191,7 @@ class CompileBasemap(OtcAlgorithm):
                 optional=True,
             )
         )
+        add_preview_parameter(self)
         self.addParameter(
             _advanced(
                 QgsProcessingParameterString(
@@ -220,8 +222,85 @@ class CompileBasemap(OtcAlgorithm):
             return False, tr("Give an OSM extract or a Geofabrik region")
         return True, ""
 
+    def input_summary(self, parameters, context):
+        summary = inputs.Summary(tr("What this compile will use"))
+        sources = settings.sources_dir()
+        input_pbf = self.parameterAsFile(parameters, "INPUT", context)
+        region = self.parameterAsString(parameters, "AREA", context).strip()
+        summary.append(
+            inputs.extract_section(input_pbf, None if input_pbf else region, os.path.join(sources, "extracts"))
+        )
+        min_zoom = self.parameterAsInt(parameters, "MIN_ZOOM", context)
+        max_zoom = self.parameterAsInt(parameters, "MAX_ZOOM", context)
+        if min_zoom > max_zoom:
+            summary.error(tr("The lowest zoom is above the highest"))
+        bounds, polygon, area = self.preview_area(parameters, context)
+        summary.append(
+            inputs.area_section(
+                bounds,
+                polygon,
+                self.parameterAsBool(parameters, "AREA_ONLY", context),
+                min_zoom=min_zoom,
+                max_zoom=max_zoom,
+            )
+        )
+        schema_choice = SCHEMAS[self.parameterAsEnum(parameters, "SCHEMA", context)]
+        schema = schema_choice
+        if schema_choice == "custom":
+            schema = self.parameterAsFile(parameters, "SCHEMA_FILE", context) or None
+            if not schema:
+                summary.error(tr("Choose the custom schema's YAML file"))
+        schema_layers = inputs.schema_layer_names(schema, self.preview_backend()) if schema else []
+        section = summary.append(
+            inputs.schema_section(
+                schema,
+                schema_layers,
+                only=jobs.split_list(self.parameterAsString(parameters, "LAYERS", context)),
+                exclude=jobs.split_list(self.parameterAsString(parameters, "EXCLUDE_LAYERS", context)),
+                sar=self.parameterAsBool(parameters, "SAR", context) and schema_choice == "openmaptiles",
+                summary=summary,
+            )
+        )
+        languages = jobs.split_list(self.parameterAsString(parameters, "LANGUAGES", context))
+        section.add(
+            tr("Names"),
+            (
+                tr("name and name:{langs}").format(langs=", name:".join(languages))
+                if languages
+                else tr("name and every name:<language> tag")
+            ),
+        )
+        mode = SOURCE_MODES[self.parameterAsEnum(parameters, "SOURCES", context)]
+        summary.append(inputs.datasets_section(sources, mode, schema_choice, summary=summary))
+        summary.append(
+            self.preview_layers(
+                parameters,
+                "DATA_LAYERS",
+                "DATA_ZOOMS",
+                context,
+                summary,
+                area=area,
+                reserved=[name for name, _ in schema_layers],
+            )
+        )
+        written = summary.section(tr("Written"))
+        output = self.preview_output(parameters, "OUTPUT", context)
+        tile_format = TILE_FORMATS[self.parameterAsEnum(parameters, "TILE_FORMAT", context)]
+        written.items.append(
+            inputs.output_item(
+                output, tile_format, self.parameterAsBool(parameters, "LOAD_OUTPUT", context), summary=summary
+            )
+        )
+        if self.parameterAsBool(parameters, "SEARCH_INDEX", context):
+            if output and output.lower().endswith(".mbtiles"):
+                summary.error(tr("A search index needs a PMTiles basemap (.pmtiles)"))
+            stem = os.path.splitext(output)[0] if output else tr("<basemap>")
+            written.add(os.path.basename(stem) + "-search.idx", tr("search index for the locator"))
+        return summary
+
     def prepareAlgorithm(self, parameters, context, feedback):  # noqa: N802
         # Project layers are read here, on the main thread.
+        self.log_inputs(parameters, context, feedback)
         layers = self.parameterAsLayerList(parameters, "DATA_LAYERS", context) or []
         zooms = self.parameterAsString(parameters, "DATA_ZOOMS", context)
         self._data_layers = self.data_layers(layers, zooms, context, feedback) if layers else []
@@ -550,6 +629,7 @@ class DataLayersToTiles(OtcAlgorithm):
         self.addParameter(
             QgsProcessingParameterEnum("TILE_FORMAT", tr("Tile encoding"), options=["MVT", "MLT"], defaultValue=0)
         )
+        add_preview_parameter(self)
         self.addParameter(
             QgsProcessingParameterFileDestination(
                 "OUTPUT", tr("Vector tiles"), "MBTiles (*.mbtiles);;PMTiles (*.pmtiles)"
@@ -561,7 +641,34 @@ class DataLayersToTiles(OtcAlgorithm):
             )
         )
 
+    def input_summary(self, parameters, context):
+        summary = inputs.Summary(tr("What these vector tiles will hold"))
+        min_zoom = self.parameterAsInt(parameters, "MIN_ZOOM", context)
+        max_zoom = self.parameterAsInt(parameters, "MAX_ZOOM", context)
+        if min_zoom > max_zoom:
+            summary.error(tr("The lowest zoom is above the highest"))
+        bounds, _polygon, area = self.preview_area(parameters, context, polygon=None)
+        summary.append(
+            inputs.area_section(bounds, whole=tr("the layers' extent"), min_zoom=min_zoom, max_zoom=max_zoom)
+        )
+        section = summary.append(
+            self.preview_layers(parameters, "LAYERS", "DATA_ZOOMS", context, summary, area=area, title=tr("Layers"))
+        )
+        if not section.count(inputs.INCLUDED) and not section.count(inputs.WARNING):
+            summary.error(tr("Choose at least one vector layer"))
+        written = summary.section(tr("Written"))
+        written.items.append(
+            inputs.output_item(
+                self.preview_output(parameters, "OUTPUT", context),
+                TILE_FORMATS[self.parameterAsEnum(parameters, "TILE_FORMAT", context)],
+                self.parameterAsBool(parameters, "LOAD_OUTPUT", context),
+                summary=summary,
+            )
+        )
+        return summary
+
     def prepareAlgorithm(self, parameters, context, feedback):  # noqa: N802
+        self.log_inputs(parameters, context, feedback)
         layers = self.parameterAsLayerList(parameters, "LAYERS", context) or []
         if not layers:
             raise QgsProcessingException(tr("Choose at least one vector layer"))
