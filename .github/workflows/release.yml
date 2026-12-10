@@ -8,7 +8,9 @@ name: Release
 # The macOS binaries are signed and notarized, and the Windows one signed
 # with Authenticode, when the signing secrets are set (RELEASING.md); without
 # them those steps are skipped. The Python bindings' abi3 wheels for the same
-# five targets (manylinux on Linux) are attached too; nothing goes to PyPI.
+# five targets (manylinux on Linux) and their source distribution are attached
+# too, and published to PyPI when the repository variable PYPI_PUBLISH is
+# "true" (RELEASING.md).
 # Actions are pinned by commit; the comment names the tag.
 
 on:
@@ -154,9 +156,9 @@ jobs:
             *.sha256
 
   # The Python bindings' abi3 wheels (CPython 3.10 and later), one per
-  # target, attached to the release with their SHA-256. The Linux wheels are
-  # built in a manylinux_2_28 container, so they install on any glibc 2.28 or
-  # later. They are not published to PyPI yet.
+  # target, attached to the release with their SHA-256 and kept for the
+  # `pypi` job. The Linux wheels are built in a manylinux_2_28 container, so
+  # they install on any glibc 2.28 or later.
   wheels:
     needs: ci
     strategy:
@@ -182,6 +184,19 @@ jobs:
         run: |
           channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      # The licenses of the code the OpenMapTiles port derives from, of the
+      # embedded OSM Bright style, and of the crates the module includes,
+      # into the distribution's licenses/ (pyproject.toml's license-files).
+      - name: Gather the licenses
+        run: |
+          dir=osm-tile-compiler-python/licenses
+          mkdir -p "$dir"
+          cp osm-tile-compiler/src/omt/LICENSE.* "$dir/"
+          cp osm-tile-compiler/style/LICENSE.md "$dir/LICENSE.osm-bright.md"
+          rustup toolchain install
+          cargo install cargo-about --locked --features cli --version 0.9.3
+          cargo about generate --locked -m osm-tile-compiler-python/Cargo.toml about.hbs \
+            -o "$dir/THIRD-PARTY-LICENSES"
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           working-directory: osm-tile-compiler-python
@@ -206,3 +221,80 @@ jobs:
           files: |
             dist/*.whl
             dist/*.whl.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-wheel-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  # The Python source distribution, for platforms without a wheel: building
+  # it needs a Rust toolchain. It is checked by building a wheel from it.
+  sdist:
+    needs: ci
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+      # The pip build below runs outside the checkout, where
+      # rust-toolchain.toml does not reach: make its toolchain the default.
+      - run: |
+          channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$channel" --profile minimal
+          rustup default "$channel"
+      # The licenses of the code the OpenMapTiles port derives from, of the
+      # embedded OSM Bright style, and of the crates the module includes,
+      # into the distribution's licenses/ (pyproject.toml's license-files).
+      - name: Gather the licenses
+        run: |
+          dir=osm-tile-compiler-python/licenses
+          mkdir -p "$dir"
+          cp osm-tile-compiler/src/omt/LICENSE.* "$dir/"
+          cp osm-tile-compiler/style/LICENSE.md "$dir/LICENSE.osm-bright.md"
+          rustup toolchain install
+          cargo install cargo-about --locked --features cli --version 0.9.3
+          cargo about generate --locked -m osm-tile-compiler-python/Cargo.toml about.hbs \
+            -o "$dir/THIRD-PARTY-LICENSES"
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: sdist
+          working-directory: osm-tile-compiler-python
+          args: --out ../dist
+      - name: Build and import a wheel from the sdist
+        run: |
+          python -m pip install --disable-pip-version-check dist/osm_tile_compiler-*.tar.gz
+          cd /tmp && python -c 'import osm_tile_compiler as otc; print(otc.__version__, len(otc.capabilities()["jobKinds"]))'
+          cd "$GITHUB_WORKSPACE/dist" && sha256sum osm_tile_compiler-*.tar.gz > "$(ls osm_tile_compiler-*.tar.gz).sha256"
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          files: |
+            dist/osm_tile_compiler-*.tar.gz
+            dist/osm_tile_compiler-*.tar.gz.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-sdist
+          path: dist/osm_tile_compiler-*.tar.gz
+          if-no-files-found: error
+
+  # Publishes the wheels and the sdist to PyPI with trusted publishing (no
+  # token): only when the repository variable PYPI_PUBLISH is "true", after
+  # PyPI has this workflow and the `pypi` environment as a trusted publisher
+  # of the osm-tile-compiler project (RELEASING.md).
+  pypi:
+    needs: [wheels, sdist]
+    if: vars.PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/osm-tile-compiler/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: python-*
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

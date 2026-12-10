@@ -156,6 +156,8 @@ team see them, and never into the upload change.
 
 ## Requests and reports
 
+Python's `osm_tile_compiler.osm_edits(extract, edits, output, change_output=...,
+upload_change_output=..., dry_run=...)` takes the same options.
 `OsmEditsRequest`, as the worker and the C ABI take it:
 
 ```json

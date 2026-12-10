@@ -858,15 +858,22 @@ formats the compiler writes, and how their versions change.
 ### From Python
 
 [`osm-tile-compiler-python`](osm-tile-compiler-python/README.md) wraps
+every command for Python 3.10 and later as abi3 wheels built with maturin:
 `compile`, `extract`, `update`, `diff`, `apply`, `inspect`, `verify`, the
 downloads, search, building levels, styles, Martin config and the tile
-server for Python 3.10 and later as abi3 wheels built with maturin, with
-progress callbacks, a `CancelToken` and Ctrl-C cancelling. Archives read
-into GeoPandas, PyArrow, Polars and DuckDB as Arrow tables
-(`read_features`), and GeoDataFrames and Arrow tables can be data layers.
-It is not on PyPI yet: each GitHub release carries the wheels for Linux
+server; the OSM and PBF tools (`osm_layers`, `osm_tag_census`, `osm_edits`,
+`pbf_info`, `pbf_clip`, `pbf_merge`, `changed_area`); data-only archives and
+appended layers (`compile_data_layers`, `append_layers`, `data_info`,
+`tile_size_grid`); schemas, signing, raster and reprojection; and `run_job`
+for any C ABI request. Long calls take progress callbacks, a `CancelToken`
+and Ctrl-C. Archives read into GeoPandas, PyArrow, Polars and DuckDB as Arrow
+tables (`read_features`), and GeoDataFrames and Arrow tables can be data
+layers. `pip install osm-tile-compiler` works once a release is published to
+PyPI (`RELEASING.md`); each GitHub release carries the wheels for Linux
 (manylinux, x86_64 and arm64), macOS (arm64 and x86_64) and Windows
-(x86_64), and `scripts/check-python.sh` builds and tests one locally.
+(x86_64) and the sdist, and `scripts/check-python.sh` builds and tests one
+locally. Runnable scripts are in
+[`osm-tile-compiler-python/examples/`](osm-tile-compiler-python/examples/).
 
 ```python
 import osm_tile_compiler as otc

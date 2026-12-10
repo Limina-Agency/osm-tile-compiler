@@ -179,49 +179,26 @@ pub(super) fn parse_data_info(args: &[OsString]) -> Result<Command, String> {
 /// `data-info <FILE>[,KEY=VALUE...]`: what a data file holds, read as
 /// `compile --data` would read it.
 pub(super) fn info(spec: &str, json: bool) -> Result<(), String> {
-    use osm_tile_compiler::PropertyValue;
-    use std::collections::BTreeMap;
     let source = parse(&format!("data-info={spec}"))?.source;
-    let format = source.resolved_format().map_err(|e| e.to_string())?;
-    let mut bounds: Option<[f64; 4]> = None;
-    let mut kinds: BTreeMap<&'static str, u64> = BTreeMap::new();
-    let mut attributes: BTreeMap<String, BTreeMap<&'static str, u64>> = BTreeMap::new();
-    let report = source
-        .read(None, |feature| {
-            use geo::BoundingRect;
-            if let Some(rect) = feature.geometry.bounding_rect() {
-                let b = bounds.get_or_insert([f64::MAX, f64::MAX, f64::MIN, f64::MIN]);
-                b[0] = b[0].min(rect.min().x);
-                b[1] = b[1].min(rect.min().y);
-                b[2] = b[2].max(rect.max().x);
-                b[3] = b[3].max(rect.max().y);
-            }
-            let kind = match feature.geometry {
-                geo_types::Geometry::Point(_) | geo_types::Geometry::MultiPoint(_) => "point",
-                geo_types::Geometry::LineString(_) | geo_types::Geometry::MultiLineString(_) => {
-                    "line"
-                }
-                _ => "polygon",
-            };
-            *kinds.entry(kind).or_default() += 1;
-            for (key, value) in feature.properties {
-                let kind = match value {
-                    PropertyValue::Bool(_) => "boolean",
-                    PropertyValue::Int(_) | PropertyValue::Float(_) => "number",
-                    PropertyValue::String(_) => "string",
-                };
-                *attributes.entry(key).or_default().entry(kind).or_default() += 1;
-            }
-            Ok(())
-        })
-        .map_err(|e| e.to_string())?;
+    let info = source.info().map_err(|e| e.to_string())?;
+    let osm_tile_compiler::DataInfo {
+        file,
+        format,
+        crs,
+        features,
+        without_geometry,
+        geometries: kinds,
+        bounds,
+        attributes,
+        ..
+    } = info;
     if json {
         let value = serde_json::json!({
-            "file": source.path,
-            "format": format.id(),
-            "crs": report.crs,
-            "features": report.features,
-            "without_geometry": report.without_geometry,
+            "file": file,
+            "format": format,
+            "crs": crs,
+            "features": features,
+            "without_geometry": without_geometry,
             "geometries": kinds,
             "bounds": bounds,
             "attributes": attributes,
@@ -229,12 +206,11 @@ pub(super) fn info(spec: &str, json: bool) -> Result<(), String> {
         print_json(&value)?;
         return Ok(());
     }
-    println!("{} ({format}, {})", source.path.display(), report.crs);
+    println!("{} ({format}, {crs})", file.display());
     println!(
-        "{} features{}",
-        report.features,
-        if report.without_geometry > 0 {
-            format!(", and {} without geometry", report.without_geometry)
+        "{features} features{}",
+        if without_geometry > 0 {
+            format!(", and {without_geometry} without geometry")
         } else {
             String::new()
         }

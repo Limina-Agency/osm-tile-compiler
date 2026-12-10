@@ -20,9 +20,13 @@
    (x86_64) and attaches the archives and their SHA-256 checksums to the
    GitHub release. It signs the macOS and Windows binaries first when the
    signing secrets below are set, and also attaches the Python bindings'
-   abi3 wheels for the same five targets (manylinux_2_28 on Linux), each with
-   its SHA-256. The wheels are not published to PyPI.
-4. Publish `osm-tile-compiler` to crates.io.
+   abi3 wheels for the same five targets (manylinux_2_28 on Linux) and their
+   source distribution, each with its SHA-256. When the repository variable
+   `PYPI_PUBLISH` is `true`, its `pypi` job then publishes the wheels and the
+   sdist to PyPI (see "PyPI" below).
+4. Publish `osm-tile-compiler` to crates.io. Its `osm-pbf-ingest` dependency
+   must be a crates.io release by then: drop any `[patch.crates-io]` entry
+   in the workspace `Cargo.toml` that points at a git branch.
 5. Fill the Homebrew formula and winget manifests in `packaging/` for the
    release, from the checksums it attached:
 
@@ -75,3 +79,30 @@ the binary includes, which the release workflow writes with cargo-about from
 `about.toml` and `about.hbs`. A dependency under a license `about.toml` does
 not accept fails the release build; check before tagging with
 `cargo about generate --locked -m osm-tile-compiler/Cargo.toml about.hbs`.
+
+## PyPI
+
+The Python package `osm-tile-compiler` is published with PyPI's trusted
+publishing, so no API token is stored. Once, before the first release that
+goes to PyPI:
+
+1. On PyPI, add a trusted publisher (a "pending publisher" while the project
+   does not exist yet) for the project `osm-tile-compiler`: owner
+   `Limina-Agency`, repository `osm-tile-compiler`, workflow `release.yml`,
+   environment `pypi`.
+2. In the repository's settings, create the `pypi` environment (requiring a
+   reviewer there makes each upload wait for a click), and set the
+   repository variable `PYPI_PUBLISH` to `true`.
+
+Without the variable the `pypi` job is skipped and the wheels and sdist are
+only attached to the GitHub release. PyPI refuses a version it already has,
+so a release that failed after its upload is fixed with a new version, not
+by re-running the job. Check the package before tagging with
+`scripts/check-python.sh` (wheel and tests) and
+`cd osm-tile-compiler-python && maturin sdist` (the sdist builds from the
+workspace).
+
+The wheels and the sdist carry `LICENSE`, `NOTICE` and, in `licenses/`, the
+licenses of the derived code, the OSM Bright style and the crates the
+extension includes, which the workflow gathers before building
+(`cargo about generate --locked -m osm-tile-compiler-python/Cargo.toml about.hbs`).

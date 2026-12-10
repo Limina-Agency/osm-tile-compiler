@@ -1,0 +1,4 @@
+licenses/
+# maturin develop puts the extension module here.
+python/osm_tile_compiler/*.so
+python/osm_tile_compiler/*.pyd

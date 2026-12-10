@@ -1,21 +1,29 @@
-"""Compile OpenStreetMap extracts into OpenMapTiles basemaps, and cut, diff,
-patch and check the archives; make elevation tiles and reproject points and
-rasters.
+"""Compile OpenStreetMap extracts into vector tile basemaps, and cut, diff,
+patch, sign and check the archives; read their features as Arrow tables;
+work with OSM extracts (GIS layers, tag counts, clip, merge, edits); tile
+your own data; make elevation tiles and reproject points and rasters.
 
 Python bindings for the osm-tile-compiler Rust library. Every function
-releases the GIL while it works. ``compile`` and ``update`` take a
-``progress`` callable, called with a :class:`Progress` on the calling thread;
-``compile``, ``extract`` and ``update`` take ``cancel``, a
-:class:`CancelToken` or a callable returning True to stop, and stop on Ctrl-C
-too. A stopped call raises :class:`Cancelled` (or the KeyboardInterrupt) and
-leaves nothing at its output.
+releases the GIL while it works. The long ones take ``progress``, a callable
+called with a :class:`Progress` on the calling thread, and ``cancel``, a
+:class:`CancelToken` or a callable returning True to stop; ``compile``,
+``extract`` and ``update`` stop on Ctrl-C too. A stopped call raises
+:class:`Cancelled` (or the KeyboardInterrupt) and leaves nothing at its
+output. Reports are dicts, as the command line prints them with ``--json``.
+
+``osm_layers`` writes the OSM objects that match tag filters as GeoPackage
+layers, ``osm_tag_census`` counts tags, ``osm_edits`` applies GeoPackage
+edits back to the extract, and ``pbf_info``, ``pbf_clip``, ``pbf_merge`` and
+``changed_area`` work on PBFs. ``data_info`` reads a data file as a data
+layer would; ``compile_data_layers`` and ``append_layers`` tile data layers
+on their own or into an archive. ``run_job`` runs any C ABI request.
 
 ``dem`` makes raster-dem elevation tiles (Terrarium or Terrain-RGB, in
 PMTiles or MBTiles) from GeoTIFF or COG rasters, ``contours`` contour
 lines from them as vector tiles, ``warp_raster`` warps
 rasters to a Cloud Optimized GeoTIFF in another system (on the Web Mercator
 tile grid with ``align="web-mercator"``), and ``reproject_points`` and
-``point_to_tile`` transform coordinates; both take progress and cancel.
+``point_to_tile`` transform coordinates.
 
 Output derived from OpenStreetMap data is under the ODbL: credit
 "© OpenStreetMap contributors".
@@ -41,21 +49,39 @@ from ._native import (
     TileServer,
     __version__,
     _reproject_xy,
+    append_layers,
     apply,
+    capabilities,
+    changed_area,
     compile,
+    compile_data_layers,
     contours,
+    data_info,
     dem,
     diff,
     extract,
     fetch_extract,
     fetch_sources,
     inspect,
+    keygen,
+    osm_edits,
+    osm_layers,
+    osm_tag_census,
+    pbf_clip,
+    pbf_info,
+    pbf_merge,
     point_to_tile,
     read_delta_manifest,
     read_features,
+    run_job,
+    schema_layers,
+    sign,
     style,
+    tile_size_grid,
     update,
     verify,
+    verify_schema,
+    verify_signature,
     warp_raster,
     write_archive_features,
     write_building_levels,
@@ -129,22 +155,40 @@ __all__ = [
     "SearchIndex",
     "TileServer",
     "__version__",
+    "append_layers",
     "apply",
+    "capabilities",
+    "changed_area",
     "compile",
+    "compile_data_layers",
     "contours",
+    "data_info",
     "dem",
     "diff",
     "extract",
     "fetch_extract",
     "fetch_sources",
     "inspect",
+    "keygen",
+    "osm_edits",
+    "osm_layers",
+    "osm_tag_census",
+    "pbf_clip",
+    "pbf_info",
+    "pbf_merge",
     "point_to_tile",
     "read_delta_manifest",
     "read_features",
     "reproject_points",
+    "run_job",
+    "schema_layers",
+    "sign",
     "style",
+    "tile_size_grid",
     "update",
     "verify",
+    "verify_schema",
+    "verify_signature",
     "warp_raster",
     "write_archive_features",
     "write_building_levels",

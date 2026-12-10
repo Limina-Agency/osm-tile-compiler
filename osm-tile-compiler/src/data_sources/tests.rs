@@ -627,3 +627,30 @@ fn data_layers_validate_and_select_attributes() {
     let typo = serde_json::json!({"layer": "x", "source": {"path": "a.csv"}, "minzoom": 3});
     assert!(serde_json::from_value::<DataLayer>(typo).is_err());
 }
+
+#[test]
+fn info_summarizes_what_a_compile_would_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.geojson");
+    std::fs::write(
+        &path,
+        r#"{"type": "FeatureCollection", "features": [
+            {"type": "Feature", "properties": {"name": "a", "rank": 1},
+             "geometry": {"type": "Point", "coordinates": [7.42, 43.73]}},
+            {"type": "Feature", "properties": {"name": "b", "open": true},
+             "geometry": {"type": "LineString", "coordinates": [[7.41, 43.72], [7.43, 43.75]]}},
+            {"type": "Feature", "properties": {"rank": "x"}, "geometry": null}
+        ]}"#,
+    )
+    .unwrap();
+    let info = DataInput::new(&path).info().unwrap();
+    assert_eq!(info.format, "geojson");
+    assert_eq!(info.crs, "EPSG:4326");
+    assert_eq!(info.features, 2);
+    assert_eq!(info.without_geometry, 1);
+    assert_eq!(info.geometries, BTreeMap::from([("line", 1), ("point", 1)]));
+    assert_eq!(info.bounds, Some([7.41, 43.72, 7.43, 43.75]));
+    assert_eq!(info.attributes["name"], BTreeMap::from([("string", 2)]));
+    assert_eq!(info.attributes["rank"], BTreeMap::from([("number", 1)]));
+    assert_eq!(info.attributes["open"], BTreeMap::from([("boolean", 1)]));
+}
