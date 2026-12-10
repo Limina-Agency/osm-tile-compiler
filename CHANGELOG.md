@@ -207,6 +207,10 @@
   convention, with requests that mirror the commands' options in camelCase
   and source entries as paths or `{"path", "verticalDatum",
   "verticalOffset", "priority"}` objects.
+- Depends on osm-pbf-ingest 0.8.0 from crates.io (no more git patch),
+  roaring 0.12 and geo 0.34. geo 0.34 calls a ring with overlapping
+  neighbouring segments (a spike, or a zero-area ring that doubles back)
+  invalid, and the polygon validity checks now agree with it.
 
 ## 0.6.0 (2026-12-02)
 

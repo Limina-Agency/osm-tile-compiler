@@ -16,7 +16,7 @@ flate2 = { version = "1.1", features = ["zlib-rs"] }
 geo = { version = "0.34.0", default-features = false }
 geo-types = { version = "0.7.20", default-features = false }
 geojson = "1.0"
-osm-pbf-ingest = "0.7.0"
+osm-pbf-ingest = "0.8.0"
 pmtiles = { version = "0.28.1", default-features = false }
 rayon = "1.10"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
@@ -40,11 +40,3 @@ unused_must_use = "warn"
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
-
-# osm-pbf-ingest's main (extract::extract_pbf, which pbf-clip writes with)
-# plus roaring 0.12, which osm-pbf-ingest's API exposes and this workspace
-# needs to match: the head of its chore/roaring-0.12 branch, pinned by commit
-# so the patch outlives the branch. Drop this once osm-pbf-ingest 0.8.0 is
-# released, and require that version above.
-[patch.crates-io]
-osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", rev = "14975dd04a0f914c3d2cd790d7ad3c5fc4bb83c2" }

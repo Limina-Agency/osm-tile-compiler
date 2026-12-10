@@ -1897,8 +1897,9 @@ dependencies = [
 
 [[package]]
 name = "osm-pbf-ingest"
-version = "0.7.0"
-source = "git+https://github.com/Limina-Agency/osm-pbf-ingest?rev=14975dd04a0f914c3d2cd790d7ad3c5fc4bb83c2#14975dd04a0f914c3d2cd790d7ad3c5fc4bb83c2"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "07eb4e08d710ca8d19b8843ad9193e5258845c74422705a7318f28767eea3850"
 dependencies = [
  "buffa",
  "compact_str",
