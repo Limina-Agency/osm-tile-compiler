@@ -44,6 +44,9 @@ on:
         type: choice
         options: [pgo, dist, release]
         default: pgo
+      mirror:
+        description: Base URL the extract is downloaded from (https://download.geofabrik.de or a mirror of it)
+        default: https://ftp5.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de
 
 permissions:
   contents: read
@@ -57,6 +60,8 @@ env:
   SHARDS: ${{ inputs.shards || '64' }}
   OMIT_SOURCES: ${{ inputs.omit_sources || 'none' }}
   BUILD: ${{ inputs.build || 'pgo' }}
+  # Where the extract is downloaded from: a mirror of download.geofabrik.de.
+  MIRROR: ${{ inputs.mirror || 'https://ftp5.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de' }}
   DATA: /data
   LOGS: ${{ github.workspace }}/logs
   CARGO_TERM_COLOR: never
@@ -176,9 +181,15 @@ jobs:
         run: |
           name="$(basename "$AREA")"
           base="https://download.geofabrik.de/$AREA"
+          # The extract and its checksum come from GWDG's mirror of Geofabrik:
+          # Geofabrik itself served Europe to a runner at about 2 MB/s on
+          # 2026-12-12 (35 GB in ~5 h). A transfer slower than 1 MB/s for
+          # 2 minutes is retried from where it stopped.
+          mirror="${MIRROR:-https://ftp5.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de}/$AREA"
           start=$(date +%s)
-          curl -fsSL --retry 5 --retry-delay 30 -o "$DATA/$name.osm.pbf" "$base-latest.osm.pbf"
-          curl -fsSL --retry 5 -o "$DATA/$name.osm.pbf.md5" "$base-latest.osm.pbf.md5"
+          curl -fsSL --retry 10 --retry-delay 30 --speed-limit 1000000 --speed-time 120 -C - \
+            -o "$DATA/$name.osm.pbf" "$mirror-latest.osm.pbf"
+          curl -fsSL --retry 5 -o "$DATA/$name.osm.pbf.md5" "$mirror-latest.osm.pbf.md5"
           curl -fsSL --retry 5 -o "$DATA/$name.poly" "$base.poly"
           echo "download_seconds=$(( $(date +%s) - start ))" | tee -a "$LOGS/timings.txt"
           (cd "$DATA" && echo "$(cut -d' ' -f1 "$name.osm.pbf.md5")  $name.osm.pbf" | md5sum -c -)
