@@ -45,7 +45,9 @@ on:
         options: [pgo, dist, release]
         default: pgo
       mirror:
-        description: Base URL the extract is downloaded from (https://download.geofabrik.de or a mirror of it)
+        description: >-
+          Base URL the extract is downloaded from: https://download.geofabrik.de or a
+          mirror of it (GWDG's has europe, germany and north-america only)
         default: https://ftp5.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de
 
 permissions:
@@ -153,7 +155,7 @@ jobs:
             pgo)
               mkdir -p "$DATA/pgo-train"
               for area in germany/berlin poland/malopolskie; do
-                curl -fsSL --retry 5 --retry-delay 30 -o "$DATA/pgo-train/${area#*/}.osm.pbf" \
+                curl -fsSL --retry 10 --retry-connrefused --retry-delay 30 -o "$DATA/pgo-train/${area#*/}.osm.pbf" \
                   "https://download.geofabrik.de/europe/$area-latest.osm.pbf"
               done
               TARGET=$host PGO_DIR="$DATA/pgo" PGO_SOURCES="$DATA/sources" \
@@ -184,13 +186,15 @@ jobs:
           # The extract and its checksum come from GWDG's mirror of Geofabrik:
           # Geofabrik itself served Europe to a runner at about 2 MB/s on
           # 2026-12-12 (35 GB in ~5 h). A transfer slower than 1 MB/s for
-          # 2 minutes is retried from where it stopped.
+          # 2 minutes is retried from where it stopped. The polygon and the PGO
+          # training extracts are small and still come from Geofabrik, which
+          # also refused a runner's connections at times: those are retried.
           mirror="${MIRROR:-https://ftp5.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de}/$AREA"
           start=$(date +%s)
           curl -fsSL --retry 10 --retry-delay 30 --speed-limit 1000000 --speed-time 120 -C - \
             -o "$DATA/$name.osm.pbf" "$mirror-latest.osm.pbf"
           curl -fsSL --retry 5 -o "$DATA/$name.osm.pbf.md5" "$mirror-latest.osm.pbf.md5"
-          curl -fsSL --retry 5 -o "$DATA/$name.poly" "$base.poly"
+          curl -fsSL --retry 10 --retry-connrefused --retry-delay 30 -o "$DATA/$name.poly" "$base.poly"
           echo "download_seconds=$(( $(date +%s) - start ))" | tee -a "$LOGS/timings.txt"
           (cd "$DATA" && echo "$(cut -d' ' -f1 "$name.osm.pbf.md5")  $name.osm.pbf" | md5sum -c -)
           ls -l "$DATA" | tee "$LOGS/extract.txt"
