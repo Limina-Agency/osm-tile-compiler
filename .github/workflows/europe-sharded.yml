@@ -161,10 +161,16 @@ jobs:
           case "$BUILD" in
             pgo)
               mkdir -p "$DATA/pgo-train"
+              # openstreetmap.fr's extracts carry no box in their header, which
+              # a compile without --bounds needs: osmium writes the data's.
+              sudo apt-get install -y -q osmium-tool > /dev/null
               train=()
               for url in $PGO_TRAIN; do
                 file="$DATA/pgo-train/$(basename "$url")"
-                curl -fsSL --retry 10 --retry-connrefused --retry-delay 30 -o "$file" "$url"
+                curl -fsSL --retry 10 --retry-connrefused --retry-delay 30 -o "$file.download" "$url"
+                box=$(osmium fileinfo -e -g data.bbox "$file.download" | tr -d '()')
+                osmium extract -b "$box" -s simple --set-bounds -o "$file" "$file.download"
+                rm "$file.download"
                 train+=("$file")
               done
               TARGET=$host PGO_DIR="$DATA/pgo" PGO_SOURCES="$DATA/sources" scripts/pgo.sh "${train[@]}"
