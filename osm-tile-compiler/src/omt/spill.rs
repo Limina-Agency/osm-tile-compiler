@@ -294,8 +294,99 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+/// How many bytes of a run the final merge reads before it gives them back
+/// to the file system (`RunFile`).
+const RELEASE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// A run file read front to back. A releasing one gives the bytes already
+/// read back to the file system as it goes (Linux: `FALLOC_FL_PUNCH_HOLE`),
+/// so that the final merge's runs shrink while the archive grows: Europe's
+/// 33 GiB of runs no longer sit beside the whole 28 GiB archive. Only a run
+/// read once and then deleted can release; a file system that can't punch
+/// holes keeps the bytes, as before.
+pub(super) struct RunFile {
+    file: File,
+    read: u64,
+    released: u64,
+    release: bool,
+    /// Bytes read between releases: `RELEASE_BYTES`.
+    chunk: u64,
+}
+
+impl RunFile {
+    fn open(path: &Path, release: bool) -> Result<Self, String> {
+        // A read-only descriptor can't punch holes.
+        let file = if release {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .or_else(|_| File::open(path))
+        } else {
+            File::open(path)
+        }
+        .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+        Ok(Self {
+            file,
+            read: 0,
+            released: 0,
+            release,
+            chunk: RELEASE_BYTES,
+        })
+    }
+
+    /// Releases the whole pages read so far.
+    fn release_read(&mut self) {
+        const PAGE: u64 = 4096;
+        let end = self.read / PAGE * PAGE;
+        if end <= self.released {
+            return;
+        }
+        if punch_hole(&self.file, self.released, end - self.released) {
+            self.released = end;
+        } else {
+            self.release = false;
+        }
+    }
+}
+
+impl Read for RunFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.file.read(buf)?;
+        self.read += read as u64;
+        if self.release && self.read - self.released >= self.chunk {
+            self.release_read();
+        }
+        Ok(read)
+    }
+}
+
+/// Frees `len` bytes of `file` from `offset` without changing its size;
+/// false where the platform or file system can't.
+#[cfg(target_os = "linux")]
+fn punch_hole(file: &File, offset: u64, len: u64) -> bool {
+    use std::os::fd::AsRawFd;
+    let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+        return false;
+    };
+    // SAFETY: fallocate reads no memory; the descriptor is open for writing.
+    unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            offset,
+            len,
+        ) == 0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn punch_hole(_file: &File, _offset: u64, _len: u64) -> bool {
+    false
+}
+
 /// Reads a run written by `RunWriter`, record by record.
-pub(super) struct RunReader<R: Read = File> {
+pub(super) struct RunReader<R: Read = RunFile> {
     input: R,
     /// The block's keys and sequences streams.
     keys: Vec<u8>,
@@ -314,9 +405,13 @@ pub(super) struct RunReader<R: Read = File> {
 
 impl RunReader {
     pub(super) fn open(path: &Path) -> Result<Self, String> {
-        let file =
-            File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
-        Ok(Self::new(file))
+        Ok(Self::new(RunFile::open(path, false)?))
+    }
+
+    /// Opens a run that is read once, to its end, and then deleted: the
+    /// bytes read are given back as the reader goes (`RunFile`).
+    pub(super) fn open_releasing(path: &Path) -> Result<Self, String> {
+        Ok(Self::new(RunFile::open(path, true)?))
     }
 }
 
@@ -617,6 +712,49 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, records.len());
+    }
+
+    #[test]
+    fn a_releasing_run_file_reads_the_same_bytes_and_gives_them_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("run");
+        let bytes = (0..3_000_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect::<Vec<_>>();
+        std::fs::write(&path, &bytes).unwrap();
+        for release in [false, true] {
+            let mut file = RunFile::open(&path, release).unwrap();
+            file.chunk = 1 << 20;
+            let mut read = vec![];
+            let mut buffer = [0u8; 70_000];
+            loop {
+                let n = file.read(&mut buffer).unwrap();
+                if n == 0 {
+                    break;
+                }
+                read.extend_from_slice(&buffer[..n]);
+            }
+            assert!(read == bytes, "release {release}");
+            // Released only in whole pages, never past what was read, and
+            // not at all without `release`; a file system that can't punch
+            // holes turns releasing off.
+            assert!(file.released <= file.read && file.released.is_multiple_of(4096));
+            if !release {
+                assert_eq!(file.released, 0);
+            } else if file.release {
+                assert!(file.released >= 2 << 20, "{} released", file.released);
+                assert_eq!(std::fs::metadata(&path).unwrap().len(), bytes.len() as u64);
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let allocated = std::fs::metadata(&path).unwrap().blocks() * 512;
+                    assert!(
+                        allocated < bytes.len() as u64,
+                        "{allocated} bytes allocated"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
