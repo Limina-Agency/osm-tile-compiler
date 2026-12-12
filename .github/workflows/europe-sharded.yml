@@ -163,7 +163,7 @@ jobs:
               mkdir -p "$DATA/pgo-train"
               # openstreetmap.fr's extracts carry no box in their header, which
               # a compile without --bounds needs: osmium writes the data's.
-              sudo apt-get install -y -q osmium-tool > /dev/null
+              sudo apt-get update -q > /dev/null && sudo apt-get install -y -q osmium-tool > /dev/null
               train=()
               for url in $PGO_TRAIN; do
                 file="$DATA/pgo-train/$(basename "$url")"
