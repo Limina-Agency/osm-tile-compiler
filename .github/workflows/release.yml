@@ -67,14 +67,27 @@ jobs:
           rustup target add ${{ matrix.target }}
       # Writes the dependencies' licenses into each archive (about.toml).
       - run: cargo install cargo-about --locked --features cli --version 0.9.3
-      # The extracts the profile-guided build trains on (scripts/pgo.sh).
+      # The extracts the profile-guided build trains on (scripts/pgo.sh):
+      # Geofabrik's Berlin and Malopolskie of 2026-11-18, kept as assets of
+      # this repository's pgo-training-data-2026-11-18 release (RELEASING.md).
+      # Geofabrik itself refused GitHub runners' connections on 2026-12-12,
+      # and a pinned copy trains every release on the same data. The
+      # checksums below fail the build if an asset changes.
       - name: Download the PGO training extracts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PGO_TRAIN_RELEASE: pgo-training-data-2026-11-18
         run: |
           mkdir -p target/pgo-train
-          for area in germany/berlin poland/malopolskie; do
-            curl -fsSL --retry 5 --retry-delay 30 -o "target/pgo-train/${area#*/}.osm.pbf" \
-              "https://download.geofabrik.de/europe/$area-latest.osm.pbf"
-          done
+          gh release download "$PGO_TRAIN_RELEASE" --repo "$GITHUB_REPOSITORY" \
+            --dir target/pgo-train --pattern berlin.osm.pbf --pattern malopolskie.osm.pbf
+          cd target/pgo-train
+          sha256=sha256sum
+          command -v sha256sum > /dev/null || sha256="shasum -a 256"
+          $sha256 -c - <<'EOF'
+          c00600ebb1961541e61fc3705a33970378932c4f1bc126b0439efc1aeafa563f  berlin.osm.pbf
+          777306c5c0bd2898d9a11a934b849df26ceae22eb8f11b72278b86afdd2fbc20  malopolskie.osm.pbf
+          EOF
       # The dist profile (Cargo.toml: fat LTO, one codegen unit), optimized
       # with the profiles of compiles of the training extracts, the
       # supplemental datasets included.

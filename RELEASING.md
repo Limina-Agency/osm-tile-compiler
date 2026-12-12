@@ -20,7 +20,7 @@
    (x86_64) and attaches the archives and their SHA-256 checksums to the
    GitHub release. The binaries are built with the `dist` profile (fat
    LTO) and profile-guided optimization: `scripts/pgo.sh` compiles Berlin
-   and Małopolskie, downloaded from Geofabrik, with the supplemental
+   and Małopolskie (see "PGO training data" below) with the supplemental
    datasets, using an instrumented build, then builds again with the
    profiles; this adds about 10 minutes to each build. It signs the macOS
    and Windows binaries first when the signing secrets below are set, and
@@ -84,6 +84,32 @@ the binary includes, which the release workflow writes with cargo-about from
 `about.toml` and `about.hbs`. A dependency under a license `about.toml` does
 not accept fails the release build; check before tagging with
 `cargo about generate --locked -m osm-tile-compiler/Cargo.toml about.hbs`.
+
+## PGO training data
+
+The binaries train on Geofabrik's Berlin and Małopolskie extracts of
+2026-11-18, kept as the assets `berlin.osm.pbf` and `malopolskie.osm.pbf` of
+this repository's `pgo-training-data-2026-11-18` release, a prerelease that
+is never marked latest. Its tag does not start with `v`, so it starts no
+release build. The release workflow downloads them with `gh release
+download` and checks their SHA-256 against the values in `release.yml`.
+They are not downloaded from Geofabrik, which refused GitHub runners'
+connections on 2026-12-12, and a fixed copy trains every release on the
+same data.
+
+To train on newer extracts, download them, publish them under a new tag and
+point `PGO_TRAIN_RELEASE` and the checksums in `release.yml` at them:
+
+```sh
+date=YYYY-MM-DD
+curl -fLo berlin.osm.pbf https://download.geofabrik.de/europe/germany/berlin-latest.osm.pbf
+curl -fLo malopolskie.osm.pbf https://download.geofabrik.de/europe/poland/malopolskie-latest.osm.pbf
+gh release create "pgo-training-data-$date" --prerelease --latest=false \
+  --title "PGO training data ($date)" \
+  --notes "Geofabrik's Berlin and Małopolskie extracts of $date, which scripts/pgo.sh trains release builds on. © OpenStreetMap contributors, ODbL 1.0." \
+  berlin.osm.pbf malopolskie.osm.pbf
+sha256sum berlin.osm.pbf malopolskie.osm.pbf
+```
 
 ## PyPI
 

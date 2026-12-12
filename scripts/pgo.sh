@@ -12,7 +12,8 @@
 #
 # The binary lands where `cargo build --profile dist --target <TARGET>` puts
 # it: target/<TARGET>/dist/osm-tile-compiler. The release trains on Berlin
-# and Małopolskie (Geofabrik): a city, and a region of mountains, forests,
+# and Małopolskie (Geofabrik's extracts, kept as release assets: RELEASING.md,
+# "PGO training data"): a city, and a region of mountains, forests,
 # villages and one large city. Code the training compiles never reach is
 # optimized for size, so the extracts should run the stages real compiles
 # do; that the profile carries over to other areas was checked on Poland
