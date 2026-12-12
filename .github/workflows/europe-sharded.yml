@@ -8,8 +8,9 @@ name: Europe sharded compile
 # Disk is the tight part: the extract (~31 GB), its shards (~27 GB), the
 # compile's scratch and the archive do not fit the runner's free space, so
 # the job pools the root disk's and /mnt's free space into one volume and
-# drops the extract once it is split. The archive's header still comes from
-# a shard, which carries the extract's replication timestamp.
+# drops the extract once it is split, and the compile drops each shard once
+# it is read (OTC_SHARDS_DELETE). The archive's header still comes from a
+# shard, which carries the extract's replication timestamp.
 #
 # Runs on a push to this branch, or by hand. Only the reports are kept unless
 # upload_archive is set.
@@ -175,6 +176,9 @@ jobs:
           mkdir -p "$DATA/tmp" "$DATA/sources"
           export OTC_SHARDS="$(cat "$DATA/shards/shards.spec")"
           export OTC_GLOBAL_RELATIONS="$DATA/shards/relations.osm.pbf"
+          # Each shard but the first (the input named below) is deleted once
+          # read, so the shards' disk goes to the sort runs and the archive.
+          export OTC_SHARDS_DELETE=1
           omit=()
           [ "$OMIT_SOURCES" != none ] && omit=(--omit-sources "$OMIT_SOURCES")
           set +e
