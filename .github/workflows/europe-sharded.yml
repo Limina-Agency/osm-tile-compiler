@@ -12,6 +12,10 @@ name: Europe sharded compile
 # it is read (OTC_SHARDS_DELETE). The archive's header still comes from a
 # shard, which carries the extract's replication timestamp.
 #
+# The compiler is built as release.yml builds it: the dist profile (fat LTO)
+# with profile-guided optimization (scripts/pgo.sh), unless the build input
+# says otherwise.
+#
 # Runs on a push to this branch, or by hand. Only the reports are kept unless
 # upload_archive is set.
 
@@ -33,6 +37,13 @@ on:
         description: Keep the archive as a workflow artifact
         type: boolean
         default: false
+      build:
+        description: >-
+          Compiler build: pgo (dist profile with profile-guided optimization,
+          as release.yml builds it), dist (fat LTO only) or release
+        type: choice
+        options: [pgo, dist, release]
+        default: pgo
 
 permissions:
   contents: read
@@ -45,6 +56,7 @@ env:
   AREA: ${{ inputs.area || 'europe' }}
   SHARDS: ${{ inputs.shards || '64' }}
   OMIT_SOURCES: ${{ inputs.omit_sources || 'none' }}
+  BUILD: ${{ inputs.build || 'pgo' }}
   DATA: /data
   LOGS: ${{ github.workspace }}/logs
   CARGO_TERM_COLOR: never
@@ -74,14 +86,16 @@ jobs:
           ref: main
           path: ingest
 
-      - name: Build the compiler and the splitter
+      # The compiler is built after the disk is pooled (below): the PGO
+      # build's two target directories and its training compiles need more
+      # room than the root disk keeps. Its toolchain goes on / first.
+      - name: Build the splitter
         run: |
           mkdir -p "$LOGS"
           [ -x /usr/bin/time ] || sudo apt-get install -y -q time
-          (cd compiler && rustup toolchain install && cargo build --release --locked -p osm-tile-compiler)
+          (cd compiler && rustup toolchain install && rustup component add llvm-tools)
           (cd ingest && rustup toolchain install && cargo build --release --locked --example split_shards)
           (cd compiler && git rev-parse HEAD; cd ../ingest && git rev-parse HEAD) | tee "$LOGS/revisions.txt"
-          rm -rf ~/.cargo/registry/src
           df -h
 
       - name: Pool the free disk space into one volume
@@ -119,6 +133,45 @@ jobs:
             sleep 30
           done' > "$LOGS/monitor.log" 2>&1 &
 
+      # As release.yml builds it (BUILD=pgo): the dist profile (fat LTO),
+      # optimized with the profiles of compiles of Berlin and Malopolskie,
+      # the supplemental datasets included. The training compiles fetch the
+      # datasets into $DATA/sources, which the compile below then reuses.
+      - name: Build the compiler (${{ env.BUILD }})
+        run: |
+          start=$(date +%s)
+          export CARGO_TARGET_DIR="$DATA/target"
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          mkdir -p "$DATA/bin" "$DATA/sources"
+          cd compiler
+          case "$BUILD" in
+            pgo)
+              mkdir -p "$DATA/pgo-train"
+              for area in germany/berlin poland/malopolskie; do
+                curl -fsSL --retry 5 --retry-delay 30 -o "$DATA/pgo-train/${area#*/}.osm.pbf" \
+                  "https://download.geofabrik.de/europe/$area-latest.osm.pbf"
+              done
+              TARGET=$host PGO_DIR="$DATA/pgo" PGO_SOURCES="$DATA/sources" \
+                scripts/pgo.sh "$DATA/pgo-train/berlin.osm.pbf" "$DATA/pgo-train/malopolskie.osm.pbf"
+              cp "$CARGO_TARGET_DIR/$host/dist/osm-tile-compiler" "$DATA/bin/"
+              rm -rf "$DATA/pgo" "$DATA/pgo-train"
+              ;;
+            dist)
+              cargo build --profile dist --locked -p osm-tile-compiler
+              cp "$CARGO_TARGET_DIR/dist/osm-tile-compiler" "$DATA/bin/"
+              ;;
+            *)
+              cargo build --release --locked -p osm-tile-compiler
+              cp "$CARGO_TARGET_DIR/release/osm-tile-compiler" "$DATA/bin/"
+              ;;
+          esac
+          rm -rf "$CARGO_TARGET_DIR" ~/.cargo/registry/src
+          echo "compiler_build=$BUILD compiler_build_seconds=$(( $(date +%s) - start ))" | tee -a "$LOGS/timings.txt"
+          echo "OTC=$DATA/bin/osm-tile-compiler" >> "$GITHUB_ENV"
+          "$DATA/bin/osm-tile-compiler" --version
+          du -sh "$DATA/sources"
+          df -h "$DATA"
+
       - name: Download the extract
         run: |
           name="$(basename "$AREA")"
@@ -151,7 +204,7 @@ jobs:
       - name: Resource plan for the whole extract
         continue-on-error: true
         run: |
-          compiler/target/release/osm-tile-compiler compile "$DATA/$NAME.osm.pbf" \
+          "$OTC" compile "$DATA/$NAME.osm.pbf" \
             --output "$DATA/plan.pmtiles" --plan --threads 4 --bounds $(cat "$LOGS/bounds.txt") \
             2>&1 | tee "$LOGS/plan.txt"
 
@@ -183,7 +236,7 @@ jobs:
           [ "$OMIT_SOURCES" != none ] && omit=(--omit-sources "$OMIT_SOURCES")
           set +e
           /usr/bin/time -v -o "$LOGS/compile.time" \
-            compiler/target/release/osm-tile-compiler compile "$DATA/shards/shard-00.osm.pbf" \
+            "$OTC" compile "$DATA/shards/shard-00.osm.pbf" \
             --output "$DATA/$NAME.pmtiles" --temp-dir "$DATA/tmp" --sources "$DATA/sources" --fetch \
             "${omit[@]}" --threads 4 --bounds $(cat "$LOGS/bounds.txt") --json \
             --profile "$LOGS/compile-profile.json" > "$LOGS/compile.json" 2> "$LOGS/compile.err"
@@ -197,7 +250,7 @@ jobs:
         run: |
           ls -l "$DATA/$NAME.pmtiles" | tee "$LOGS/archive.txt"
           sha256sum "$DATA/$NAME.pmtiles" | tee -a "$LOGS/archive.txt"
-          compiler/target/release/osm-tile-compiler inspect "$DATA/$NAME.pmtiles" > "$LOGS/inspect.txt" 2>&1 || true
+          "$OTC" inspect "$DATA/$NAME.pmtiles" > "$LOGS/inspect.txt" 2>&1 || true
           head -60 "$LOGS/inspect.txt"
 
       - name: Keep the reports
