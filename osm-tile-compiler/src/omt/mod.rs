@@ -1066,45 +1066,122 @@ fn render<P: profile::Profile>(
             // shards before are gone; a checkpoint after it still resumes.
             let delete = std::env::var_os("OTC_SHARDS_DELETE").is_some_and(|v| v == "1");
             let input = std::fs::canonicalize(&request.input_pbf).ok();
-            for (number, (path, own)) in shards.iter().enumerate() {
-                let shard_start = Instant::now();
-                // Each shard's pass 2 adds only its share of the input's.
-                let budget = request
-                    .memory_budget
-                    .map(|budget| budget.for_shard(size(path), total));
-                // Resets the peak resident size, so each shard reports its own.
-                let _ = std::fs::write("/proc/self/clear_refs", "5");
-                ingest::read_osm(
-                    path,
-                    &request.temp_dir,
+            // The next shard's pass 1 runs while this shard's workers finish
+            // its ways and render its relations (OTC_SHARDS_PIPELINE=0 turns
+            // that off), and a thread reads the next shard into the page
+            // cache while this one renders (OTC_SHARDS_PREFETCH=0). Neither
+            // changes what is rendered: pass 1 reads only its own shard, and
+            // the ordinals come from OSM IDs.
+            let enabled = |name: &str| std::env::var_os(name).is_none_or(|v| v != "0");
+            let pipelined = enabled("OTC_SHARDS_PIPELINE");
+            let prefetch = enabled("OTC_SHARDS_PREFETCH");
+            // Two node stores can exist at once, so each shard's goes in one
+            // of two directories, in turn.
+            let shard_temp = |number: usize| {
+                if pipelined {
+                    request.temp_dir.join(format!("shard-index-{}", number % 2))
+                } else {
+                    request.temp_dir.clone()
+                }
+            };
+            // Stops a pass 1 ahead that is no longer wanted, after an error.
+            let abandon = std::sync::atomic::AtomicBool::new(false);
+            let abandoned = || abandon.load(std::sync::atomic::Ordering::Relaxed);
+            let index = |number: usize, report: bool| -> Result<(ingest::Indexed, f64), String> {
+                let start = Instant::now();
+                let temp = shard_temp(number);
+                std::fs::create_dir_all(&temp)
+                    .map_err(|error| format!("could not create {}: {error}", temp.display()))?;
+                let indexed = ingest::index_osm(
+                    &shards[number].0,
+                    &temp,
                     request.threads,
-                    &mut pipeline,
-                    &profile,
                     control,
                     None,
-                    budget.as_ref(),
-                    Some(own.clone()),
-                    global.clone(),
-                    &mut progress,
-                    warnings,
+                    report,
+                    &abandoned,
                 )?;
-                pipeline.sync()?;
-                if delete
-                    && std::fs::canonicalize(path).ok() != input
-                    && let Err(error) = std::fs::remove_file(path)
-                {
-                    warnings.push(format!(
-                        "could not delete shard {}: {error}",
-                        path.display()
-                    ));
+                Ok((indexed, start.elapsed().as_secs_f64()))
+            };
+            let read = std::thread::scope(|scope| -> Result<(), String> {
+                let mut ahead: Option<std::thread::ScopedJoinHandle<'_, _>> = None;
+                let result = (|| -> Result<(), String> {
+                    for (number, (path, own)) in shards.iter().enumerate() {
+                        let shard_start = Instant::now();
+                        // Each shard's pass 2 adds only its share of the input's.
+                        let budget = request
+                            .memory_budget
+                            .map(|budget| budget.for_shard(size(path), total));
+                        // Resets the peak resident size, so each shard reports its own.
+                        let _ = std::fs::write("/proc/self/clear_refs", "5");
+                        let (indexed, index_seconds) = match ahead.take() {
+                            Some(handle) => handle
+                                .join()
+                                .map_err(|_| "the next shard's pass 1 panicked".to_string())??,
+                            None => index(number, true)?,
+                        };
+                        let index_wait = shard_start.elapsed().as_secs_f64();
+                        let next = shards.get(number + 1).map(|(next, _)| next);
+                        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let prefetcher = next.filter(|_| prefetch).map(|next| {
+                            let stop = Arc::clone(&stop);
+                            scope.spawn(move || prefetch_file(next, &stop))
+                        });
+                        ingest::render_osm(
+                            path,
+                            indexed,
+                            request.threads,
+                            &mut pipeline,
+                            &profile,
+                            control,
+                            None,
+                            budget.as_ref(),
+                            Some(own.clone()),
+                            global.clone(),
+                            &mut progress,
+                            &mut || {
+                                if pipelined && next.is_some() {
+                                    ahead = Some(scope.spawn(move || index(number + 1, false)));
+                                }
+                            },
+                            warnings,
+                        )?;
+                        pipeline.sync()?;
+                        // The next shard's pass 1 is reading it by now.
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let prefetched = prefetcher.and_then(|handle| handle.join().ok());
+                        if delete
+                            && std::fs::canonicalize(path).ok() != input
+                            && let Err(error) = std::fs::remove_file(path)
+                        {
+                            warnings.push(format!(
+                                "could not delete shard {}: {error}",
+                                path.display()
+                            ));
+                        }
+                        eprintln!(
+                            "{}",
+                            serde_json::json!({"shard": number, "path": path,
+                                "seconds": shard_start.elapsed().as_secs_f64(),
+                                "index_seconds": index_seconds,
+                                "index_wait_seconds": index_wait,
+                                "prefetched_bytes": prefetched,
+                                "rss_hwm_kib": shard_hwm_kib()})
+                        );
+                    }
+                    Ok(())
+                })();
+                if result.is_err() {
+                    abandon.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"shard": number, "path": path,
-                        "seconds": shard_start.elapsed().as_secs_f64(),
-                        "rss_hwm_kib": shard_hwm_kib()})
-                );
+                result
+            });
+            if pipelined {
+                for number in 0..2 {
+                    let _ = std::fs::remove_dir(shard_temp(number));
+                }
             }
+            read?;
             if let Some((_, own)) = shards.first()
                 && own.polygon.is_some()
             {
@@ -1176,6 +1253,25 @@ fn shard_input_bytes() -> Option<u64> {
         .map(|metadata| metadata.len())
         .sum::<u64>();
     (total > 0).then_some(total)
+}
+
+/// Experiment (spatial sharding): reads `path` into the page cache in 8 MiB
+/// blocks until it ends or `stop` is set, so that the next shard's passes
+/// find it there; returns the bytes read.
+fn prefetch_file(path: &std::path::Path, stop: &std::sync::atomic::AtomicBool) -> u64 {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let mut buffer = vec![0; 8 << 20];
+    let mut read = 0;
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        match file.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(bytes) => read += bytes as u64,
+        }
+    }
+    read
 }
 
 /// Experiment: the peak resident set size since the last reset, in KiB.
