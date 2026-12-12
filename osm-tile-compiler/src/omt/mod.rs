@@ -1057,6 +1057,15 @@ fn render<P: profile::Profile>(
                 .map(Arc::new);
             let size = |path: &PathBuf| std::fs::metadata(path).map_or(0, |m| m.len());
             let total: u64 = shards.iter().map(|(path, _)| size(path)).sum();
+            // OTC_SHARDS_DELETE=1: each shard is deleted once it has been
+            // read, so that the shards' disk goes to the sort runs and the
+            // archive instead (Europe: 35 GiB of shards).
+            let delete = std::env::var_os("OTC_SHARDS_DELETE").is_some_and(|v| v == "1");
+            // The archive's header comes from the input named on the command
+            // line. When that is a shard, its read already scanned the header,
+            // which a deleted shard could no longer give.
+            let input = std::fs::canonicalize(&request.input_pbf).ok();
+            let mut input_header = None;
             for (number, (path, own)) in shards.iter().enumerate() {
                 let shard_start = Instant::now();
                 // Each shard's pass 2 adds only its share of the input's.
@@ -1065,7 +1074,7 @@ fn render<P: profile::Profile>(
                     .map(|budget| budget.for_shard(size(path), total));
                 // Resets the peak resident size, so each shard reports its own.
                 let _ = std::fs::write("/proc/self/clear_refs", "5");
-                ingest::read_osm(
+                let header = ingest::read_osm(
                     path,
                     &request.temp_dir,
                     request.threads,
@@ -1080,6 +1089,15 @@ fn render<P: profile::Profile>(
                     warnings,
                 )?;
                 pipeline.sync()?;
+                if input.is_some() && std::fs::canonicalize(path).ok() == input {
+                    input_header = Some(header);
+                }
+                if delete && let Err(error) = std::fs::remove_file(path) {
+                    warnings.push(format!(
+                        "could not delete shard {}: {error}",
+                        path.display()
+                    ));
+                }
                 eprintln!(
                     "{}",
                     serde_json::json!({"shard": number, "path": path,
@@ -1099,9 +1117,12 @@ fn render<P: profile::Profile>(
                         "held_incomplete": deferred.len(), "complete_nowhere": nowhere})
                 );
             }
-            osm_pbf_ingest::blob_index::PbfBlobIndex::scan(&request.input_pbf)
-                .ok()
-                .map(|index| index.header().clone())
+            match input_header {
+                Some(header) => header,
+                None => osm_pbf_ingest::blob_index::PbfBlobIndex::scan(&request.input_pbf)
+                    .ok()
+                    .map(|index| index.header().clone()),
+            }
         }
     };
     let mut profile = Arc::into_inner(profile).ok_or("Render workers still hold the profile")?;
