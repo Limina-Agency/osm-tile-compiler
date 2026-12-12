@@ -1057,6 +1057,15 @@ fn render<P: profile::Profile>(
                 .map(Arc::new);
             let size = |path: &PathBuf| std::fs::metadata(path).map_or(0, |m| m.len());
             let total: u64 = shards.iter().map(|(path, _)| size(path)).sum();
+            // OTC_SHARDS_DELETE=1: each shard is deleted once it has been
+            // read, so that the shards' disk goes to the sort runs and the
+            // archive instead (Europe: 35 GiB of shards). The input named on
+            // the command line stays, even when it is a shard: the archive's
+            // header is read from it, and a resumable compile's fingerprint
+            // names it. A read stage cut short can't be run again, since the
+            // shards before are gone; a checkpoint after it still resumes.
+            let delete = std::env::var_os("OTC_SHARDS_DELETE").is_some_and(|v| v == "1");
+            let input = std::fs::canonicalize(&request.input_pbf).ok();
             for (number, (path, own)) in shards.iter().enumerate() {
                 let shard_start = Instant::now();
                 // Each shard's pass 2 adds only its share of the input's.
@@ -1080,6 +1089,15 @@ fn render<P: profile::Profile>(
                     warnings,
                 )?;
                 pipeline.sync()?;
+                if delete
+                    && std::fs::canonicalize(path).ok() != input
+                    && let Err(error) = std::fs::remove_file(path)
+                {
+                    warnings.push(format!(
+                        "could not delete shard {}: {error}",
+                        path.display()
+                    ));
+                }
                 eprintln!(
                     "{}",
                     serde_json::json!({"shard": number, "path": path,

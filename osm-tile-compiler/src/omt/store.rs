@@ -1490,7 +1490,9 @@ impl Store {
                 let mut tile_id = None;
                 let mut tile = vec![];
                 let mut tile_bytes = 0usize;
-                merge_prefetched(&self.runs, threads, control, |encoded| {
+                // A checkpointed compile keeps its runs whole for resuming.
+                let release = self.checkpoints.is_none();
+                merge_prefetched(&self.runs, threads, release, control, |encoded| {
                     if tile_id.is_some_and(|id| id != encoded.key.tile_id) {
                         let id = tile_id.unwrap();
                         let weight = job_weight(&tile, tile_bytes);
@@ -1926,16 +1928,24 @@ type Block = Result<(Vec<EncodedRecord>, u64), String>;
 /// so that this thread only orders records. Each run has `BLOCKS_AHEAD`
 /// blocks requested at a time: the merge asks for another as it starts on
 /// one, so the blocks held decoded stay bounded by the runs, not their size.
+/// With `release`, the runs are read once and deleted after: their bytes
+/// are given back to the file system as the merge reads them.
 fn merge_prefetched(
     paths: &[PathBuf],
     decoders: usize,
+    release: bool,
     control: &Control,
     mut emit: impl FnMut(EncodedRecord) -> Result<(), String>,
 ) -> Result<(), String> {
     const REPORT_BYTES: u64 = 1 << 20;
+    let open = if release {
+        RunReader::open_releasing
+    } else {
+        RunReader::open
+    };
     let readers = paths
         .iter()
-        .map(|p| RunReader::open(p).map(Mutex::new))
+        .map(|p| open(p).map(Mutex::new))
         .collect::<Result<Vec<_>, _>>()?;
     let (block_senders, block_receivers): (Vec<_>, Vec<_>) = (0..paths.len())
         .map(|_| crossbeam_channel::unbounded::<Block>())
@@ -5752,14 +5762,17 @@ mod tests {
         assert_eq!(expected.len(), 6 * 1500);
         for decoders in [1, 2, 3, 16] {
             let mut found = vec![];
-            merge_prefetched(&store.runs, decoders, &Control::detached(), |r| {
+            merge_prefetched(&store.runs, decoders, false, &Control::detached(), |r| {
                 found.push((r.key, r.payload));
                 Ok(())
             })
             .unwrap();
             assert!(found == expected, "{decoders} decoders");
         }
-        merge_prefetched(&[], 4, &Control::detached(), |_| panic!("no records")).unwrap();
+        merge_prefetched(&[], 4, false, &Control::detached(), |_| {
+            panic!("no records")
+        })
+        .unwrap();
     }
 
     #[test]
@@ -5768,7 +5781,7 @@ mod tests {
         let store = interleaved_runs(temp.path());
         // The consumer failing while decoders still run.
         let mut emitted = 0;
-        let result = merge_prefetched(&store.runs, 4, &Control::detached(), |_| {
+        let result = merge_prefetched(&store.runs, 4, false, &Control::detached(), |_| {
             emitted += 1;
             if emitted == 100 {
                 Err("writer failed".into())
@@ -5794,7 +5807,7 @@ mod tests {
         })
         .unwrap_err();
         let mut prefetched = 0;
-        let prefetched_error = merge_prefetched(&runs, 3, &Control::detached(), |_| {
+        let prefetched_error = merge_prefetched(&runs, 3, false, &Control::detached(), |_| {
             prefetched += 1;
             Ok(())
         })
@@ -5806,7 +5819,7 @@ mod tests {
         let mut runs = store.runs.clone();
         runs[2] = temp.path().join("missing");
         assert!(
-            merge_prefetched(&runs, 2, &Control::detached(), |_| Ok(()))
+            merge_prefetched(&runs, 2, true, &Control::detached(), |_| Ok(()))
                 .unwrap_err()
                 .contains("missing")
         );
