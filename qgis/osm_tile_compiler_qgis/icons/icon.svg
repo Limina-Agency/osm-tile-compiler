@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>OSM Tile Compiler</title>
+  <rect x="2" y="2" width="60" height="60" rx="8" fill="#e8f1e4" stroke="#3d6b35" stroke-width="2"/>
+  <path d="M2 40 C18 34 26 46 40 40 S58 30 62 34 L62 54 A8 8 0 0 1 54 62 L10 62 A8 8 0 0 1 2 54 Z" fill="#9cc3e6"/>
+  <g stroke="#3d6b35" stroke-width="1.5" fill="none" opacity="0.7">
+    <path d="M22 2 V62 M42 2 V62 M2 22 H62 M2 42 H62"/>
+  </g>
+  <path d="M8 30 L20 18 L32 26 L46 12 L56 20" stroke="#d9822b" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="46" cy="12" r="4" fill="#d9822b"/>
+</svg>

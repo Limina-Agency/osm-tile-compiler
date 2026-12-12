@@ -1,0 +1,27 @@
+# winget default locale manifest template; scripts/fill-packaging.py fills it in.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+PackageIdentifier: LiminaAgency.OsmTileCompiler
+PackageVersion: "@VERSION@"
+PackageLocale: en-US
+Publisher: Limina Agency
+PublisherUrl: https://github.com/Limina-Agency
+PackageName: osm-tile-compiler
+PackageUrl: https://github.com/Limina-Agency/osm-tile-compiler
+License: Apache-2.0
+LicenseUrl: https://github.com/Limina-Agency/osm-tile-compiler/blob/v@VERSION@/LICENSE
+ShortDescription: Compile OpenStreetMap extracts into OpenMapTiles basemaps (PMTiles, MBTiles).
+Description: |-
+  osm-tile-compiler turns an OpenStreetMap .osm.pbf extract into an
+  OpenMapTiles-schema vector basemap, written as one PMTiles or MBTiles
+  archive, and cuts, diffs, patches and checks those archives.
+Moniker: osm-tile-compiler
+Tags:
+  - openstreetmap
+  - openmaptiles
+  - pmtiles
+  - mbtiles
+  - vector-tiles
+  - gis
+ReleaseNotesUrl: https://github.com/Limina-Agency/osm-tile-compiler/releases/tag/v@VERSION@
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

@@ -91,7 +91,10 @@ Data layers work with any schema ([schemas.md](schemas.md)). With Shortbread
 or a YAML schema, "the profile's layers" are that schema's: a data layer named
 like one of them adds to it, and OpenMapTiles' post-processing (point density
 and geometry merging) applies to no layer, data layers included. The
-attribution is the schema's, followed by each data layer's.
+attribution is the schema's, followed by each data layer's. A YAML schema
+can also read the same files as sources of its own, through its feature
+rules ([schemas.md](schemas.md#file-sources)). `style --layer-styles`
+draws data layers with [style blocks](styles.md).
 
 The archive's metadata lists each data layer in `vector_layers` with its
 fields, as it lists the profile's, and under `data_layers` with the file
@@ -154,6 +157,125 @@ would and prints its format, coordinate system, feature count, geometry
 types, bounds in WGS84 and attributes with their types, for checking a file
 before compiling it.
 
+## Without a basemap: data-tiles
+
+`data-tiles` tiles data layers into an archive of their own, with no OSM
+extract and no supplemental datasets. The result is an overlay to draw
+over a basemap, for example as a second source in MapLibre or a second
+vector tile layer in QGIS ([qgis.md](qgis.md)):
+
+```sh
+osm-tile-compiler data-tiles --data "districts=bezirke.json,attributes=name" \
+  --data "stations=stations.csv" --output overlay.pmtiles --max-zoom 14
+```
+
+It takes the same `--data` and `--data-layers`, and writes PMTiles or
+MBTiles (by the extension), with MVT or MLT tiles (`--tile-format`). The
+options:
+
+- `--min-zoom` and `--max-zoom` set the zooms [default: 0 to 14]. Each
+  layer's own zooms narrow them.
+- `--bounds W S E N` keeps only the tiles within a box. The default is the
+  data's extent. The header declares those bounds.
+- `--name`, `--description` and `--attribution` set the metadata. The
+  attribution is the layers' own, with no OpenMapTiles or OpenStreetMap
+  credit added.
+
+Geometry is clipped to each tile with a 4-pixel buffer. Below the top zoom
+it is simplified to a tenth of a pixel, and features under a pixel are
+dropped. The metadata says `"type": "overlay"`. It lists the layers in
+`vector_layers`, with their fields typed `String`, `Number` or `Boolean`,
+and in `data_layers` as a compile does. A run that finds no features, or
+that is cancelled, leaves no archive. From Rust, the
+`run_compile_data_layers` job takes a `CompileDataLayersRequest`.
+
+## Into an archive already compiled: append-layers
+
+`append-layers` adds data layers to an existing archive without the OSM
+extract and without compiling again, as Tippecanoe's `tile-join` adds
+layers. It is for a team in the field that has only the `.pmtiles`:
+
+```sh
+osm-tile-compiler append-layers krakow.pmtiles \
+  --data "sectors=sectors.gpkg,attributes=name|team|status" \
+  --data "found=finds.csv,zoom=12-14" \
+  --output krakow-field.pmtiles
+```
+
+The archive may be PMTiles or MBTiles (by its extension), of MVT or MLT
+tiles, gzipped or, in PMTiles, uncompressed; it is only read. The output is
+a new file, PMTiles or MBTiles by its extension, which must not exist yet
+and must not be the archive. It keeps the archive's tile encoding,
+compression, zooms and center. The options:
+
+- `--data` and `--data-layers` give the layers as for `data-tiles`. A layer
+  is tiled exactly as `data-tiles` and `compile --data` tile it: the same
+  readers, attributes, simplification, dropping of features under a pixel
+  below the top zoom, and 4-pixel buffer, within the new features' extent.
+- `--min-zoom` and `--max-zoom` set the zooms the layers are added at,
+  within the archive's [default: the archive's]. Each layer's own zooms
+  narrow them.
+- A layer name the archive already has is refused, unless the layer says
+  `merge=true` (`"merge": true` in JSON). Its features are then appended to
+  that layer in the tiles they reach, after the layer's own.
+
+Each tile the new features reach is decompressed, the new layers are added
+after its own layers, which keep their bytes, and it is compressed again. A
+layer that merges is decoded and written again with the new features after
+its own. A tile the new features reach that the archive lacks is created
+with only the new layers; every other tile is copied byte for byte. The
+metadata is the archive's, with the new layers in `vector_layers` (with
+their fields typed; a merged layer's zooms and fields grow), in
+`data_layers`, their credits after the `attribution`, and the bounds grown
+if the new features reach beyond them. A run that is cancelled or fails
+leaves no output.
+
+From Rust, `run_append_layers` takes an `AppendLayersRequest`. As JSON, for
+the job kind `append_layers`:
+
+```json
+{
+  "archive": "krakow.pmtiles",
+  "data": [
+    {"layer": "sectors", "source": {"path": "sectors.gpkg"}, "attributes": ["name", "team"]},
+    {"layer": "poi", "source": {"path": "finds.csv"}, "minZoom": 12, "merge": true}
+  ],
+  "output": "krakow-field.pmtiles",
+  "minZoom": 10,
+  "maxZoom": 14
+}
+```
+
+`minZoom` and `maxZoom` are optional. The report (also what `--json`
+prints), here for 2,000 points and 200 polygons added to a Berlin basemap:
+
+```json
+{
+  "archive": "berlin.pmtiles",
+  "output": "berlin-field.pmtiles",
+  "format": "pmtiles",
+  "tileFormat": "mvt",
+  "minZoom": 0,
+  "maxZoom": 14,
+  "bounds": {"north": 52.6783, "south": 52.33446, "east": 13.762245, "west": 13.08283},
+  "layers": ["field"],
+  "mergedLayers": [],
+  "tiles": 1075,
+  "tilesCopied": 95,
+  "tilesChanged": 843,
+  "tilesCreated": 137,
+  "bytes": 42310671,
+  "dataLayers": [{"layer": "field", "file": "berlin-field.geojson", "format": "geojson", "features": 2200, "outside_bounds": 0, "without_geometry": 0, "crs": "EPSG:4326"}],
+  "warnings": [],
+  "seconds": 0.59
+}
+```
+
+That took 0.6 s, against 14 s to compile Berlin again. On a Małopolskie
+basemap of 11,264 tiles (52 s to compile), 110 features in one valley took
+0.65 s (84 tiles changed), and 22,000 features over the whole region 4.9 s
+(8,925 tiles changed, 1,084 created).
+
 ## Rust
 
 ```rust
@@ -183,9 +305,25 @@ The `compile_basemap` job takes `dataLayers`, a list in the same JSON form
 `pathlib.Path` objects. Unknown keys are refused, so a typo fails the
 request rather than being ignored.
 
+In Python a `source` may also be a table in memory: a GeoDataFrame, whose
+`crs` is used, or any object with the Arrow PyCapsule interface
+(`__arrow_c_stream__`: PyArrow, Polars, DuckDB) whose geometry is WKB, in a
+column marked `geoarrow.wkb` or a binary column named `geometry`. Options
+for it go in a dict with the table as `data`:
+`{"layer": "sensors", "source": {"data": table, "crs": "EPSG:2180"}}`. The
+table is written to GeoParquet in the compile's temporary directory and
+read like any other GeoParquet file.
+
+The same layers go to Python's `compile_data_layers` (an archive of only
+data layers) and `append_layers` (added to an archive; a layer may carry
+`"merge": True`), and a `source` alone to `data_info`, which reports what
+a compile would read from it: format, coordinate system, features by
+geometry kind, extent and attributes, as `data-info --json` does.
+
 ## Limits
 
-- Only GeoParquet's WKB encoding is read, not GeoArrow's native encodings.
+- Only GeoParquet's WKB encoding is read, not GeoArrow's native encodings;
+  the same holds for Arrow tables given in Python.
 - GeoJSON's legacy `crs` member is found only in the first or last 64 KiB.
 - Reprojection is 2D and has no grid shifts (NTv2, NADCON): datums that
   need one for sub-metre accuracy are a few metres off.

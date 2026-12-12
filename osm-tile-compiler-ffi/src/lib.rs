@@ -10,11 +10,7 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-mod archive_jobs;
-mod fetch_jobs;
 mod job;
-mod kinds;
-mod update_job;
 
 use job::{JobError, JobState, Shared};
 use std::ffi::{CStr, CString, c_char};
@@ -25,7 +21,9 @@ use std::time::Duration;
 /// The version of this C ABI: the functions' signatures and the envelope,
 /// poll and result JSON. A host sends it as the envelope's `abiVersion`. It
 /// changes only when a host written for the old version would misbehave.
-pub const ABI_VERSION: u32 = 1;
+/// The envelope and kinds are `osm_tile_compiler::jobs`', shared with the
+/// binary's worker.
+pub const ABI_VERSION: u32 = osm_tile_compiler::jobs::ABI_VERSION;
 
 /// Status codes, the header's `OTC_*` constants.
 pub const OTC_OK: i32 = 0;
@@ -95,7 +93,7 @@ unsafe fn parse_request(
                 JobError::invalid_request("request_json is not UTF-8"),
             )
         })?;
-    kinds::parse(text).map_err(|e| (OTC_ERROR_INVALID_REQUEST, e))
+    osm_tile_compiler::jobs::parse(text).map_err(|e| (OTC_ERROR_INVALID_REQUEST, e))
 }
 
 /// Starts the job `request_json` describes, an envelope

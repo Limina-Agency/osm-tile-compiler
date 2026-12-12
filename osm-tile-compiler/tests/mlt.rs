@@ -186,6 +186,126 @@ fn search_index_and_building_levels_read_mlt_basemaps() {
     assert!(!found.is_empty());
 }
 
+/// One GET from a local server on its own connection: the status, the
+/// headers (names in lower case) and the body.
+fn http_get(address: std::net::SocketAddr, path: &str) -> (u16, BTreeMap<String, String>, Vec<u8>) {
+    use std::io::{BufRead, BufReader, Write};
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let status = line.split(' ').nth(1).unwrap().parse().unwrap();
+    let mut headers = BTreeMap::new();
+    loop {
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let Some((name, value)) = line.trim_end().split_once(':') else {
+            break;
+        };
+        headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+    }
+    let mut body = Vec::new();
+    reader.read_to_end(&mut body).unwrap();
+    (status, headers, body)
+}
+
+/// `serve` with `mlt_as_mvt` hands out an MLT archive's tiles as MVT: every
+/// tile decodes as MVT with the layers, features and attributes of the
+/// MVT build, the TileJSON says `pbf` and the style reads the tiles as MVT.
+#[test]
+fn serve_hands_out_mlt_archives_as_mvt() {
+    use osm_tile_compiler::{ServeRequest, TileServer};
+    let temp = tempfile::tempdir().unwrap();
+    let sources = temp.path().join("sources");
+    synthetic_sources(&sources);
+    let mvt_archive = compile(temp.path(), &sources, TileFormat::Mvt, "monaco.pmtiles");
+    let mlt_archive = compile(temp.path(), &sources, TileFormat::Mlt, "monaco-mlt.pmtiles");
+    let (_, mvt_tiles) = tiles(&mvt_archive);
+
+    let mut request = ServeRequest::new(vec![mlt_archive], "127.0.0.1:0");
+    request.mlt_as_mvt = true;
+    let server = TileServer::bind(&request).unwrap();
+    assert_eq!(server.archives()[0].extension, "mvt");
+    let address = server.local_addr();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = std::sync::Arc::clone(&stop);
+    let running = std::thread::spawn(move || {
+        server.run(|| stopped.load(std::sync::atomic::Ordering::Relaxed))
+    });
+
+    let (status, _, body) = http_get(address, "/tiles/monaco-mlt.json");
+    assert_eq!(status, 200);
+    let tilejson: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(tilejson["format"], "pbf");
+    assert!(
+        tilejson["tiles"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("/tiles/monaco-mlt/{z}/{x}/{y}.mvt")
+    );
+    let (_, _, body) = http_get(address, "/styles/monaco-mlt.json");
+    let style: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(style["sources"]["openmaptiles"].get("encoding").is_none());
+
+    // Each layer's features, as their ids, geometry types and attributes
+    // in key order: MLT stores attributes by column, not in their MVT order.
+    let describe = |tile: &[u8]| {
+        let reader = fast_mvt::MvtReaderRef::new(tile).unwrap();
+        reader
+            .layers()
+            .map(|layer| {
+                let mut features = layer
+                    .features()
+                    .map(|feature| {
+                        let mut attributes = feature
+                            .properties()
+                            .map(|p| p.map(|(k, v)| format!("{k}={v:?}")))
+                            .collect::<Result<Vec<_>, _>>()
+                            .unwrap();
+                        attributes.sort();
+                        format!(
+                            "{:?} {:?} {}",
+                            feature.id(),
+                            feature.geom_type_value(),
+                            attributes.join(" ")
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                features.sort();
+                (layer.name().to_owned(), features)
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut features = 0;
+    for (id, mvt_tile) in &mvt_tiles {
+        let (z, x, y) = zxy(*id);
+        let (status, headers, body) =
+            http_get(address, &format!("/tiles/monaco-mlt/{z}/{x}/{y}.mvt"));
+        assert_eq!(status, 200, "{z}/{x}/{y}");
+        assert_eq!(
+            headers["content-type"],
+            "application/vnd.mapbox-vector-tile"
+        );
+        assert_eq!(headers["content-encoding"], "gzip");
+        let mut served = Vec::new();
+        flate2::read::GzDecoder::new(&body[..])
+            .read_to_end(&mut served)
+            .unwrap();
+        let (expected, actual) = (describe(mvt_tile), describe(&served));
+        assert_eq!(actual, expected, "{z}/{x}/{y}");
+        features += actual.values().map(Vec::len).sum::<usize>();
+    }
+    assert!(features > 5_000, "{features} features");
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    running.join().unwrap().unwrap();
+}
+
 /// The tile id's z, x and y.
 fn zxy(id: u64) -> (u8, u32, u32) {
     let coord = pmtiles::TileCoord::from(pmtiles::TileId::new(id).unwrap());

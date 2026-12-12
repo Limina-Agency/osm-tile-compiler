@@ -10,20 +10,14 @@
 //! they end: a `diff` or `apply` cancelled while it runs then removes what it
 //! wrote and ends `cancelled`.
 
-use crate::job::{JobError, Progress, Reporter, Work};
-use crate::kinds::{BoundsJson, ZoomJson};
-use osm_tile_compiler::archive::{self, ExtractRequest, PublicKey};
-use osm_tile_compiler::{CompileArea, ZoomRange};
+use super::kinds::{BoundsJson, ZoomJson};
+use super::request;
+use super::{JobError, Progress, Reporter, Work, to_json};
+use crate::archive::{self, ExtractRequest, PublicKey};
+use crate::{CompileArea, ZoomRange};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-
-/// Parses `kind`'s request, naming the kind in the error.
-pub(crate) fn request<T: DeserializeOwned>(kind: &str, request: Value) -> Result<T, JobError> {
-    serde_json::from_value(request)
-        .map_err(|e| JobError::invalid_request(format!("Invalid {kind} request: {e}")))
-}
 
 /// Refuses an output that already exists, as every archive command does.
 pub(crate) fn new_output(path: &Path) -> Result<(), JobError> {
@@ -34,10 +28,6 @@ pub(crate) fn new_output(path: &Path) -> Result<(), JobError> {
         )));
     }
     Ok(())
-}
-
-fn to_json(value: impl serde::Serialize) -> Result<Value, JobError> {
-    serde_json::to_value(value).map_err(|e| JobError::internal(e.to_string()))
 }
 
 /// Fails with a cancel when one was asked for.
@@ -52,7 +42,7 @@ fn not_cancelled(reporter: &Reporter) -> Result<(), JobError> {
 /// One report saying what the job is doing; these kinds tell no fraction.
 fn started(reporter: &Reporter, stage: &'static str, message: String) {
     reporter.report(Progress {
-        stage: Some(stage),
+        stage: Some(stage.into()),
         message,
         fraction: None,
         overall: Some(0.0),
@@ -151,7 +141,7 @@ fn trusted_keys(keys: &[String]) -> Result<Vec<PublicKey>, JobError> {
 fn delta_step<R: serde::Serialize>(
     reporter: &Reporter,
     output: &Path,
-    step: impl FnOnce() -> Result<R, osm_tile_compiler::CompileError>,
+    step: impl FnOnce() -> Result<R, crate::CompileError>,
 ) -> Result<Value, JobError> {
     not_cancelled(reporter)?;
     let report = step()?;
@@ -344,46 +334,42 @@ mod tests {
 
     #[test]
     fn a_delta_step_cancelled_while_it_runs_removes_its_output() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("out.pmtiles");
         let written = output.clone();
-        let job = crate::job::spawn(
-            "apply",
-            Box::new(move |reporter| {
-                delta_step(reporter, &written.clone(), || {
-                    std::fs::write(&written, b"archive").unwrap();
-                    // The cancel arrives while the step runs.
-                    while !reporter.is_cancelled() {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Ok(json!({ "written": true }))
-                })
-            }),
-        )
-        .unwrap();
-        while !output.exists() {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        job.cancel();
-        let state = job.wait(std::time::Duration::from_secs(10));
-        assert_eq!(state, crate::job::JobState::Cancelled);
+        let cancel = AtomicBool::new(false);
+        let outcome = std::thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                let work: Work = Box::new(move |reporter| {
+                    delta_step(reporter, &written.clone(), || {
+                        std::fs::write(&written, b"archive").unwrap();
+                        // The cancel arrives while the step runs.
+                        while !reporter.is_cancelled() {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Ok(json!({ "written": true }))
+                    })
+                });
+                super::super::run(work, &|_| {}, &|| cancel.load(Ordering::Relaxed))
+            });
+            while !output.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cancel.store(true, Ordering::Relaxed);
+            job.join().unwrap()
+        });
+        assert_eq!(outcome.unwrap_err().kind, "cancelled");
         assert!(!output.exists());
 
         // Cancelled before it starts, the step never runs.
-        let job = crate::job::spawn(
-            "apply",
-            Box::new(|reporter| {
-                while !reporter.is_cancelled() {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                delta_step(reporter, Path::new("/nowhere"), || -> Result<Value, _> {
-                    panic!("the step ran")
-                })
-            }),
-        )
-        .unwrap();
-        job.cancel();
-        let state = job.wait(std::time::Duration::from_secs(10));
-        assert_eq!(state, crate::job::JobState::Cancelled);
+        let work: Work = Box::new(|reporter| {
+            delta_step(reporter, Path::new("/nowhere"), || -> Result<Value, _> {
+                panic!("the step ran")
+            })
+        });
+        let outcome = super::super::run(work, &|_| {}, &|| true);
+        assert_eq!(outcome.unwrap_err().kind, "cancelled");
     }
 }

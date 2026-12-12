@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The index of our own QGIS plugin repository. Fill in the placeholders
+  (version, zip URL, date) for each release and serve this file beside the
+  zip. QGIS users add its URL under Plugins > Manage and Install Plugins >
+  Settings > Plugin repositories. The zip is what qgis/build_plugin.py writes.
+-->
+<plugins>
+  <pyqgis_plugin name="OSM Tile Compiler" version="{VERSION}" plugin_id="osm_tile_compiler_qgis">
+    <description><![CDATA[Compile OpenStreetMap extracts into offline vector basemaps (MBTiles, PMTiles) with osm-tile-compiler]]></description>
+    <about><![CDATA[Processing tools, a dock panel and an offline place search for osm-tile-compiler. The plugin drives osm-tile-compiler, an external program you install once (or the osm_tile_compiler Python package), and never downloads or installs programs.]]></about>
+    <version>{VERSION}</version>
+    <trusted>False</trusted>
+    <qgis_minimum_version>3.40.0</qgis_minimum_version>
+    <qgis_maximum_version>4.99.0</qgis_maximum_version>
+    <homepage><![CDATA[https://github.com/Limina-Agency/osm-tile-compiler/tree/main/qgis]]></homepage>
+    <file_name>osm_tile_compiler_qgis-{VERSION}.zip</file_name>
+    <icon></icon>
+    <author_name><![CDATA[Anton Krupko]]></author_name>
+    <download_url>{BASE_URL}/osm_tile_compiler_qgis-{VERSION}.zip</download_url>
+    <uploaded_by><![CDATA[Anton Krupko]]></uploaded_by>
+    <create_date>{DATE}</create_date>
+    <update_date>{DATE}</update_date>
+    <experimental>True</experimental>
+    <deprecated>False</deprecated>
+    <tracker><![CDATA[https://github.com/Limina-Agency/osm-tile-compiler/issues]]></tracker>
+    <repository><![CDATA[https://github.com/Limina-Agency/osm-tile-compiler]]></repository>
+    <tags><![CDATA[openstreetmap,osm,vector tiles,mbtiles,pmtiles,basemap,offline,processing,maplibre]]></tags>
+    <downloads>0</downloads>
+    <average_vote>0</average_vote>
+    <rating_votes>0</rating_votes>
+    <external_dependencies></external_dependencies>
+    <server>False</server>
+  </pyqgis_plugin>
+</plugins>

@@ -318,13 +318,23 @@ impl<'a> SortedProbe<'a> {
     }
 }
 
+/// Which views of a way the read stage makes: a polygon when it is closed,
+/// has at least four nodes and is not tagged `area=no`, and a line unless it
+/// is a polygon tagged `area=yes`. `area` is the way's `area` tag, `""`
+/// without one. A closed way that is neither is both: each layer then
+/// decides. Shared with `osm_layers`.
+pub(crate) fn way_area_views(closed: bool, coords: usize, area: &str) -> (bool, bool) {
+    let polygon = closed && coords >= 4 && area != "no";
+    let line = area != "yes" || !polygon;
+    (polygon, line)
+}
+
 /// Preserve polygon-first dispatch, cloning only when both views are emitted.
 fn way_views(mut source: Source, closed: bool) -> [Option<Source>; 2] {
     let Geometry::LineString(line) = &source.geometry else {
         unreachable!()
     };
-    let polygon = closed && line.0.len() >= 4 && source.tag("area") != "no";
-    let line = source.tag("area") != "yes" || !polygon;
+    let (polygon, line) = way_area_views(closed, line.0.len(), source.tag("area"));
     if !polygon {
         return [None, Some(source)];
     }
@@ -534,21 +544,31 @@ const STAGE_UNITS: u64 = 1000;
 /// read their count is unknown, so their part only nears it.
 const NODES_SHARE: f64 = 0.1;
 
-#[allow(clippy::too_many_arguments)]
-pub fn read_osm<P: Profile>(
+/// Pass 1 of [`read_osm`]: an extract's node store and relations, ready for
+/// [`render_osm`]. Building one needs neither the pipeline nor the profile,
+/// so a sharded compile builds the next shard's while this one renders.
+pub(crate) struct Indexed {
+    // Declared before the store's directory so that it is dropped first: the
+    // store is unmapped before its directory goes, which Windows needs.
+    prepared: PreparedIngestIndex,
+    node_store_dir: NodeStoreDir,
+    header: Option<PbfFileHeader>,
+    pass2_area_blobs: f64,
+    all_blobs: f64,
+}
+
+/// Runs pass 1 over `pbf`, keeping the node store under `temp`. With
+/// `report`, its progress is the compile's; a pass 1 that runs beside another
+/// shard's render leaves the progress to that render.
+pub(crate) fn index_osm(
     pbf: &Path,
     temp: &Path,
     workers: usize,
-    pipeline: &mut Pipeline<P>,
-    profile: &Arc<P>,
     control: &Control,
-    area: Option<InputArea>,
-    budget: Option<&crate::resources::Budget>,
-    own: Option<Ownership>,
-    global_memberships: Option<Arc<Vec<i64>>>,
-    progress: &mut dyn FnMut(&str),
-    warnings: &mut Vec<String>,
-) -> Result<Option<PbfFileHeader>, String> {
+    area: Option<&InputArea>,
+    report: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Indexed, String> {
     // The block counts, for the fractions: pass 1 reads the blocks holding
     // nodes or relations, and pass 2 hands on each block's tagged nodes and
     // its ways as one batch, the ways taking most of the time.
@@ -567,17 +587,16 @@ pub fn read_osm<P: Profile>(
     let all_blobs = blobs.as_ref().map_or(1, |index| index.len()).max(1) as f64;
     // The header says how current the data is, for the archive's metadata.
     let header = blobs.as_ref().map(|index| index.header().clone());
-    let mut node_batches = 0.0;
     drop(blobs);
-    control.set_total(pass1_blobs);
-    // Declared before the index so that it outlives it: the store is unmapped
-    // before its directory goes, which Windows needs.
+    if report {
+        control.set_total(pass1_blobs);
+    }
     let node_store_dir = NodeStoreDir(temp.join(NODE_STORE_DIR));
     let prepare_phase = crate::profiling::Phase::start("omt_prepare_index");
-    let index_stage = crate::stage_profile::Stage::start("index_osm");
-    let area_boxes = area
-        .as_ref()
-        .map_or_else(Vec::new, InputArea::decimicro_boxes);
+    // Stages are flat and timed on the driver, so a pass 1 beside another
+    // shard's render is not one: its time is part of that render's stage.
+    let index_stage = report.then(|| crate::stage_profile::Stage::start("index_osm"));
+    let area_boxes = area.map_or_else(Vec::new, InputArea::decimicro_boxes);
     let mut options = PrepareOptions::new()
         .worker_threads(workers)
         .keep_relations(read_stage_relation);
@@ -585,16 +604,92 @@ pub fn read_osm<P: Profile>(
         // Every tagged node near the area; `Index::node_in_area` picks.
         options = options.keep_nodes_within(&area_boxes);
     }
-    let mut prepared = prepare_ingest_index_with_options(
+    let prepared = prepare_ingest_index_with_options(
         pbf,
         IngestBuildProfile::DesktopFull,
         temp,
         options,
-        |report| control.set_done(report.batches_read as u64),
-        || control.is_cancelled(),
+        |progress| {
+            if report {
+                control.set_done(progress.batches_read as u64);
+            }
+        },
+        || control.is_cancelled() || cancelled(),
     )?;
     drop(prepare_phase);
     drop(index_stage);
+    Ok(Indexed {
+        prepared,
+        node_store_dir,
+        header,
+        pass2_area_blobs,
+        all_blobs,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn read_osm<P: Profile>(
+    pbf: &Path,
+    temp: &Path,
+    workers: usize,
+    pipeline: &mut Pipeline<P>,
+    profile: &Arc<P>,
+    control: &Control,
+    area: Option<InputArea>,
+    budget: Option<&crate::resources::Budget>,
+    own: Option<Ownership>,
+    global_memberships: Option<Arc<Vec<i64>>>,
+    progress: &mut dyn FnMut(&str),
+    warnings: &mut Vec<String>,
+) -> Result<Option<PbfFileHeader>, String> {
+    let indexed = index_osm(pbf, temp, workers, control, area.as_ref(), true, &|| false)?;
+    render_osm(
+        pbf,
+        indexed,
+        workers,
+        pipeline,
+        profile,
+        control,
+        area,
+        budget,
+        own,
+        global_memberships,
+        progress,
+        &mut || {},
+        warnings,
+    )
+}
+
+/// Pass 2 of [`read_osm`] and the relations, rendered into `pipeline` from
+/// the index pass 1 built. `on_tail` runs once pass 2 has read the last
+/// block, while the workers finish its ways and render the relations.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_osm<P: Profile>(
+    pbf: &Path,
+    indexed: Indexed,
+    workers: usize,
+    pipeline: &mut Pipeline<P>,
+    profile: &Arc<P>,
+    control: &Control,
+    area: Option<InputArea>,
+    budget: Option<&crate::resources::Budget>,
+    own: Option<Ownership>,
+    global_memberships: Option<Arc<Vec<i64>>>,
+    progress: &mut dyn FnMut(&str),
+    on_tail: &mut dyn FnMut(),
+    warnings: &mut Vec<String>,
+) -> Result<Option<PbfFileHeader>, String> {
+    let Indexed {
+        mut prepared,
+        node_store_dir,
+        header,
+        pass2_area_blobs,
+        all_blobs,
+    } = indexed;
+    let mut node_batches = 0.0;
+    let area_boxes = area
+        .as_ref()
+        .map_or_else(Vec::new, InputArea::decimicro_boxes);
     // Pass 1 has built what the read stage keeps; the sort gets what the
     // budget leaves beside it and what pass 2 is still expected to add.
     if let Some(sort) = budget.and_then(crate::resources::Budget::sort_after_index) {
@@ -702,6 +797,7 @@ pub fn read_osm<P: Profile>(
         || control.is_cancelled(),
     )?;
     control.set_done(PASS2_SHARE);
+    on_tail();
     sink.finish()?;
     drop(sink);
     drop(ways_phase);
@@ -1083,15 +1179,6 @@ impl Index {
             })
             .collect()
     }
-    fn coordinates(&self, ids: &[i64]) -> Option<Vec<Coord<f64>>> {
-        let mut located = Vec::new();
-        self.prepared.node_store.get_many(ids, &mut located);
-        way_coordinates(&located)
-    }
-    fn try_close_ring(&self, ring: &mut [i64]) -> bool {
-        let mut nodes = self.prepared.node_store.cursor();
-        try_close_ring(ring, |id| nodes.get(id))
-    }
 
     /// One way's sources are `base + 2 * position + view`.
     fn ways(
@@ -1238,31 +1325,14 @@ impl Index {
         if way_ids.is_empty() || !self.relation_in_area(&way_ids, member_ways) {
             return Ok(None);
         }
-        let segments = relation_segments_in_order(way_ids, |id| member_ways.nodes(id));
-        let mut complete = true;
-        let Some(rings) = connect_ring_candidates(segments, true) else {
+        let Some(geometry) = assemble_area(
+            way_ids,
+            |id| member_ways.nodes(id),
+            &self.prepared.node_store,
+        ) else {
             self.missing_relations.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
-        let mut polygons = Vec::new();
-        for mut ring in rings {
-            if ring.first() != ring.last() && !self.try_close_ring(&mut ring) {
-                continue;
-            }
-            let Some(coords) = self.coordinates(&ring) else {
-                complete = false;
-                break;
-            };
-            let p = Polygon::new(LineString::new(coords), vec![]);
-            if p.unsigned_area() > 0.0 {
-                polygons.push(p);
-            }
-        }
-        if !complete || polygons.is_empty() {
-            self.missing_relations.fetch_add(1, Ordering::Relaxed);
-            return Ok(None);
-        }
-        let geometry = nest_rings(polygons);
         Ok(Some(Source {
             id: encoded_id(relation.relation_id, SourceKind::Relation)?,
             osm_id: relation.relation_id,
@@ -1273,6 +1343,40 @@ impl Index {
             relations: vec![],
         }))
     }
+}
+
+/// The area of a multipolygon or boundary relation whose member ways, in
+/// member order, are `way_ids`: their rings joined by node identity, closed
+/// when their ends lie within 10 cm, and nested by containment, as
+/// Planetiler's OsmMultipolygon does. `way_nodes` gives a member way's node
+/// IDs, `None` for a way the extract lacks; a ring with a node the store
+/// lacks fails the relation. `None` when no ring could be assembled.
+/// Shared with `osm_layers`.
+pub(crate) fn assemble_area(
+    way_ids: Vec<i64>,
+    way_nodes: impl Fn(i64) -> Option<Vec<i64>>,
+    store: &osm_pbf_ingest::node_store::NodeLocationStore,
+) -> Option<Geometry<f64>> {
+    let segments = relation_segments_in_order(way_ids, way_nodes);
+    let rings = connect_ring_candidates(segments, true)?;
+    let mut polygons = Vec::new();
+    let mut located = Vec::new();
+    for mut ring in rings {
+        if ring.first() != ring.last() {
+            let mut nodes = store.cursor();
+            if !try_close_ring(&mut ring, |id| nodes.get(id)) {
+                continue;
+            }
+        }
+        located.clear();
+        store.get_many(&ring, &mut located);
+        let coords = way_coordinates(&located)?;
+        let p = Polygon::new(LineString::new(coords), vec![]);
+        if p.unsigned_area() > 0.0 {
+            polygons.push(p);
+        }
+    }
+    (!polygons.is_empty()).then(|| nest_rings(polygons))
 }
 
 // OsmReader.computeWorldGeometry walks relation.members() in PBF order and
@@ -1541,7 +1645,11 @@ mod tests {
             (state % range as u64) as i32
         };
         // Rings on a coarse grid touch, share edges and cross each other
-        // often; some are self-intersecting.
+        // often; some are self-intersecting. Adding 0.0 turns the -0.0 that
+        // rounding leaves into 0.0: geo 0.34's relate panics ("found partial
+        // label") on a ring whose last point differs from its first only in
+        // the sign of a zero, which `Polygon::new` leaves unclosed. Projected
+        // OSM coordinates are never -0.0.
         let ring = |next: &mut dyn FnMut(i32) -> i32| {
             let (cx, cy, r) = (next(12), next(12), 1 + next(8));
             let n = 3 + next(6) as usize;
@@ -1550,8 +1658,8 @@ mod tests {
                     let a = i as f64 / n as f64 * std::f64::consts::TAU;
                     let radius = f64::from(r) * (0.5 + f64::from(next(3)) / 4.0);
                     (
-                        (f64::from(cx) + radius * a.cos()).round(),
-                        (f64::from(cy) + radius * a.sin()).round(),
+                        (f64::from(cx) + radius * a.cos()).round() + 0.0,
+                        (f64::from(cy) + radius * a.sin()).round() + 0.0,
                     )
                 })
                 .collect::<Vec<_>>();

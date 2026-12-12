@@ -64,10 +64,21 @@
 //! [`fetch_extract`]), writes building levels for an archive
 //! ([`write_building_levels`]) and a search index of its names
 //! ([`write_search_index`], queried with [`SearchIndex`]), inspects, cuts, diffs and patches archives
-//! ([`archive`]), and writes the MapLibre style for an archive
+//! ([`archive`]), inspects, merges and clips PBFs and finds where change files
+//! change the map ([`run_pbf_info`], [`run_pbf_merge`], [`run_pbf_clip`],
+//! [`run_changed_area`]), and writes the MapLibre style for an archive
 //! ([`maplibre_style`]) or an offline pack of it with its fonts and icons
 //! ([`write_style_pack`]), and serves archives and a pack over HTTP for a
-//! preview ([`TileServer`]).
+//! preview ([`TileServer`]). For GIS applications it writes the objects of a
+//! PBF that match tag filters as GeoPackage or GeoJSON layers
+//! ([`run_osm_layers`], with the writer in [`vector_out`]), applies the
+//! edits made to those layers back to the PBF ([`run_osm_edits`]) and counts
+//! its tags ([`run_osm_tag_census`]). It also tiles data layers without an OSM
+//! extract ([`run_compile_data_layers`]) or adds them to an archive that is
+//! already compiled ([`run_append_layers`]), writes a QGIS style or the
+//! MapLibre one to a file ([`run_style`]) and a GeoJSON grid of an
+//! archive's tile sizes ([`run_tile_size_grid`]). [`jobs`] runs each of
+//! these from a JSON request, for the C ABI and the binary's worker.
 
 /// The message a panic was raised with, for errors that report a caught
 /// panic. Shared with the binary.
@@ -80,6 +91,7 @@ pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
         .unwrap_or("no message")
 }
 
+mod append_layers;
 pub mod archive;
 mod basemap;
 mod building_levels;
@@ -88,17 +100,26 @@ mod compile_bounds;
 mod control;
 mod coordinate_groups;
 mod data_sources;
+mod data_tiles;
 mod extracts;
+pub mod features;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing;
 mod generalization;
+pub mod jobs;
 pub mod martin;
 mod memory;
 mod mlt;
 mod omt;
+mod osm_edits;
+mod osm_layers;
 mod output;
+mod pbf_tools;
 mod profiling;
+mod qml_style;
+#[cfg(feature = "raster")]
+mod raster_jobs;
 mod request;
 mod resources;
 mod resume;
@@ -106,13 +127,20 @@ mod search;
 mod serve;
 mod sources;
 pub mod stage_profile;
+mod style;
+mod style_blocks;
 mod style_pack;
 mod tile_geometry;
 mod tile_list;
+mod tile_sizes;
 mod tile_slicer;
 mod tile_stats;
 mod updates;
+pub mod vector_out;
 
+pub use append_layers::{
+    AppendDataLayer, AppendLayersReport, AppendLayersRequest, run_append_layers,
+};
 pub use basemap::{
     BasemapOutput, BasemapRequest, MANIFEST_FORMAT, MANIFEST_VERSION, SourcesPolicy,
     checkpoint_directory, compile_basemap, discard_checkpoint, pbf_bounds,
@@ -126,9 +154,10 @@ pub use compile_area::CompileArea;
 pub use compile_bounds::{ArchiveCenter, CompileBounds};
 pub use control::{CompileError, CompileProgress, CompileStage};
 pub use data_sources::{
-    CsvColumns, DataFormat, DataInput, DataLayer, DataLayerReport, DataReadReport, PropertyValue,
-    SourceFeature,
+    CsvColumns, DataFormat, DataInfo, DataInput, DataLayer, DataLayerReport, DataReadReport,
+    PropertyValue, SourceFeature,
 };
+pub use data_tiles::{CompileDataLayersReport, CompileDataLayersRequest, run_compile_data_layers};
 pub use extracts::{
     Extract, ExtractEvent, GEOFABRIK_INDEX_URL, fetch_extract, fetch_extract_from, find_extract,
     parse_index,
@@ -139,7 +168,27 @@ pub use omt::{
     SAR_LAYER, SAR_SCHEMA_VERSION, merge_cache_path,
     schema::{ExampleResult, Schema, TileSchema, shortbread},
 };
+pub use osm_edits::{
+    LOCAL_ID_BASE, OsmEditConflict, OsmEditIssue, OsmEditsReport, OsmEditsRequest, OsmObjectCounts,
+    run_osm_edits,
+};
+pub use osm_layers::{
+    OSM_EDITS_TABLES_VERSION, OsmGeometry, OsmKeyCount, OsmLayerCount, OsmLayersReport,
+    OsmLayersRequest, OsmTagCensusReport, OsmTagCensusRequest, OsmValueCount, TagFilter,
+    TagFilters, parse_tag_filter, run_osm_layers, run_osm_tag_census,
+};
 pub use output::{OutputFormat, TileCompression, TileFormat};
+pub use pbf_tools::{
+    ChangedAreaReport, ChangedAreaRequest, ChangedTilesSummary, PbfClipReport, PbfClipRequest,
+    PbfInfoReport, PbfInfoRequest, PbfMergeReport, PbfMergeRequest, PbfReferences,
+    run_changed_area, run_pbf_clip, run_pbf_info, run_pbf_merge,
+};
+#[cfg(feature = "raster")]
+pub use raster_jobs::{
+    ContourInterval, ContoursReport, ContoursRequest, DemReport, DemRequest, NumberOr,
+    RasterMosaicReport, RasterMosaicRequest, RasterSource, RasterSourceReport, VerticalDatum,
+    run_contours, run_dem, run_raster_mosaic,
+};
 pub use request::{Area, AreaPolygon, LayerName, LayerSelection, ReadScope, ZoomRange};
 pub use resources::{ResourcePlan, ShardPlan};
 pub use search::{
@@ -149,11 +198,14 @@ pub use search::{
 };
 pub use serve::{ServeRequest, ServedArchive, TileServer};
 pub use sources::{CachedInput, FetchEvent, FetchMode, SupplementalDataset, fetch_sources};
+pub use style::{StyleFormat, StyleReport, StyleRequest, StyleSchema, run_style};
 pub use style_pack::{
-    DEFAULT_GLYPHS_URL, DEFAULT_SPRITE_URL, STYLE_FONTSTACKS, StylePackEvent, StylePackReport,
-    StylePackRequest, maplibre_style, with_sar_layers, with_tile_format, write_style_pack,
+    DEFAULT_GLYPHS_URL, DEFAULT_SPRITE_URL, Relief, STYLE_FONTSTACKS, StylePackEvent,
+    StylePackReport, StylePackRequest, maplibre_style, with_relief, with_sar_layers,
+    with_tile_format, write_style_pack,
 };
 pub use tile_list::{CHANGED_TILE_BUFFER_PIXELS, TileAddress, read_tile_list};
+pub use tile_sizes::{TileSizeGridReport, TileSizeGridRequest, ZoomSizes, run_tile_size_grid};
 pub use tile_stats::{LayerStats, TILE_WARNING_BYTES, TileSize, TileStats, ZoomStats};
 pub use updates::{
     ChangedTilesReport, ChangedTilesRequest, ClipTo, DEFAULT_MAX_DIFFS, PLANET_REPLICATION,

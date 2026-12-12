@@ -3,9 +3,9 @@
 //! `fetch_sources` fetches the supplemental datasets, `fetch_extract` a
 //! Geofabrik extract by region name.
 
-use crate::archive_jobs::request;
-use crate::job::{JobError, Progress, Work};
-use osm_tile_compiler::{
+use super::request;
+use super::{JobError, Progress, Work};
+use crate::{
     ExtractEvent, FetchEvent, FetchMode, GEOFABRIK_INDEX_URL, SupplementalDataset,
     fetch_extract_from, fetch_sources,
 };
@@ -88,7 +88,7 @@ pub fn fetch_sources_work(request: Value) -> Result<Work, JobError> {
             let done = before(dataset) as f64
                 + fraction.unwrap_or(0.0) * dataset.approximate_bytes() as f64;
             reporter.report(Progress {
-                stage: Some("fetch_sources"),
+                stage: Some("fetch_sources".into()),
                 message,
                 fraction,
                 overall: Some((done / total.max(1) as f64).min(1.0)),
@@ -141,7 +141,6 @@ pub fn fetch_sources_work(request: Value) -> Result<Work, JobError> {
                     ),
                     Some(1.0),
                 ),
-                _ => {}
             },
             || reporter.is_cancelled(),
         )?;
@@ -180,7 +179,7 @@ pub fn fetch_extract_work(request: Value) -> Result<Work, JobError> {
     Ok(Box::new(move |reporter| {
         let report = |message: String, fraction: Option<f64>, overall: f64| {
             reporter.report(Progress {
-                stage: Some("fetch_extract"),
+                stage: Some("fetch_extract".into()),
                 message,
                 fraction,
                 overall: Some(overall),
@@ -220,7 +219,6 @@ pub fn fetch_extract_work(request: Value) -> Result<Work, JobError> {
                 ExtractEvent::Ready {
                     bytes, downloaded, ..
                 } => ready = (bytes, downloaded),
-                _ => {}
             },
             || reporter.is_cancelled(),
         )?;

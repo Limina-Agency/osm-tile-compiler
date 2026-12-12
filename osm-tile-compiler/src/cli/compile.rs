@@ -63,6 +63,8 @@ pub(super) struct CompileArgs {
     merge_cache: osm_tile_compiler::MergeCacheOptions,
     schema: osm_tile_compiler::TileSchema,
     data_layers: Vec<osm_tile_compiler::DataLayer>,
+    /// Write the features as GeoParquet into this directory too.
+    features: Option<PathBuf>,
 }
 
 /// What `compile` reads: a PBF, or a region's extract to download.
@@ -151,6 +153,7 @@ pub(super) fn parse_compile(args: &[OsString]) -> Result<Command, String> {
     let mut only_layers = None;
     let mut excluded_layers = None;
     let mut data_layers = Vec::new();
+    let mut features = None;
     let mut languages = None;
     let mut schema = osm_tile_compiler::TileSchema::OpenMapTiles;
     let mut changes = ChangeArgs::default();
@@ -258,6 +261,7 @@ pub(super) fn parse_compile(args: &[OsString]) -> Result<Command, String> {
             "--resume" => resume = true,
             "--building-levels" => building_levels = true,
             "--search-index" => search_index = true,
+            "--features" => features = Some(PathBuf::from(value(&mut args, &flag)?)),
             "--sar" => sar = true,
             "--omit-sources" => {
                 omit_sources.clear();
@@ -445,6 +449,7 @@ pub(super) fn parse_compile(args: &[OsString]) -> Result<Command, String> {
         merge_cache,
         schema,
         data_layers,
+        features,
     })))
 }
 
@@ -651,9 +656,17 @@ pub(super) fn compile(args: CompileArgs) -> Result<(), String> {
     }
     let mut status = Status::new();
     if !args.fetch {
+        // A configured schema reads at most the water polygons.
+        let configured = args.schema.configured();
         let missing = SupplementalDataset::ALL
             .into_iter()
             .filter(|dataset| !args.omit_sources.contains(dataset))
+            .filter(|dataset| match &configured {
+                None => true,
+                Some(schema) => {
+                    *dataset == SupplementalDataset::WaterPolygons && schema.reads_water_polygons()
+                }
+            })
             .filter(|dataset| !dataset.is_present(&args.sources))
             .map(SupplementalDataset::file_name)
             .collect::<Vec<_>>();
@@ -782,6 +795,9 @@ pub(super) fn compile(args: CompileArgs) -> Result<(), String> {
     request.schema = args.schema;
     request.resume = args.resume;
     request.data_layers = args.data_layers;
+    request.features = args
+        .features
+        .map(osm_tile_compiler::features::FeatureExport::new);
     request.memory = args.memory;
     // The plan picks the threads unless --threads did, and says where the
     // memory and disk go before anything is read.
@@ -957,6 +973,9 @@ fn report_compile(status: &mut Status, output: &osm_tile_compiler::BasemapOutput
     }
     if let Some((path, report)) = &output.search_index {
         search::report_index(status, path, report);
+    }
+    if let Some(features) = &result.features {
+        super::features::report_export(status, features);
     }
 }
 

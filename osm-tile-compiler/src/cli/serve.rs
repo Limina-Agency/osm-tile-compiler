@@ -13,6 +13,7 @@ pub(super) struct ServeArgs {
     style_pack: Option<PathBuf>,
     host: String,
     port: u16,
+    mlt_as_mvt: bool,
 }
 
 pub(super) fn parse(args: &[OsString]) -> Result<Command, String> {
@@ -21,6 +22,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<Command, String> {
         style_pack: None,
         host: "127.0.0.1".into(),
         port: 8080,
+        mlt_as_mvt: false,
     };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -33,6 +35,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<Command, String> {
             "--style-pack" => serve.style_pack = Some(PathBuf::from(value(&mut args, &flag)?)),
             "--host" => serve.host = value(&mut args, &flag)?.to_string_lossy().into_owned(),
             "--port" => serve.port = number(value(&mut args, &flag)?, &flag)?,
+            "--mlt-as-mvt" => serve.mlt_as_mvt = true,
             _ => return Err(format!("unknown serve option '{flag}'")),
         }
     }
@@ -51,6 +54,7 @@ pub(super) fn run(args: ServeArgs) -> Result<(), String> {
     };
     let mut request = ServeRequest::new(args.archives, address);
     request.style_pack = args.style_pack;
+    request.mlt_as_mvt = args.mlt_as_mvt;
     let server = TileServer::bind(&request).map_err(|e| e.to_string())?;
     let local = server.local_addr();
     let shown = if local.ip().is_unspecified() {
@@ -62,11 +66,13 @@ pub(super) fn run(args: ServeArgs) -> Result<(), String> {
         let name = &archive.name;
         eprintln!(
             "Serving {} ({}, zooms {}-{}): style http://{shown}/styles/{name}.json, \
-             map http://{shown}/maps/{name}",
+             map http://{shown}/maps/{name}, \
+             tiles http://{shown}/tiles/{name}/{{z}}/{{x}}/{{y}}.{}",
             archive.path.display(),
             archive.format,
             archive.min_zoom,
             archive.max_zoom,
+            archive.extension,
         );
     }
     match &request.style_pack {

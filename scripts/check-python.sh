@@ -5,7 +5,9 @@
 #   scripts/check-python.sh [PYTHON]
 #
 # PYTHON is the interpreter to build and test with [default: python3]; it
-# must be 3.10 or later. The wheel is left in target/wheels. CI runs this in
+# must be 3.10 or later. With OTC_TEST_GIS=1, GeoPandas, PyArrow, Shapely,
+# Polars and DuckDB are installed too, so the Arrow interop tests run instead
+# of being skipped. The wheel is left in target/wheels. CI runs this in
 # its `python` job; scripts/check.sh does not, as it is a release build of
 # the whole library.
 set -euo pipefail
@@ -23,6 +25,10 @@ else
   bin=$venv/bin
 fi
 "$bin/python" -m pip install --quiet --disable-pip-version-check "maturin>=1.9,<2" "pytest>=8"
+if [[ ${OTC_TEST_GIS:-} == 1 ]]; then
+  "$bin/python" -m pip install --quiet --disable-pip-version-check \
+    geopandas pyarrow shapely polars duckdb
+fi
 
 # maturin finds the virtualenv's interpreter through VIRTUAL_ENV.
 (cd osm-tile-compiler-python && VIRTUAL_ENV="$PWD/../$venv" "../$bin/maturin" build \

@@ -44,16 +44,18 @@ jobs:
 
   # The Python bindings: the abi3 wheel built with maturin and the Python
   # tests run against it, on the oldest Python it supports and, on Linux, a
-  # current one too. The wheels are kept as artifacts; nothing is published.
-  # The Linux wheel is tagged for the runner's glibc; a wheel for PyPI would
-  # need a manylinux container build.
+  # current one too, with the GIS libraries the Arrow tests use. The wheels
+  # are kept as artifacts; nothing is published. The Linux wheel is tagged
+  # for the runner's glibc; the release workflow builds the manylinux wheels
+  # PyPI takes.
   python:
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: ubuntu-24.04, python: "3.10", wheel: linux-x86_64 }
-          - { os: ubuntu-24.04, python: "3.13" }
+          # With GeoPandas, PyArrow, Polars and DuckDB, for the Arrow tests.
+          - { os: ubuntu-24.04, python: "3.13", gis: "1" }
           - { os: macos-15, python: "3.10", wheel: macos-arm64 }
           - { os: windows-2025, python: "3.10", wheel: windows-x86_64 }
     runs-on: ${{ matrix.os }}
@@ -71,6 +73,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: scripts/check-python.sh "${{ steps.python.outputs.python-path }}"
+        env:
+          OTC_TEST_GIS: ${{ matrix.gis }}
       - if: matrix.wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -90,7 +94,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -117,7 +121,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: EmbarkStudios/cargo-deny-action@17aeb3c839e42274e2b8adf721c8c65edfdc74dd # v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check
 

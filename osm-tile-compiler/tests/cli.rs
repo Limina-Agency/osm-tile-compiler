@@ -2,7 +2,8 @@
 //! handling, a real `compile` of `fixtures/monaco.osm.pbf` against synthetic
 //! supplemental inputs, the `style` it is drawn with, a delta between two
 //! compiles, an area cut out of a compile, locally and over HTTP range
-//! requests, and the desktop worker protocol's argument errors.
+//! requests, and the desktop worker protocol: its argument errors, and the
+//! job envelopes it runs.
 
 mod common;
 
@@ -700,7 +701,7 @@ async fn compiles_monaco_into_a_valid_archive() {
         .map(|layer| layer["id"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(ids, ["place", "sar"]);
-    assert_eq!(metadata["sar_schema"], 1);
+    assert_eq!(metadata["sar_schema"], 2);
     let style: serde_json::Value =
         serde_json::from_slice(&run(["style", "sar.pmtiles", "--sar"]).stdout).unwrap();
     let sar_layers = style["layers"]
@@ -1457,6 +1458,177 @@ fn style_points_at_the_archive() {
 }
 
 #[test]
+fn style_writes_a_qgis_style_with_format_qml() {
+    let temp = tempfile::tempdir().unwrap();
+    // A remote archive: OpenMapTiles unless told, the sar layer on request.
+    let output = run([
+        "style",
+        "https://example.com/region.pmtiles",
+        "--format",
+        "qml",
+        "--sar",
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let qml = text(&output.stdout);
+    assert!(qml.starts_with("<!DOCTYPE qgis"), "{qml}");
+    assert!(qml.contains("<renderer type=\"basic\">"));
+    assert!(qml.contains("layer=\"transportation\""));
+    assert!(qml.contains("layer=\"sar\""));
+
+    // A local archive's metadata names its schema and its layers.
+    let archive = temp.path().join("shortbread.mbtiles");
+    let db = rusqlite::Connection::open(&archive).unwrap();
+    db.execute_batch(
+        "CREATE TABLE metadata (name TEXT, value TEXT);
+         CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER,
+                             tile_data BLOB);
+         INSERT INTO metadata VALUES ('format', 'pbf'), ('json',
+           '{\"vector_layers\": [{\"id\": \"water_polygons\"}, {\"id\": \"streets\"}]}');",
+    )
+    .unwrap();
+    drop(db);
+    let style = temp.path().join("style.qml");
+    let output = run([
+        "style".as_ref(),
+        archive.as_os_str(),
+        "--format".as_ref(),
+        "qml".as_ref(),
+        "--output".as_ref(),
+        style.as_os_str(),
+        "--json".as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["format"], "qml");
+    assert_eq!(report["schema"], "shortbread");
+    assert_eq!(report["sar"], false);
+    let written = std::fs::read_to_string(&style).unwrap();
+    assert_eq!(report["bytes"], written.len());
+    assert!(written.contains("layer=\"streets\""));
+    assert!(!written.contains("layer=\"transportation\""));
+
+    for (args, expected) in [
+        (&["--format", "svg"][..], "--format must be maplibre or qml"),
+        (&["--schema", "shortbread"], "OpenMapTiles"),
+        (
+            &["--format", "qml", "--offline", "pack"],
+            "does not go with --offline",
+        ),
+    ] {
+        let output = run(["style", "a.pmtiles"].iter().chain(args));
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            text(&output.stderr).contains(expected),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn style_draws_the_style_blocks_of_a_schema_and_a_layer_styles_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let schema = temp.path().join("field.yml");
+    std::fs::write(
+        &schema,
+        "sources: {osm: {type: osm}, team: {type: geojson, local_path: team.geojson}}\n\
+         layers:\n- id: segments\n  features: [{source: team}]\n  \
+         style: {fill: {color: '#ff000040'}, label: {text: '{name}'}}\n",
+    )
+    .unwrap();
+    let styles = temp.path().join("styles.yml");
+    std::fs::write(
+        &styles,
+        "layers: [{id: teams, style: {circle: {color: '#0000ff', radius: 5}}}]\n",
+    )
+    .unwrap();
+    let output = run([
+        "style".as_ref(),
+        "https://example.com/field.pmtiles".as_ref(),
+        "--schema-file".as_ref(),
+        schema.as_os_str(),
+        "--layer-styles".as_ref(),
+        styles.as_os_str(),
+        "--layer-styles-archive".as_ref(),
+        "https://example.com/overlay.pmtiles".as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let style: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ids = style["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        [
+            "segments-0-fill",
+            "segments-0-label",
+            "styles-teams-0-circle"
+        ]
+    );
+    assert_eq!(
+        style["sources"]["layer-styles"]["url"],
+        "pmtiles://https://example.com/overlay.pmtiles"
+    );
+
+    let qml = temp.path().join("field.qml");
+    let output = run([
+        "style".as_ref(),
+        "field.pmtiles".as_ref(),
+        "--format".as_ref(),
+        "qml".as_ref(),
+        "--schema-file".as_ref(),
+        schema.as_os_str(),
+        "--output".as_ref(),
+        qml.as_os_str(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("style blocks only"));
+    assert!(
+        std::fs::read_to_string(&qml)
+            .unwrap()
+            .contains("layer=\"segments\"")
+    );
+
+    std::fs::write(
+        &styles,
+        "layers: [{id: teams, style: {circle: {colour: red}}}]\n",
+    )
+    .unwrap();
+    for (args, expected) in [
+        (
+            vec!["--layer-styles".as_ref(), styles.as_os_str()],
+            "layers[0].style.circle: unknown key 'colour'",
+        ),
+        (
+            vec!["--layer-styles-archive".as_ref(), "o.pmtiles".as_ref()],
+            "--layer-styles-archive needs --layer-styles",
+        ),
+        (
+            vec![
+                "--schema-file".as_ref(),
+                schema.as_os_str(),
+                "--offline".as_ref(),
+                "pack".as_ref(),
+            ],
+            "--schema-file does not go with --offline",
+        ),
+    ] {
+        let output = run([OsStr::new("style"), "a.pmtiles".as_ref()]
+            .into_iter()
+            .chain(args.iter().copied()));
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            text(&output.stderr).contains(expected),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn worker_mode_still_reports_bad_arguments_as_error_events() {
     let usage = serde_json::json!({
         "protocolVersion": 1,
@@ -1582,6 +1754,288 @@ fn compile_request_runs_a_worker_request() {
         text(&output.stderr).contains("Invalid compiler request"),
         "{output:?}"
     );
+}
+
+/// Runs the worker on a request file holding `request`, and returns its exit
+/// status and its stdout's events.
+fn run_worker(dir: &Path, request: &serde_json::Value) -> (Option<i32>, Vec<serde_json::Value>) {
+    let path = dir.join("worker-request.json");
+    std::fs::write(&path, request.to_string()).unwrap();
+    let output = run::<[&OsStr; 2], _>(["--request".as_ref(), path.as_os_str()]);
+    let events = text(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (output.status.code(), events)
+}
+
+/// The worker takes the C ABI's envelope for every job kind: progress
+/// events with stage ids, then one result event, or one error event.
+#[test]
+fn the_worker_runs_envelopes_of_every_kind() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = temp.path().join("monaco.pmtiles");
+    let (status, events) = run_worker(
+        temp.path(),
+        &serde_json::json!({
+            "abiVersion": 1,
+            "kind": "compile_basemap",
+            "request": {
+                "inputPbf": monaco_pbf(),
+                "output": archive,
+                "sources": temp.path().join("sources"),
+                "tempDir": temp.path().join("temp"),
+                "omitSources": ["water_polygons", "natural_earth", "lake_centerlines"],
+                "threads": 2,
+                "zoom": { "max": 10 },
+            },
+        }),
+    );
+    assert_eq!(status, Some(0), "{events:?}");
+    let (last, progress) = events.split_last().unwrap();
+    assert!(!progress.is_empty(), "{events:?}");
+    for event in progress {
+        assert_eq!(event["protocolVersion"], 1, "{event}");
+        assert_eq!(event["event"], "progress", "{event}");
+        assert_eq!(event["kind"], "compile_basemap", "{event}");
+        assert!(event["message"].is_string(), "{event}");
+    }
+    assert!(
+        progress.iter().any(|event| event["stage"] == "read_osm"),
+        "{events:?}"
+    );
+    assert_eq!(last["protocolVersion"], 1);
+    assert_eq!(last["event"], "result", "{last}");
+    assert_eq!(last["kind"], "compile_basemap");
+    assert_eq!(last["result"]["format"], "basemap-manifest");
+    assert_eq!(last["result"]["archive"], serde_json::json!(archive));
+    assert!(last["result"]["result"]["tiles"].as_u64().unwrap() > 0);
+    assert!(archive.is_file());
+
+    // inspect, on the archive it wrote: the report `inspect --json` prints.
+    let (status, events) = run_worker(
+        temp.path(),
+        &serde_json::json!({
+            "abiVersion": 1, "kind": "inspect", "request": { "archive": archive },
+        }),
+    );
+    assert_eq!(status, Some(0), "{events:?}");
+    let last = events.last().unwrap();
+    assert_eq!(last["event"], "result", "{last}");
+    assert_eq!(last["kind"], "inspect");
+    assert_eq!(last["result"]["problem_count"], 0, "{last}");
+    assert_eq!(
+        last["result"]["zooms"],
+        serde_json::json!([0, 10]),
+        "{last}"
+    );
+    let inspected = run(["inspect".as_ref(), archive.as_os_str(), "--json".as_ref()]);
+    let printed: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert_eq!(last["result"], printed);
+
+    // capabilities, as `capabilities --json` prints them.
+    let (status, events) = run_worker(
+        temp.path(),
+        &serde_json::json!({ "abiVersion": 1, "kind": "capabilities" }),
+    );
+    assert_eq!(status, Some(0), "{events:?}");
+    let printed = run(["capabilities", "--json"]);
+    assert!(printed.status.success());
+    let capabilities: serde_json::Value = serde_json::from_slice(&printed.stdout).unwrap();
+    let lines = text(&run(["capabilities"]).stdout);
+    assert!(lines.contains("Job kinds: compile_basemap, "), "{lines}");
+    assert_eq!(
+        events,
+        [serde_json::json!({
+            "protocolVersion": 1, "event": "result", "kind": "capabilities", "result": capabilities,
+        })]
+    );
+
+    // Envelopes and requests that cannot run: one error event, before any
+    // work, naming the kind when it is one the worker knows.
+    let null = serde_json::Value::Null;
+    for (request, kind, error_kind, expected) in [
+        (
+            serde_json::json!({ "abiVersion": 2, "kind": "inspect", "request": {} }),
+            serde_json::json!("inspect"),
+            "invalid_request",
+            "C ABI version 2",
+        ),
+        (
+            serde_json::json!({ "abiVersion": 1, "kind": "nope" }),
+            null.clone(),
+            "invalid_request",
+            "Unknown request kind 'nope'",
+        ),
+        (
+            serde_json::json!({ "abiVersion": 1, "kind": "inspect", "extra": 1 }),
+            serde_json::json!("inspect"),
+            "invalid_request",
+            "unknown field `extra`",
+        ),
+        (
+            serde_json::json!({ "abiVersion": 1, "request": {} }),
+            null.clone(),
+            "invalid_request",
+            "missing field `kind`",
+        ),
+        (
+            serde_json::json!({
+                "abiVersion": 1, "kind": "extract",
+                "request": { "source": archive, "output": archive },
+            }),
+            serde_json::json!("extract"),
+            "invalid_request",
+            "refusing to replace",
+        ),
+        (
+            serde_json::json!({
+                "abiVersion": 1, "kind": "verify",
+                "request": { "archive": temp.path().join("missing.pmtiles") },
+            }),
+            serde_json::json!("verify"),
+            "failed",
+            "missing.pmtiles",
+        ),
+    ] {
+        let (status, events) = run_worker(temp.path(), &request);
+        assert_eq!(status, Some(1), "{request}: {events:?}");
+        let (last, before) = events.split_last().unwrap();
+        assert_eq!(last["protocolVersion"], 1, "{last}");
+        assert_eq!(last["event"], "error", "{last}");
+        assert_eq!(last["kind"], kind, "{last}");
+        assert!(last["stage"].is_null(), "{last}");
+        assert_eq!(last["errorKind"], error_kind, "{last}");
+        let message = last["message"].as_str().unwrap();
+        assert!(message.contains(expected), "{request}: {message}");
+        // Refused requests do no work, so report no progress.
+        if error_kind == "invalid_request" {
+            assert!(before.is_empty(), "{events:?}");
+        }
+    }
+    let left: std::collections::BTreeSet<_> = std::fs::read_dir(temp.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        left,
+        ["monaco.pmtiles", "worker-request.json"]
+            .map(String::from)
+            .into()
+    );
+}
+
+/// Closing stdin under `--parent-stdin` cancels any job: here a
+/// `fetch_extract` download from a server that never finishes sending. The
+/// worker ends with a `cancelled` error event and status 130, and leaves no
+/// partial download.
+#[test]
+fn closing_stdin_cancels_a_job() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::process::Stdio;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let index =
+        std::fs::read_to_string(monaco_pbf().with_file_name("geofabrik-index-v1-nogeom.json"))
+            .unwrap()
+            .replace("https://download.geofabrik.de", &base);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let index = index.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                let _ = reader.read_line(&mut request_line);
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                if request_line.contains("/index-v1-nogeom.json") {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{index}",
+                        index.len()
+                    );
+                    return;
+                }
+                // The extract: a gigabyte promised, 16 KiB every 20 ms.
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 1000000000\r\nConnection: close\r\n\r\n"
+                );
+                let chunk = vec![0_u8; 16 * 1024];
+                while stream.write_all(&chunk).is_ok() {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let downloads = temp.path().join("downloads");
+    let request = temp.path().join("request.json");
+    std::fs::write(
+        &request,
+        serde_json::json!({
+            "abiVersion": 1,
+            "kind": "fetch_extract",
+            "request": {
+                "directory": downloads,
+                "area": "monaco",
+                "indexUrl": format!("{base}/index-v1-nogeom.json"),
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_osm-tile-compiler"));
+    command
+        .args([
+            "--parent-stdin".as_ref(),
+            "--request".as_ref(),
+            request.as_os_str(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    for proxy in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
+        command.env_remove(proxy).env_remove(proxy.to_lowercase());
+    }
+    let mut child = command.spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut seen = Vec::new();
+    // Under way once some of the extract has arrived.
+    loop {
+        let mut line = String::new();
+        assert!(stdout.read_line(&mut line).unwrap() > 0, "{seen:?}");
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+        seen.push(event.clone());
+        assert_eq!(event["event"], "progress", "{seen:?}");
+        if event["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("Downloaded"))
+        {
+            break;
+        }
+    }
+    drop(stdin);
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut rest).unwrap();
+    let status = child.wait().unwrap();
+    let last: serde_json::Value = serde_json::from_str(rest.lines().last().unwrap()).unwrap();
+    assert_eq!(status.code(), Some(130), "{rest}");
+    assert_eq!(last["event"], "error", "{last}");
+    assert_eq!(last["errorKind"], "cancelled", "{last}");
+    assert_eq!(last["kind"], "fetch_extract", "{last}");
+    let left: Vec<_> = std::fs::read_dir(&downloads)
+        .map(|entries| entries.map(|entry| entry.unwrap().file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "left behind: {left:?}");
 }
 
 /// Ctrl-C during a compile stops it with status 130 and leaves nothing
@@ -1725,4 +2179,137 @@ fn a_merge_cache_reuses_unchanged_tiles_and_changes_nothing() {
         "{output:?}"
     );
     assert!(!wrong.exists());
+}
+
+#[cfg(feature = "geoparquet")]
+#[test]
+fn compile_and_features_write_geoparquet() {
+    let temp = tempfile::tempdir().unwrap();
+    let sources = temp.path().join("sources");
+    synthetic_sources(&sources);
+    let archive = temp.path().join("monaco.pmtiles");
+    let features = temp.path().join("features");
+    let output = run([
+        "compile".as_ref(),
+        monaco_pbf().as_os_str(),
+        "--output".as_ref(),
+        archive.as_os_str(),
+        "--sources".as_ref(),
+        sources.as_os_str(),
+        "--layers".as_ref(),
+        "poi,water".as_ref(),
+        "--features".as_ref(),
+        features.as_os_str(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(features.join("poi.parquet").is_file());
+    assert!(features.join("water.parquet").is_file());
+
+    let tiles = temp.path().join("tiles");
+    let output = run([
+        "features".as_ref(),
+        archive.as_os_str(),
+        "--output".as_ref(),
+        tiles.as_os_str(),
+        "--zoom".as_ref(),
+        "12".as_ref(),
+        "--layers".as_ref(),
+        "poi".as_ref(),
+        "--json".as_ref(),
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["layers"][0]["layer"], "poi");
+    assert!(report["features"].as_u64().unwrap() > 0);
+    assert!(tiles.join("poi.parquet").is_file());
+    // An existing directory is refused.
+    let again = run([
+        "features".as_ref(),
+        archive.as_os_str(),
+        "--output".as_ref(),
+        tiles.as_os_str(),
+    ]);
+    assert_eq!(again.status.code(), Some(1), "{}", text(&again.stderr));
+    assert!(text(&again.stderr).contains("refusing to replace"));
+}
+
+#[test]
+fn append_layers_adds_to_an_archive_and_refuses_taken_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    std::fs::write(
+        path("area.geojson"),
+        r#"{"type": "Feature", "properties": {"name": "Area"}, "geometry": {"type": "Polygon",
+          "coordinates": [[[7.40, 43.72], [7.44, 43.72], [7.44, 43.76], [7.40, 43.76], [7.40, 43.72]]]}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        path("points.csv"),
+        "lon,lat,status\n7.42,43.73,blocked\n7.43,43.74,open\n",
+    )
+    .unwrap();
+    let base = run([
+        "data-tiles".as_ref(),
+        "--data".as_ref(),
+        format!("area={}", path("area.geojson").display()).as_ref(),
+        "--output".as_ref(),
+        path("base.pmtiles").as_os_str(),
+        "--min-zoom".as_ref(),
+        "10".as_ref(),
+        "--max-zoom".as_ref(),
+        "13".as_ref(),
+    ]);
+    assert!(base.status.success(), "{}", text(&base.stderr));
+    let points = format!("points={},zoom=12-13", path("points.csv").display());
+    let appended = run([
+        "append-layers".as_ref(),
+        path("base.pmtiles").as_os_str(),
+        "--data".as_ref(),
+        points.as_ref(),
+        "--output".as_ref(),
+        path("out.pmtiles").as_os_str(),
+        "--json".as_ref(),
+    ]);
+    assert!(appended.status.success(), "{}", text(&appended.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&appended.stdout).unwrap();
+    assert_eq!(report["layers"], serde_json::json!(["points"]));
+    assert_eq!(report["minZoom"], 10);
+    assert_eq!(report["maxZoom"], 13);
+    assert_eq!(report["dataLayers"][0]["features"], 2);
+    assert!(report["tilesChanged"].as_u64().unwrap() > 0);
+    assert!(report["tilesCopied"].as_u64().unwrap() > 0);
+    let verified = run(["verify".as_ref(), path("out.pmtiles").as_os_str()]);
+    assert!(verified.status.success(), "{}", text(&verified.stdout));
+
+    // The name is taken now: refused, unless merged.
+    let again = |data: &str, output: &str| {
+        run([
+            "append-layers".as_ref(),
+            path("out.pmtiles").as_os_str(),
+            "--data".as_ref(),
+            data.as_ref(),
+            "--output".as_ref(),
+            path(output).as_os_str(),
+        ])
+    };
+    let refused = again(&points, "refused.pmtiles");
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        text(&refused.stderr).contains("merge"),
+        "{}",
+        text(&refused.stderr)
+    );
+    assert!(!path("refused.pmtiles").exists());
+    let merged = again(&format!("{points},merge=true"), "merged.pmtiles");
+    assert!(merged.status.success(), "{}", text(&merged.stderr));
+    assert!(
+        text(&merged.stdout).contains("changed"),
+        "{}",
+        text(&merged.stdout)
+    );
+    // Not over the archive itself, and not without --output.
+    let same = again(&points, "out.pmtiles");
+    assert_eq!(same.status.code(), Some(1));
+    let usage = run(["append-layers".as_ref(), path("out.pmtiles").as_os_str()]);
+    assert_eq!(usage.status.code(), Some(2));
 }

@@ -70,6 +70,8 @@ struct Output {
     metadata: MetadataSummary,
     sources: u64,
     features: u64,
+    /// The features the worker spilled for a feature export.
+    spilled: Option<crate::features::Spilled>,
 }
 /// A worker failure with the ordinal of the source that caused it.
 type Failure = (u64, String);
@@ -79,6 +81,8 @@ type Failure = (u64, String);
 pub(super) struct Totals {
     pub sources: u64,
     pub features: u64,
+    /// Every worker's spilled features, for a feature export.
+    pub spills: Vec<crate::features::Spilled>,
 }
 
 /// State shared by the producer and the workers.
@@ -120,6 +124,7 @@ pub(super) struct Pipeline<P: Profile> {
 }
 
 impl<P: Profile> Pipeline<P> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: &Store,
         threads: usize,
@@ -128,6 +133,7 @@ impl<P: Profile> Pipeline<P> {
         zooms: (u8, u8),
         selection: Arc<dyn FeatureFilter>,
         cancelled: Arc<AtomicBool>,
+        export: Option<PathBuf>,
     ) -> Result<Self, String> {
         Self::with_budget(
             store,
@@ -137,9 +143,13 @@ impl<P: Profile> Pipeline<P> {
             zooms,
             selection,
             cancelled,
+            export,
         )
     }
 
+    /// With `export`, every feature rendered is also spilled into that
+    /// directory for a feature export (`crate::features`).
+    #[allow(clippy::too_many_arguments)]
     fn with_budget(
         store: &Store,
         threads: usize,
@@ -148,6 +158,7 @@ impl<P: Profile> Pipeline<P> {
         (min_zoom, max_zoom): (u8, u8),
         selection: Arc<dyn FeatureFilter>,
         cancelled: Arc<AtomicBool>,
+        export: Option<PathBuf>,
     ) -> Result<Self, String> {
         let region = region.into();
         let (sender, receiver) = bounded(threads * QUEUE_BATCHES_PER_WORKER);
@@ -168,6 +179,9 @@ impl<P: Profile> Pipeline<P> {
             let shared = pipeline.shared.clone();
             let region = region.clone();
             let selection = selection.clone();
+            let spill = export
+                .clone()
+                .map(|directory| crate::features::Spill::new(directory, worker));
             let handle = std::thread::Builder::new()
                 .name(format!("omt-render-{worker}"))
                 .spawn(move || {
@@ -177,7 +191,7 @@ impl<P: Profile> Pipeline<P> {
                         max_zoom,
                         selection: &*selection,
                     };
-                    work(&receiver, sorter, &shared, target)
+                    work(&receiver, sorter, &shared, target, spill)
                 })
                 .map_err(|e| format!("Start render worker: {e}"))?;
             pipeline.workers.push(handle);
@@ -302,12 +316,14 @@ impl<P: Profile> Pipeline<P> {
         let mut totals = Totals {
             sources: 0,
             features: 0,
+            spills: Vec::new(),
         };
         for output in outputs {
             store.add_runs(output.runs);
             metadata.merge(output.metadata);
             totals.sources += output.sources;
             totals.features += output.features;
+            totals.spills.extend(output.spilled);
         }
         metadata.apply(store);
         Ok(totals)
@@ -394,6 +410,8 @@ struct Worker<'a, P: Profile> {
     stopped: bool,
     /// The encoded attributes of the records being rendered.
     attrs_scratch: super::record_codec::AttrParts,
+    /// Where features go for a feature export, if one was asked for.
+    spill: Option<crate::features::Spill>,
 }
 
 impl<P: Profile> Worker<'_, P> {
@@ -464,6 +482,9 @@ impl<P: Profile> Worker<'_, P> {
         if !self.target.selection.keep(&mut feature) {
             return Ok(());
         }
+        if let Some(spill) = &mut self.spill {
+            export(spill, seq, &feature, &self.target)?;
+        }
         #[cfg(feature = "benchmark-profiling")]
         super::render_dump::dump::record(
             &feature,
@@ -473,18 +494,22 @@ impl<P: Profile> Worker<'_, P> {
         );
         let mut index = 0u32;
         // The records of one zoom share everything but their tile and
-        // geometry (`emit_records`), so their attributes are encoded once,
-        // and the layer summary, which only keeps the earliest sequence
-        // number of what it sees, needs only the first of them.
-        let mut attrs_zoom = None;
+        // geometry (`emit_records`), and those of one attribute version
+        // share their attributes, so these are encoded once per version.
+        // The layer summary only keeps the earliest sequence number of what
+        // it sees, so it needs the first record of each zoom for the layer's
+        // zooms, and the attributes only of the first of each version: later
+        // records of the version carry the same fields with later sequences.
+        let mut attrs_version = None;
         let mut observed_zoom = None;
+        let mut observed_version = None;
         let attrs = &mut self.attrs_scratch;
         render::emit_records(
             feature,
             self.target.region,
             self.target.min_zoom,
             self.target.max_zoom,
-            &mut |record| {
+            &mut |record, version| {
                 let seq = Seq {
                     record: index,
                     ..seq
@@ -497,13 +522,18 @@ impl<P: Profile> Worker<'_, P> {
                 if observed_zoom != Some(record.zoom)
                     && !matches!(&record.geometry, TileGeometry::Line { paths, .. } if paths.is_empty())
                 {
-                    self.metadata.observe(record, seq);
+                    if observed_version == Some(version) {
+                        self.metadata.observe_zoom(record);
+                    } else {
+                        self.metadata.observe(record, seq);
+                        observed_version = Some(version);
+                    }
                     observed_zoom = Some(record.zoom);
                 }
-                if attrs_zoom != Some(record.zoom) {
+                if attrs_version != Some(version) {
                     attrs.clear();
                     super::record_codec::encode_split_attrs(&record.attrs, attrs);
-                    attrs_zoom = Some(record.zoom);
+                    attrs_version = Some(version);
                 }
                 self.sorter.add_record(record, seq, attrs)
             },
@@ -511,11 +541,51 @@ impl<P: Profile> Worker<'_, P> {
     }
 }
 
+/// Spills `feature` for a feature export, as the compile writes it: within
+/// its zooms and bounds, with its attributes (the profile's internal ones,
+/// named `__...`, left out).
+fn export(
+    spill: &mut crate::features::Spill,
+    seq: Seq,
+    feature: &Feature,
+    target: &Target,
+) -> Result<(), String> {
+    use geo::BoundingRect;
+    if feature.min_zoom > target.max_zoom || feature.max_zoom < target.min_zoom {
+        return Ok(());
+    }
+    let Some(rect) = feature.geometry.bounding_rect() else {
+        return Ok(());
+    };
+    let (min, max) = (rect.min(), rect.max());
+    if !target.region.bounds.meets(min.x, min.y, max.x, max.y) {
+        return Ok(());
+    }
+    let properties = feature
+        .attrs
+        .iter()
+        .filter(|(key, _)| !key.starts_with("__"))
+        .filter_map(|(key, value)| Some((key.as_str(), crate::features::property(value)?)))
+        .collect();
+    spill.add(
+        (seq.source, seq.feature),
+        crate::features::ExportFeature {
+            layer: &feature.layer,
+            id: Some(feature.id).filter(|&id| id != 0),
+            min_zoom: feature.min_zoom.max(target.min_zoom),
+            max_zoom: feature.max_zoom.min(target.max_zoom),
+            geometry: &feature.geometry,
+            properties,
+        },
+    )
+}
+
 fn work<P: Profile>(
     receiver: &Receiver<Work<P>>,
     sorter: Sorter,
     shared: &Shared<P>,
     target: Target,
+    spill: Option<crate::features::Spill>,
 ) -> Result<Output, Failure> {
     let mut worker = Worker {
         sorter,
@@ -527,6 +597,7 @@ fn work<P: Profile>(
         feature_count: 0,
         stopped: false,
         attrs_scratch: Default::default(),
+        spill,
     };
     let mut busy = crate::profiling::Accumulator::new("omt_render_worker_busy");
     while let Ok(work) = receiver.recv() {
@@ -557,8 +628,16 @@ fn work<P: Profile>(
         metadata,
         sources,
         feature_count,
+        spill,
         ..
     } = worker;
+    let spilled = spill
+        .map(|spill| spill.finish())
+        .transpose()
+        .map_err(|error| {
+            shared.failed.store(true, Ordering::Relaxed);
+            (u64::MAX, error)
+        })?;
     sorter
         .finish()
         .map(|runs| Output {
@@ -566,6 +645,7 @@ fn work<P: Profile>(
             metadata,
             sources,
             features: feature_count,
+            spilled,
         })
         .map_err(|error| {
             shared.failed.store(true, Ordering::Relaxed);
@@ -654,6 +734,7 @@ mod tests {
                 (2, 4),
                 Arc::new(Selection::default()),
                 Default::default(),
+                None,
             )
             .unwrap();
             for (ordinal, feature) in features.iter().cloned().enumerate() {
@@ -708,6 +789,7 @@ mod tests {
                 (2, 4),
                 Arc::new(Selection::default()),
                 Default::default(),
+                None,
             )
             .unwrap();
             for ordinal in 0..180 {
@@ -756,6 +838,7 @@ mod tests {
                     warnings: vec![],
                     osm_data: Default::default(),
                     data_layers: vec![],
+                    features: None,
                 })
                 .unwrap();
             store.interrupt_merge_pass(groups_done);
@@ -786,6 +869,7 @@ mod tests {
             (2, 4),
             Arc::new(Selection::default()),
             Default::default(),
+            None,
         )
         .unwrap();
         let mut error = None;
@@ -829,6 +913,7 @@ mod tests {
             (2, 4),
             Arc::new(Selection::default()),
             Default::default(),
+            None,
         )
         .unwrap();
         for ordinal in 0..50 {
@@ -865,6 +950,7 @@ mod tests {
             (2, 4),
             Arc::new(Selection::default()),
             Default::default(),
+            None,
         )
         .unwrap();
         let (layer, geometry) = &shapes()[0];

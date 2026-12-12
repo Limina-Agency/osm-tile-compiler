@@ -396,16 +396,37 @@ fn describe(path: &Path, report: &ArchiveReport) -> String {
                 .join(", ")
         })
         .unwrap_or_default();
-    let _ = writeln!(
-        text,
-        "Metadata: {} ({}); layers: {layers}",
-        metadata["name"].as_str().unwrap_or("no name"),
-        metadata["version"].as_str().unwrap_or("no version"),
-    );
+    let raster = matches!(report.tile_type.as_str(), "png" | "webp" | "jpeg" | "avif");
+    if raster {
+        let mut line = format!(
+            "Metadata: {}; raster",
+            metadata["name"].as_str().unwrap_or("no name")
+        );
+        if let Some(encoding) = metadata["encoding"].as_str() {
+            let _ = write!(line, ", {encoding} heights");
+        }
+        if let Some(size) = metadata["tileSize"].as_u64() {
+            let _ = write!(line, ", {size} px tiles");
+        }
+        let _ = writeln!(text, "{line}");
+    } else {
+        let _ = writeln!(
+            text,
+            "Metadata: {} ({}); layers: {layers}",
+            metadata["name"].as_str().unwrap_or("no name"),
+            metadata["version"].as_str().unwrap_or("no version"),
+        );
+    }
     if let Some(generator) = metadata["generator"].as_str() {
         let _ = writeln!(text, "Generator: {generator}");
     }
+    // Raster archives, and contour lines made from rasters, hold no OSM data.
+    let from_rasters = raster
+        || metadata["generator"]
+            .as_str()
+            .is_some_and(|g| g.starts_with("osm-raster"));
     match metadata["osm_data_timestamp"].as_str() {
+        _ if from_rasters => {}
         Some(time) => {
             let mut line = format!("OSM data as of {time}");
             if let Some(sequence) = metadata["osm_replication_sequence"].as_i64() {
@@ -450,12 +471,11 @@ fn describe(path: &Path, report: &ArchiveReport) -> String {
             .map(|(name, bytes)| format!("{name} {}", kib(*bytes)))
             .collect::<Vec<_>>()
             .join(", ");
-        let _ = writeln!(
-            text,
-            "  {:<16} {:>12}  ({layers})",
-            tile.tile,
-            kib(tile.bytes)
-        );
+        let mut line = format!("  {:<16} {:>12}", tile.tile, kib(tile.bytes));
+        if !layers.is_empty() {
+            let _ = write!(line, "  ({layers})");
+        }
+        let _ = writeln!(text, "{line}");
     }
     if report.problem_count == 0 {
         let _ = writeln!(text, "\nNo problems found.");

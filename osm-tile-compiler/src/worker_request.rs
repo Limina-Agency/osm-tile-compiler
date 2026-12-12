@@ -1,6 +1,7 @@
 //! The compile request of the worker protocol (`--request <request.json>`),
 //! which `compile --request` also reads. `docs/formats.md` says when its
-//! fields change.
+//! fields change. The worker also takes a jobs envelope
+//! (`osm_tile_compiler::jobs`), told apart by its `abiVersion`.
 use osm_tile_compiler::{
     BasemapRequest, LayerSelection, ReadScope, SourcesPolicy, SupplementalDataset,
 };
@@ -69,9 +70,26 @@ struct CompilerProcessRequest {
 /// Reads the request at `path`: the compile it asks for, and where to write
 /// its manifest. Every failure is the request's.
 pub fn read(path: &Path) -> Result<(BasemapRequest, PathBuf), String> {
-    let bytes = std::fs::read(path)
-        .map_err(|error| format!("Failed to read compiler request {path:?}: {error}"))?;
-    let request: CompilerProcessRequest = serde_json::from_slice(&bytes)
+    parse(&read_bytes(path)?, path)
+}
+
+/// Reads the request file at `path`, either shape.
+pub fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path)
+        .map_err(|error| format!("Failed to read compiler request {path:?}: {error}"))
+}
+
+/// Whether `bytes` hold a jobs envelope, `{"abiVersion": 1, "kind": ...,
+/// "request": {...}}`, rather than a compile request: an object with an
+/// `abiVersion`, which a compile request never has.
+pub fn is_envelope(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .is_ok_and(|value| value.get("abiVersion").is_some())
+}
+
+/// Parses the compile request in `bytes`, read from `path`.
+pub fn parse(bytes: &[u8], path: &Path) -> Result<(BasemapRequest, PathBuf), String> {
+    let request: CompilerProcessRequest = serde_json::from_slice(bytes)
         .map_err(|error| format!("Invalid compiler request {path:?}: {error}"))?;
     let omit_sources = request
         .omit_sources

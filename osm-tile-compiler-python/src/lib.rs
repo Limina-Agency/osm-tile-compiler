@@ -14,6 +14,8 @@ use osm_tile_compiler::{
     CompileBounds, CompileError, CompileProgress, LayerSelection, OutputFormat, ReadScope,
     Replication, SourcesPolicy, SupplementalDataset, UpdateEvent, UpdateRequest, ZoomRange,
 };
+mod raster;
+
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
@@ -22,6 +24,11 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+mod arrow_input;
+mod features;
+mod jobs;
+mod tools;
 
 create_exception!(
     osm_tile_compiler,
@@ -173,6 +180,8 @@ struct Hooks {
     progress: Option<Py<PyAny>>,
     cancel: Cancel,
     raised: Mutex<Option<PyErr>>,
+    /// Whether `should_cancel` has answered yes.
+    stopped: AtomicBool,
 }
 
 impl Hooks {
@@ -188,6 +197,7 @@ impl Hooks {
             progress: progress.map(Bound::unbind),
             cancel: Cancel::from_arg(cancel)?,
             raised: Mutex::new(None),
+            stopped: AtomicBool::new(false),
         })
     }
 
@@ -223,6 +233,20 @@ impl Hooks {
     /// a signal handler raised (Ctrl-C's KeyboardInterrupt, on the main
     /// thread).
     fn should_cancel(&self) -> bool {
+        let stop = self.ask_cancel();
+        if stop {
+            self.stopped.store(true, Ordering::Relaxed);
+        }
+        stop
+    }
+
+    /// Whether a call was asked to stop: for errors the library does not
+    /// mark as cancellations itself.
+    fn cancel_requested(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed) || self.has_raised()
+    }
+
+    fn ask_cancel(&self) -> bool {
         if self.has_raised() {
             return true;
         }
@@ -341,6 +365,7 @@ struct CompileOptions {
     sort_memory: Option<u64>,
     schema: Option<String>,
     data_layers: Vec<osm_tile_compiler::DataLayer>,
+    features: Option<PathBuf>,
 }
 
 fn basemap_request(
@@ -445,6 +470,9 @@ fn basemap_request(
             osm_tile_compiler::TileSchema::from_name_or_path(schema).map_err(invalid)?;
     }
     request.data_layers = options.data_layers;
+    request.features = options
+        .features
+        .map(osm_tile_compiler::features::FeatureExport::new);
     request.validate()?;
     Ok(request)
 }
@@ -456,28 +484,12 @@ fn compile_output(output: &BasemapOutput) -> Value {
         "bounds": bounds_list(output.bounds),
         "building_levels": output.building_levels.as_ref().map(|(path, _)| path),
         "search_index": output.search_index.as_ref().map(|(path, _)| path),
+        "features": output.result.features,
         "result": output.result,
         "supplemental_inputs": output.supplemental_inputs,
         "omitted_sources": output.omitted_sources.iter().map(|d| d.id()).collect::<Vec<_>>(),
         "manifest": output.manifest(),
     })
-}
-
-/// The data layers a Python list of dicts describes, as the Rust
-/// `DataLayer` reads them from JSON.
-fn data_layers_from(
-    py: Python<'_>,
-    layers: &Bound<'_, PyAny>,
-) -> PyResult<Vec<osm_tile_compiler::DataLayer>> {
-    let json = py.import("json")?;
-    let options = pyo3::types::PyDict::new(py);
-    // Paths may be pathlib.Path objects.
-    options.set_item("default", py.import("builtins")?.getattr("str")?)?;
-    let text: String = json
-        .call_method("dumps", (layers,), Some(&options))?
-        .extract()?;
-    serde_json::from_str(&text)
-        .map_err(|error| to_py_err(py, &invalid(format!("data_layers: {error}"))))
 }
 
 /// Compiles an `.osm.pbf` extract into an OpenMapTiles basemap archive
@@ -491,7 +503,7 @@ fn data_layers_from(
     attribution = None, gzip_level = None, min_zoom = None, max_zoom = None, threads = None,
     layers = None, exclude_layers = None, languages = None, building_levels = false,
     search_index = false, tile_format = "mvt".to_string(), sar = false, sort_memory = None, schema = None,
-    data_layers = None, progress = None, cancel = None,
+    data_layers = None, features = None, progress = None, cancel = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile(
@@ -525,12 +537,15 @@ fn compile(
     sort_memory: Option<u64>,
     schema: Option<String>,
     data_layers: Option<Bound<'_, PyAny>>,
+    features: Option<PathBuf>,
     progress: Option<Bound<'_, PyAny>>,
     cancel: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    let data_layers = match data_layers {
-        Some(layers) => data_layers_from(py, &layers)?,
-        None => Vec::new(),
+    // Removes the GeoParquet files Arrow sources were written to when the
+    // compile is done.
+    let (data_layers, _scratch) = match data_layers {
+        Some(layers) => arrow_input::data_layers_from(py, &layers, &temp_dir)?,
+        None => (Vec::new(), arrow_input::Scratch::none()),
     };
     let options = CompileOptions {
         extra_inputs,
@@ -558,6 +573,7 @@ fn compile(
         sort_memory,
         schema,
         data_layers,
+        features,
     };
     let request = basemap_request(input_pbf, output, sources, temp_dir, options)
         .map_err(|error| to_py_err(py, &error))?;
@@ -834,5 +850,40 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(read_delta_manifest, module)?)?;
     module.add_function(wrap_pyfunction!(inspect, module)?)?;
     module.add_function(wrap_pyfunction!(verify, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::fetch_sources, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::fetch_extract, module)?)?;
+    module.add_function(wrap_pyfunction!(features::read_features, module)?)?;
+    module.add_function(wrap_pyfunction!(features::write_archive_features, module)?)?;
+    module.add_class::<features::Features>()?;
+    module.add_function(wrap_pyfunction!(tools::write_search_index, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::write_building_levels, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::style, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::write_style_pack, module)?)?;
+    module.add_function(wrap_pyfunction!(tools::write_martin_config, module)?)?;
+    module.add_class::<tools::SearchIndex>()?;
+    module.add_class::<tools::TileServer>()?;
+    module.add_function(wrap_pyfunction!(raster::dem, module)?)?;
+    module.add_function(wrap_pyfunction!(raster::contours, module)?)?;
+    module.add_function(wrap_pyfunction!(raster::warp_raster, module)?)?;
+    module.add_function(wrap_pyfunction!(raster::_reproject_xy, module)?)?;
+    module.add_function(wrap_pyfunction!(raster::point_to_tile, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::osm_layers, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::osm_tag_census, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::pbf_info, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::pbf_merge, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::pbf_clip, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::changed_area, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::compile_data_layers, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::append_layers, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::tile_size_grid, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::osm_edits, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::data_info, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::schema_layers, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::verify_schema, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::capabilities, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::keygen, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::sign, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::verify_signature, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::run_job, module)?)?;
     Ok(())
 }

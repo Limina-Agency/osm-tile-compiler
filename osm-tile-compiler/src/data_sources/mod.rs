@@ -24,9 +24,12 @@ mod fgb;
 mod geojson_reader;
 #[cfg(feature = "geoparquet")]
 mod geoparquet;
-mod gpkg;
+pub(crate) mod gpkg;
+mod info;
 mod shp;
-mod wkb;
+pub(crate) mod wkb;
+
+pub use info::DataInfo;
 
 use crate::{CompileBounds, CompileError, LayerName};
 use geo_types::Geometry;
@@ -35,7 +38,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub(crate) use crs::Crs;
+pub(crate) use crs::{Crs, ToWgs84};
 
 /// The file formats a [`DataInput`] reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

@@ -99,6 +99,16 @@ fn list_or_none(tables: &[String]) -> String {
     }
 }
 
+/// The feature tables of the GeoPackage at `path`, by name.
+pub(crate) fn tables(path: &Path) -> Result<Vec<String>, String> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    feature_tables(&db).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn feature_tables(db: &Connection) -> Result<Vec<String>, String> {
     let mut statement = db
         .prepare(
@@ -168,7 +178,7 @@ fn srs(db: &Connection, srs_id: i64) -> Result<Option<Crs>, String> {
 }
 
 /// A GeoPackage geometry blob: its header, then WKB.
-fn gpkg_geometry(blob: &[u8]) -> Result<Option<geo_types::Geometry<f64>>, String> {
+pub(crate) fn gpkg_geometry(blob: &[u8]) -> Result<Option<geo_types::Geometry<f64>>, String> {
     if blob.len() < 8 || &blob[..2] != b"GP" {
         // Some writers store plain WKB.
         return wkb::parse(blob).map(|(geometry, _)| geometry);

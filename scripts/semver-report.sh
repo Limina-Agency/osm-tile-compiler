@@ -18,8 +18,40 @@ base=${1:-origin/main}
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
-cargo semver-checks check-release --package osm-tile-compiler \
-  --baseline-rev "$base" --color never > "$log" 2>&1
+# cargo-semver-checks builds each side in a scratch project of its own under
+# target/semver-checks, which the workspace's [patch] section does not reach:
+# a crate built against an unreleased dependency's git branch would build
+# against its last release there instead. Cargo also takes patches from the
+# config files of the directory cargo runs in and those above it, so the
+# workspace's patches are written to a config file there and the check runs
+# from that directory. The base revision's patches go in too, under this
+# revision's, so that a baseline built against a git branch that has since
+# been released still builds: cargo applies each patch only where the
+# version requirement matches.
+patched=target/semver-checks
+mkdir -p "$patched/.cargo"
+base_manifest="$patched/base-Cargo.toml"
+git show "$base:Cargo.toml" > "$base_manifest" 2>/dev/null || : > "$base_manifest"
+python3 - Cargo.toml "$base_manifest" > "$patched/.cargo/config.toml" <<'PY'
+import json, os, sys, tomllib
+
+patch = {}
+for path in reversed(sys.argv[1:]):
+    with open(path, "rb") as manifest:
+        for registry, crates in tomllib.load(manifest).get("patch", {}).items():
+            patch.setdefault(registry, {}).update(crates)
+root = os.path.dirname(os.path.abspath(sys.argv[1]))
+for registry, crates in patch.items():
+    print(f"[patch.{json.dumps(registry)}]")
+    for name, spec in crates.items():
+        if "path" in spec:
+            spec = {**spec, "path": os.path.join(root, spec["path"])}
+        fields = ", ".join(f"{key} = {json.dumps(value)}" for key, value in spec.items())
+        print(f"{json.dumps(name)} = {{ {fields} }}")
+PY
+
+(cd "$patched" && cargo semver-checks check-release --manifest-path ../../Cargo.toml \
+  --package osm-tile-compiler --baseline-rev "$base" --color never) > "$log" 2>&1
 status=$?
 
 summary=$(sed -n 's/^ *Summary //p' "$log" | tail -n 1)

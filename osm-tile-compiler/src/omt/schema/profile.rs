@@ -54,9 +54,14 @@ impl SchemaProfile {
 
     /// Appends the features `source` makes, in the schema's order.
     pub fn features(&self, source: &Source, out: &mut Vec<Feature>) {
-        let Some(source_index) = self.source_index(source) else {
-            return;
-        };
+        if let Some(source_index) = self.source_index(source) {
+            self.features_from(source_index, source, out);
+        }
+    }
+
+    /// Appends the features `source`, read by the schema source at
+    /// `source_index`, makes.
+    pub fn features_from(&self, source_index: usize, source: &Source, out: &mut Vec<Feature>) {
         let source_id = self.schema.sources[source_index].id.as_str();
         let shape = Shape::of(source);
         let mut keys = MatchKeys::new();
@@ -214,7 +219,24 @@ impl Profile for SchemaProfile {
 
     fn apply(&mut self, _: NoContribution) {}
 
-    fn finish(&mut self, _: &mut Vec<Feature>) {}
+    /// The file sources' features follow the OSM elements'. A compile has
+    /// read the files before the OSM extract, so they fail it early; read
+    /// some other way, a file that cannot be read is reported and left out.
+    fn finish(&mut self, deferred: &mut Vec<Feature>) {
+        let loaded = match self.schema.take_loaded() {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                eprintln!("warning: {error}; its features are left out");
+                return;
+            }
+        };
+        for file in loaded {
+            for feature in file.features {
+                let source = super::files::source_of(&file.layer, feature);
+                self.features_from(file.source, &source, deferred);
+            }
+        }
+    }
 }
 
 /// Which geometry tests a source passes.
@@ -699,6 +721,7 @@ impl LayerFilter {
     /// Every layer of `schema`, or those of `only`, which must all be layers
     /// of it.
     pub fn new(schema: &Schema, only: Option<&[String]>) -> Result<Self, String> {
+        schema.check_files()?;
         let all = schema.layers();
         let layers = match only {
             None => all.iter().map(|l| l.to_string()).collect(),
