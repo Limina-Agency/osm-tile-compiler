@@ -295,8 +295,10 @@ thread_local! {
 }
 
 /// How many bytes of a run the final merge reads before it gives them back
-/// to the file system (`RunFile`).
-const RELEASE_BYTES: u64 = 32 * 1024 * 1024;
+/// to the file system (`RunFile`). Runs are tens of MiB (Germany: 95 runs of
+/// ~45 MiB), so a coarser step would hold most of each run until late in
+/// the merge; a hole punch per 4 MiB costs next to nothing.
+const RELEASE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// A run file read front to back. A releasing one gives the bytes already
 /// read back to the file system as it goes (Linux: `FALLOC_FL_PUNCH_HOLE`),
