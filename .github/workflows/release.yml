@@ -67,10 +67,21 @@ jobs:
           rustup target add ${{ matrix.target }}
       # Writes the dependencies' licenses into each archive (about.toml).
       - run: cargo install cargo-about --locked --features cli --version 0.9.3
-      # The dist profile (Cargo.toml): fat LTO, one codegen unit.
+      # The extracts the profile-guided build trains on (scripts/pgo.sh).
+      - name: Download the PGO training extracts
+        run: |
+          mkdir -p target/pgo-train
+          for area in germany/berlin poland/malopolskie; do
+            curl -fsSL --retry 5 --retry-delay 30 -o "target/pgo-train/${area#*/}.osm.pbf" \
+              "https://download.geofabrik.de/europe/$area-latest.osm.pbf"
+          done
+      # The dist profile (Cargo.toml: fat LTO, one codegen unit), optimized
+      # with the profiles of compiles of the training extracts, the
+      # supplemental datasets included.
       - name: Build the compiler
         run: |
-          cargo build --profile dist --locked --target ${{ matrix.target }} -p osm-tile-compiler
+          TARGET=${{ matrix.target }} PGO_SOURCES=target/pgo-sources \
+            scripts/pgo.sh target/pgo-train/berlin.osm.pbf target/pgo-train/malopolskie.osm.pbf
           out="osm-tile-compiler-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
           echo "OUT=$out" >> "$GITHUB_ENV"
           mkdir "$out"
