@@ -67,13 +67,25 @@ jobs:
           rustup target add ${{ matrix.target }}
       # Writes the dependencies' licenses into each archive (about.toml).
       - run: cargo install cargo-about --locked --features cli --version 0.9.3
+      # The extracts the profile-guided build trains on (scripts/pgo.sh).
+      - name: Download the PGO training extracts
+        run: |
+          mkdir -p target/pgo-train
+          for area in germany/berlin poland/malopolskie; do
+            curl -fsSL --retry 5 --retry-delay 30 -o "target/pgo-train/${area#*/}.osm.pbf" \
+              "https://download.geofabrik.de/europe/$area-latest.osm.pbf"
+          done
+      # The dist profile (Cargo.toml: fat LTO, one codegen unit), optimized
+      # with the profiles of compiles of the training extracts, the
+      # supplemental datasets included.
       - name: Build the compiler
         run: |
-          cargo build --release --locked --target ${{ matrix.target }} -p osm-tile-compiler
+          TARGET=${{ matrix.target }} PGO_SOURCES=target/pgo-sources \
+            scripts/pgo.sh target/pgo-train/berlin.osm.pbf target/pgo-train/malopolskie.osm.pbf
           out="osm-tile-compiler-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
           echo "OUT=$out" >> "$GITHUB_ENV"
           mkdir "$out"
-          cp target/${{ matrix.target }}/release/osm-tile-compiler* "$out/"
+          cp target/${{ matrix.target }}/dist/osm-tile-compiler* "$out/"
           rm -f "$out"/*.d "$out"/*.pdb
           "$out"/osm-tile-compiler --version
       # Developer ID signature with the hardened runtime and a timestamp,
@@ -203,7 +215,7 @@ jobs:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux || 'off' }}
           rust-toolchain: ${{ steps.toolchain.outputs.channel }}
-          args: --release --locked --out ../dist
+          args: --profile dist --locked --out ../dist
       - name: Check the wheel imports
         run: |
           python -m pip install --disable-pip-version-check dist/osm_tile_compiler-*.whl
