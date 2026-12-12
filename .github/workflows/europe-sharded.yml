@@ -137,7 +137,13 @@ jobs:
           sudo lvcreate -l 100%FREE -n data pool
           sudo mkfs.ext4 -q -m 0 -E lazy_itable_init=1,lazy_journal_init=1 /dev/pool/data
           sudo mkdir -p "$DATA"
-          sudo mount -o noatime /dev/pool/data "$DATA"
+          # mkfs discards the whole volume, which leaves the images sparse:
+          # the root disk fills as blocks are first written, and gets nothing
+          # back when a file is deleted (run 48939136209: root's free space
+          # kept falling after the extract was deleted). With discard, blocks
+          # freed in /data (a deleted extract or shard, the splitter's and the
+          # final merge's punched holes) are punched out of the images too.
+          sudo mount -o noatime,discard /dev/pool/data "$DATA"
           sudo chown "$(id -u):$(id -g)" "$DATA"
           df -h
 
