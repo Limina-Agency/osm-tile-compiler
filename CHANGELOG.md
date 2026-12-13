@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.7.1 (2026-12-13)
+
+### Fixed
+
+- The Python wheels and source distribution are built and attached to the
+  release again; 0.7.0 went out with its native downloads only. The code is
+  the same as 0.7.0.
+
 ## 0.7.0 (2026-12-10)
 
 ### New
