@@ -109,6 +109,52 @@ fn tile_point(p: WorldPoint, x: i32, y: i32, scale_exp: u8) -> TilePoint {
         floor_i32((p.y - y as f64) * extent + 0.5),
     )
 }
+fn polyline_length(points: &[WorldPoint]) -> f64 {
+    points
+        .windows(2)
+        .map(|p| (p[0].x - p[1].x).hypot(p[0].y - p[1].y))
+        .sum()
+}
+
+/// The length at zoom 0 of the longest outer ring of a polygon geometry or
+/// the longest line of a line geometry; 0 for points.
+fn longest_part_length(unit: &WorldGeometry) -> f64 {
+    let lengths: Box<dyn Iterator<Item = f64>> = match unit {
+        WorldGeometry::Point(_) => return 0.0,
+        WorldGeometry::Line(lines) => Box::new(lines.iter().map(|l| polyline_length(l))),
+        WorldGeometry::Polygon(groups) => {
+            Box::new(groups.iter().map(|g| polyline_length(&g.exterior)))
+        }
+    };
+    lengths.fold(0.0, f64::max)
+}
+
+/// Covers the rounding of the lengths and areas compared, many times over.
+const SMALL_PART_MARGIN: f64 = 1.0 + 1e-6;
+
+/// Whether `emit_records` is certain to drop every part of `unit` at the
+/// zoom of `scale`, whose longest part is `longest` long at zoom 0, as
+/// smaller than `min_size` (in tiles): a line shorter, or an outer ring
+/// with less area than its square.
+///
+/// Simplifying keeps a subset of a part's points, which by the triangle
+/// inequality never makes it longer. A line is dropped when its length is
+/// under `min_size`. An outer ring is dropped when the area the shoelace
+/// formula gives it is under `min_size²`; that area is at most L²/4π for
+/// any closed polyline of length L, simple or not (the isoperimetric
+/// inequality of Banchoff and Pohl, which weighs each region by the square
+/// of its winding number, bounds the signed area too).
+fn too_small_at(unit: &WorldGeometry, longest: f64, scale: f64, min_size: f64) -> bool {
+    let length = longest * scale * SMALL_PART_MARGIN;
+    match unit {
+        WorldGeometry::Point(_) => false,
+        WorldGeometry::Line(_) => length < min_size,
+        WorldGeometry::Polygon(_) => {
+            length * length / (4.0 * std::f64::consts::PI) < min_size * min_size
+        }
+    }
+}
+
 fn ring_area(r: &[WorldPoint]) -> f64 {
     let Some(origin) = r.first() else { return 0.0 };
     r.windows(2)
@@ -1054,6 +1100,7 @@ pub(super) fn emit_records(
     sink: &mut impl FnMut(&Record, u32) -> Result<(), String>,
 ) -> Result<(), String> {
     let unit_geometry = std::cell::OnceCell::new();
+    let longest_part = std::cell::OnceCell::new();
     let unit_source = std::cell::OnceCell::new();
     let all_attrs = std::cell::OnceCell::new();
     // Only consulted with a min-size source geometry, so the attribute is
@@ -1068,7 +1115,15 @@ pub(super) fn emit_records(
     // with it builds every zoom's map anew.
     let mut previous_attrs: Option<(usize, AttrMap)> = None;
     let mut attrs_version = 0u32;
+    let layer_slot = crate::stage_profile::layer_slot(&feature.layer);
     for z in feature.min_zoom.max(minzoom)..=feature.max_zoom.min(maxzoom) {
+        // The work shared by every zoom (the feature's world geometry, its
+        // attributes) counts towards the first zoom that needs it.
+        let _span = crate::stage_profile::LayerSpan::start(
+            crate::stage_profile::LayerPhase::Render,
+            layer_slot,
+            z,
+        );
         let size = if z == maxzoom {
             feature.min_size_at_max_zoom
         } else {
@@ -1122,6 +1177,13 @@ pub(super) fn emit_records(
         let Some(unit) = unit_geometry.get_or_init(|| feature_unit_geometry(&feature)) else {
             continue;
         };
+        // Below, every polygon whose outer ring is too small once simplified,
+        // and every line too short, is dropped; a zoom where that is certain
+        // for all of them emits nothing, so it isn't simplified and sliced.
+        let longest = *longest_part.get_or_init(|| longest_part_length(unit));
+        if too_small_at(unit, longest, f64::from(1u32 << z), size / 256.0) {
+            continue;
+        }
         let simplify_policy = GeometryPolicy {
             min_line_length: 0.0,
             min_polygon_area: 0.0,
@@ -1408,6 +1470,61 @@ mod tests {
         for v in values {
             assert_eq!(super::floor_i32(v), v.floor() as i32, "{v:?}");
         }
+    }
+    #[test]
+    fn too_small_at_only_drops_what_emit_records_drops() {
+        use super::{WorldGeometry, WorldPoint, WorldRingGroup, ring_area};
+        let p = WorldPoint::new;
+        // A square of side 1e-6 at zoom 0 and a 1e-6 long line.
+        let square = vec![
+            p(0.5, 0.5),
+            p(0.5 + 1e-6, 0.5),
+            p(0.5 + 1e-6, 0.5 + 1e-6),
+            p(0.5, 0.5 + 1e-6),
+            p(0.5, 0.5),
+        ];
+        let polygon = WorldGeometry::Polygon(vec![WorldRingGroup {
+            exterior: square.clone(),
+            holes: vec![],
+        }]);
+        let line = WorldGeometry::Line(vec![vec![p(0.5, 0.5), p(0.5 + 1e-6, 0.5)]]);
+        let min_size = 1.0 / 256.0;
+        for z in 0..=20u8 {
+            let scale = f64::from(1u32 << z);
+            let scaled = square
+                .iter()
+                .map(|q| p(q.x * scale, q.y * scale))
+                .collect::<Vec<_>>();
+            let kept_polygon = ring_area(&scaled) >= min_size * min_size;
+            let kept_line = 1e-6 * scale >= min_size;
+            let longest = super::longest_part_length(&polygon);
+            if super::too_small_at(&polygon, longest, scale, min_size) {
+                assert!(!kept_polygon, "z{z}");
+            }
+            if super::too_small_at(&line, super::longest_part_length(&line), scale, min_size) {
+                assert!(!kept_line, "z{z}");
+            }
+        }
+        // Skipped well below the threshold, kept from where the bound allows.
+        let longest = super::longest_part_length(&polygon);
+        assert!(super::too_small_at(&polygon, longest, 1.0, min_size));
+        assert!(!super::too_small_at(
+            &polygon,
+            longest,
+            f64::from(1u32 << 20),
+            min_size
+        ));
+        // A ring that winds twice has twice the area, still under L²/4π.
+        let twice = [&square[..4], &square[..]].concat();
+        let length = super::polyline_length(&twice);
+        assert!(ring_area(&twice) <= length * length / (4.0 * std::f64::consts::PI));
+        assert!(!super::too_small_at(
+            &WorldGeometry::Point(vec![p(0.5, 0.5)]),
+            0.0,
+            1.0,
+            1.0
+        ));
+        assert!(!super::too_small_at(&polygon, longest, 1.0, 0.0));
     }
     use std::collections::BTreeMap;
     // The tile-local column of `groups` for the column of `rect`.
