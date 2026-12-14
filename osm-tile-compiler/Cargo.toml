@@ -58,7 +58,7 @@ unicode-script = "0.5"
 unicode-normalization = "0.1.26"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 shapefile = { version = "0.9", features = ["geo-types"] }
-rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 geo = { workspace = true }
 i_overlay = "9.2"
 geo-types = { workspace = true }

@@ -51,7 +51,7 @@ ureq = { workspace = true, optional = true }
 png = { version = "0.18", optional = true }
 image-webp = { version = "0.2.5", optional = true }
 pmtiles = { workspace = true, features = ["write"], optional = true }
-rusqlite = { version = "0.43", features = ["bundled"], optional = true }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 contour = { version = "0.13.1", default-features = false, optional = true }
 geo-types = { workspace = true, optional = true }
 fast-mvt = { workspace = true, optional = true }
