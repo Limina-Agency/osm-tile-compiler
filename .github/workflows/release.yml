@@ -188,13 +188,23 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # tomllib, which reads rust-toolchain.toml below, is in the standard
+      # library from 3.11. This interpreter is only for that read; the wheels
+      # are built and checked with the default 3.10, the oldest abi3 supports.
+      - id: py311
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          update-environment: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10"
       # The toolchain rust-toolchain.toml pins, for the manylinux container too.
       - id: toolchain
+        env:
+          PY311: ${{ steps.py311.outputs.python-path }}
         run: |
-          channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          channel=$("$PY311" -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
       # The licenses of the code the OpenMapTiles port derives from, of the
       # embedded OSM Bright style, and of the crates the module includes,
@@ -246,13 +256,23 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # tomllib, which reads rust-toolchain.toml below, is in the standard
+      # library from 3.11. This interpreter is only for that read; the wheels
+      # are built and checked with the default 3.10, the oldest abi3 supports.
+      - id: py311
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          update-environment: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10"
       # The pip build below runs outside the checkout, where
       # rust-toolchain.toml does not reach: make its toolchain the default.
-      - run: |
-          channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+      - env:
+          PY311: ${{ steps.py311.outputs.python-path }}
+        run: |
+          channel=$("$PY311" -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
           rustup toolchain install "$channel" --profile minimal
           rustup default "$channel"
       # The licenses of the code the OpenMapTiles port derives from, of the
