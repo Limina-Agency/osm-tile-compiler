@@ -41,15 +41,43 @@ pub(crate) enum Counter {
     EncodeTile,
     /// The driver writing encoded tiles into the archive.
     ArchiveWrite,
+    /// Render workers running the profile on an OSM element or a source
+    /// feature: what is left of `render_busy` after this and the layers'
+    /// render time is reading and assembling the elements.
+    Evaluate,
+    /// Encoders decoding a tile's run records into features.
+    EncodeDecode,
+    /// Encoders merging a layer's features (point density, line and polygon
+    /// merging).
+    EncodeMerge,
+    /// Encoders building a layer's features (geometry commands, tag
+    /// dictionaries).
+    EncodeBuild,
+    /// Encoders serializing a layer to protobuf bytes.
+    EncodeProtobuf,
+    /// Encoders transcoding a layer from MVT to MLT.
+    EncodeMlt,
+    /// Encoders gzipping a tile.
+    EncodeGzip,
+    /// Tiles an encoder took from the tiles it encoded recently (no time).
+    EncodeRepeat,
 }
 
 impl Counter {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 13] = [
         Self::RenderBusy,
         Self::RenderQueueFull,
         Self::SpillSortWrite,
         Self::EncodeTile,
         Self::ArchiveWrite,
+        Self::Evaluate,
+        Self::EncodeDecode,
+        Self::EncodeMerge,
+        Self::EncodeBuild,
+        Self::EncodeProtobuf,
+        Self::EncodeMlt,
+        Self::EncodeGzip,
+        Self::EncodeRepeat,
     ];
     const COUNT: usize = Self::ALL.len();
 
@@ -60,6 +88,14 @@ impl Counter {
             Self::SpillSortWrite => "spill_sort_write",
             Self::EncodeTile => "encode_tile",
             Self::ArchiveWrite => "archive_write",
+            Self::Evaluate => "evaluate",
+            Self::EncodeDecode => "encode_decode",
+            Self::EncodeMerge => "encode_merge",
+            Self::EncodeBuild => "encode_build",
+            Self::EncodeProtobuf => "encode_protobuf",
+            Self::EncodeMlt => "encode_mlt",
+            Self::EncodeGzip => "encode_gzip",
+            Self::EncodeRepeat => "encode_repeat",
         }
     }
 }
@@ -106,6 +142,194 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Where a layer's time goes: the read stage rendering its features into
+/// tiles, or the final merge turning its records into a tile's layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LayerPhase {
+    /// One feature at one zoom: simplifying, slicing into tiles and
+    /// sorting the records.
+    Render,
+    /// One layer of one tile: decoding, merging and building its features.
+    Encode,
+}
+
+impl LayerPhase {
+    const ALL: [Self; 2] = [Self::Render, Self::Encode];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Render => "render",
+            Self::Encode => "encode",
+        }
+    }
+}
+
+/// Layers past this many share the last slot, reported as `(other)`.
+const LAYER_SLOTS: usize = 64;
+/// Zooms past the last share it.
+const ZOOM_SLOTS: usize = 24;
+const LAYER_CELLS: usize = LayerPhase::ALL.len() * LAYER_SLOTS * ZOOM_SLOTS;
+/// Per phase, layer and zoom: operations and nanoseconds.
+static LAYER_TIMES: [[AtomicU64; 2]; LAYER_CELLS] =
+    [const { [const { AtomicU64::new(0) }; 2] }; LAYER_CELLS];
+/// The layer of each slot, in the order they were first seen.
+static LAYER_NAMES: Mutex<Vec<Box<str>>> = Mutex::new(Vec::new());
+/// Operations a thread adds up before it publishes them, so that threads
+/// timing the same layer and zoom don't fight over one cache line.
+const LAYER_FLUSH_EVERY: u32 = 512;
+
+/// A thread's layer times not yet added to `LAYER_TIMES`, and the slots of
+/// the layer names it has seen.
+#[derive(Default)]
+struct LocalLayers {
+    slots: Vec<(Box<str>, u16)>,
+    pending: Vec<(usize, u64, u64)>,
+    count: u32,
+}
+
+impl LocalLayers {
+    fn slot(&mut self, layer: &str) -> u16 {
+        if let Some((_, slot)) = self.slots.iter().find(|(name, _)| **name == *layer) {
+            return *slot;
+        }
+        let mut names = lock(&LAYER_NAMES);
+        let slot = match names.iter().position(|name| **name == *layer) {
+            Some(slot) => slot,
+            None if names.len() < LAYER_SLOTS - 1 => {
+                names.push(layer.into());
+                names.len() - 1
+            }
+            None => LAYER_SLOTS - 1,
+        } as u16;
+        drop(names);
+        self.slots.push((layer.into(), slot));
+        slot
+    }
+
+    fn add(&mut self, cell: usize, nanos: u64) {
+        match self.pending.iter_mut().find(|(c, ..)| *c == cell) {
+            Some(entry) => {
+                entry.1 += 1;
+                entry.2 += nanos;
+            }
+            None => self.pending.push((cell, 1, nanos)),
+        }
+        self.count += 1;
+        if self.count >= LAYER_FLUSH_EVERY {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        for (cell, operations, nanos) in self.pending.drain(..) {
+            LAYER_TIMES[cell][0].fetch_add(operations, Ordering::Relaxed);
+            LAYER_TIMES[cell][1].fetch_add(nanos, Ordering::Relaxed);
+        }
+        self.count = 0;
+    }
+}
+
+impl Drop for LocalLayers {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    static LOCAL_LAYERS: std::cell::RefCell<LocalLayers> =
+        std::cell::RefCell::new(LocalLayers::default());
+}
+
+/// The profile's slot for `layer`, or None when no profile runs. Look it
+/// up once for work timed many times over.
+#[inline]
+pub(crate) fn layer_slot(layer: &str) -> Option<u16> {
+    if !enabled() {
+        return None;
+    }
+    LOCAL_LAYERS
+        .try_with(|local| local.borrow_mut().slot(layer))
+        .ok()
+}
+
+/// Publishes the calling thread's layer times. Threads do so by
+/// themselves every few hundred operations and when they exit; a thread
+/// that outlives a stage calls this at the stage's end.
+pub(crate) fn flush_layers() {
+    let _ = LOCAL_LAYERS.try_with(|local| local.borrow_mut().flush());
+}
+
+/// Times one operation of a layer at a zoom until dropped, while a profile
+/// runs.
+#[must_use = "a layer's work is timed until the span is dropped"]
+pub(crate) struct LayerSpan(Option<(usize, Instant)>);
+
+impl LayerSpan {
+    #[inline]
+    pub(crate) fn start(phase: LayerPhase, slot: Option<u16>, zoom: u8) -> Self {
+        Self(slot.map(|slot| {
+            let zoom = usize::from(zoom).min(ZOOM_SLOTS - 1);
+            let cell = (phase as usize * LAYER_SLOTS + usize::from(slot)) * ZOOM_SLOTS + zoom;
+            (cell, Instant::now())
+        }))
+    }
+}
+
+impl Drop for LayerSpan {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some((cell, started)) = self.0.take() {
+            let nanos = started.elapsed().as_nanos() as u64;
+            let _ = LOCAL_LAYERS.try_with(|local| local.borrow_mut().add(cell, nanos));
+        }
+    }
+}
+
+fn layer_times() -> Box<[[u64; 2]]> {
+    LAYER_TIMES
+        .iter()
+        .map(|cell| [0, 1].map(|i| cell[i].load(Ordering::Relaxed)))
+        .collect()
+}
+
+/// The layers' work between two snapshots of `LAYER_TIMES`, most first.
+fn layer_reports(start: &[[u64; 2]], end: &[[u64; 2]]) -> Vec<LayerReport> {
+    let names = lock(&LAYER_NAMES).clone();
+    let mut reports = Vec::new();
+    for phase in LayerPhase::ALL {
+        for slot in 0..LAYER_SLOTS {
+            let mut zooms = Vec::new();
+            for zoom in 0..ZOOM_SLOTS {
+                let cell = (phase as usize * LAYER_SLOTS + slot) * ZOOM_SLOTS + zoom;
+                let operations = end[cell][0].saturating_sub(start[cell][0]);
+                if operations > 0 {
+                    zooms.push(LayerZoomReport {
+                        zoom: zoom as u8,
+                        operations,
+                        thread_seconds: end[cell][1].saturating_sub(start[cell][1]) as f64 / 1e9,
+                    });
+                }
+            }
+            if zooms.is_empty() {
+                continue;
+            }
+            let layer = match names.get(slot) {
+                Some(name) if slot < LAYER_SLOTS - 1 => name.to_string(),
+                _ => "(other)".to_string(),
+            };
+            reports.push(LayerReport {
+                phase: phase.name(),
+                layer,
+                operations: zooms.iter().map(|z| z.operations).sum(),
+                thread_seconds: zooms.iter().map(|z| z.thread_seconds).sum(),
+                zooms,
+            });
+        }
+    }
+    reports.sort_by(|a, b| b.thread_seconds.total_cmp(&a.thread_seconds));
+    reports
+}
+
 struct State {
     started: Instant,
     threads: usize,
@@ -117,10 +341,9 @@ struct State {
 /// Starts a profile of a compile given `threads` worker threads. A profile
 /// already running is replaced.
 pub fn start(threads: usize) {
-    for slots in &COUNTERS {
-        for slot in slots {
-            slot.store(0, Ordering::Relaxed);
-        }
+    let counters = COUNTERS.iter().flatten();
+    for slot in counters.chain(LAYER_TIMES.iter().flatten()) {
+        slot.store(0, Ordering::Relaxed);
     }
     let state = State {
         started: Instant::now(),
@@ -165,6 +388,7 @@ struct Started {
     process_cpu: Option<Duration>,
     driver_cpu: Option<Duration>,
     counters: [[u64; 3]; Counter::COUNT],
+    layers: Box<[[u64; 2]]>,
     #[cfg(target_os = "linux")]
     threads: linux::Snapshot,
 }
@@ -183,6 +407,7 @@ impl Stage {
             process_cpu: process_cpu(),
             driver_cpu: thread_cpu(),
             counters: counters(),
+            layers: layer_times(),
             #[cfg(target_os = "linux")]
             threads,
             wall: Instant::now(),
@@ -218,6 +443,9 @@ impl Drop for Stage {
                 })
             })
             .collect();
+        // The driver may have timed layers too.
+        flush_layers();
+        let layers = layer_reports(&started.layers, &layer_times());
         #[cfg(target_os = "linux")]
         let (thread_groups, peak_rss) = linux::end_stage(&started.threads);
         #[cfg(not(target_os = "linux"))]
@@ -247,6 +475,7 @@ impl Drop for Stage {
             peak_rss_bytes: peak_rss,
             thread_groups,
             counters,
+            layers,
         });
     }
 }
@@ -294,6 +523,32 @@ pub struct StageReport {
     pub thread_groups: Vec<ThreadGroup>,
     /// Work timed inside the stage, summed over threads.
     pub counters: Vec<CounterReport>,
+    /// Render and encode time per layer and zoom, summed over threads, most
+    /// first.
+    pub layers: Vec<LayerReport>,
+}
+
+/// The time one phase spent on one layer.
+#[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
+pub struct LayerReport {
+    /// `render` (a feature at a zoom, in the read stage) or `encode` (a
+    /// tile's layer, in the final merge).
+    pub phase: &'static str,
+    pub layer: String,
+    pub operations: u64,
+    /// Time summed over every thread that did the work.
+    pub thread_seconds: f64,
+    /// By zoom, lowest first.
+    pub zooms: Vec<LayerZoomReport>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[non_exhaustive]
+pub struct LayerZoomReport {
+    pub zoom: u8,
+    pub operations: u64,
+    pub thread_seconds: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -347,7 +602,30 @@ impl Machine {
     }
 }
 
+/// The table names this many layers of each phase.
+const LAYERS_IN_TABLE: usize = 8;
+
 impl Report {
+    /// Each layer's operations and thread seconds in `phase` over every
+    /// stage, most time first.
+    pub fn layer_totals(&self, phase: &str) -> Vec<(String, u64, f64)> {
+        let mut totals: Vec<(String, u64, f64)> = Vec::new();
+        for layer in self.stages.iter().flat_map(|s| &s.layers) {
+            if layer.phase != phase {
+                continue;
+            }
+            match totals.iter_mut().find(|(name, ..)| *name == layer.layer) {
+                Some(total) => {
+                    total.1 += layer.operations;
+                    total.2 += layer.thread_seconds;
+                }
+                None => totals.push((layer.layer.clone(), layer.operations, layer.thread_seconds)),
+            }
+        }
+        totals.sort_by(|a, b| b.2.total_cmp(&a.2));
+        totals
+    }
+
     /// The report as a table for a terminal.
     pub fn table(&self) -> String {
         use std::fmt::Write;
@@ -407,6 +685,26 @@ impl Report {
                     .collect::<Vec<_>>();
                 let _ = writeln!(out, "    timed work: {}", counters.join(", "));
             }
+        }
+        for phase in LayerPhase::ALL {
+            let layers = self.layer_totals(phase.name());
+            if layers.is_empty() {
+                continue;
+            }
+            let total: f64 = layers.iter().map(|(_, _, s)| s).sum();
+            let top = layers
+                .iter()
+                .take(LAYERS_IN_TABLE)
+                .map(|(layer, _, seconds)| {
+                    format!("{layer} {seconds:.2} s ({:.0}%)", seconds / total * 100.0)
+                })
+                .collect::<Vec<_>>();
+            let _ = writeln!(
+                out,
+                "{} time by layer, all stages ({total:.2} s): {}",
+                phase.name(),
+                top.join(", ")
+            );
         }
         let _ = writeln!(
             out,
@@ -722,6 +1020,17 @@ mod tests {
                     handle.join().unwrap();
                 }
             });
+            // Layer times from another thread, published when it exits, and
+            // from the driver, published when the stage ends.
+            std::thread::spawn(|| {
+                let slot = layer_slot("water");
+                for zoom in [3, 3, 40] {
+                    let _span = LayerSpan::start(LayerPhase::Encode, slot, zoom);
+                }
+            })
+            .join()
+            .unwrap();
+            let _span = LayerSpan::start(LayerPhase::Render, layer_slot("building"), 14);
         }
         let report = finish().unwrap();
         drop(Stage::start("after"));
@@ -731,6 +1040,20 @@ mod tests {
         let stage = report.stages.iter().find(|s| s.name == "work").unwrap();
         assert!(stage.wall_seconds >= 0.1);
         assert!(stage.counters.iter().any(|c| c.name == "render_busy"));
+        let water = stage
+            .layers
+            .iter()
+            .find(|l| l.layer == "water" && l.phase == "encode")
+            .unwrap();
+        assert_eq!(water.operations, 3);
+        let zooms = water.zooms.iter().map(|z| (z.zoom, z.operations));
+        assert_eq!(
+            zooms.collect::<Vec<_>>(),
+            [(3, 2), (ZOOM_SLOTS as u8 - 1, 1)]
+        );
+        let building = stage.layers.iter().find(|l| l.layer == "building").unwrap();
+        assert_eq!((building.phase, building.operations), ("render", 1));
+        assert_eq!(report.layer_totals("encode")[0].0, "water");
         #[cfg(unix)]
         {
             // Two threads spinning for the whole stage.

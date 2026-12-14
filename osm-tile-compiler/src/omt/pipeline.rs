@@ -448,7 +448,9 @@ impl<P: Profile> Worker<'_, P> {
                     }
                     self.sources += 1;
                     let mut contribution = P::Contribution::default();
-                    profile.evaluate(&source, &mut self.features, &mut contribution);
+                    crate::stage_profile::time(crate::stage_profile::Counter::Evaluate, || {
+                        profile.evaluate(&source, &mut self.features, &mut contribution)
+                    });
                     drop(source);
                     self.feature_count += self.features.len() as u64;
                     let mut features = std::mem::take(&mut self.features);
@@ -620,6 +622,7 @@ fn work<P: Profile>(
         *lock(&shared.done) += 1;
         shared.progress.notify_all();
     }
+    crate::stage_profile::flush_layers();
     if shared.cancelled.load(Ordering::Relaxed) {
         return Err((u64::MAX, crate::control::CANCELLED.into()));
     }
