@@ -642,7 +642,7 @@ mod tests {
         assert_eq!(request.zoom, ZoomRange::new(2, 12).unwrap());
         assert_eq!(request.threads, 3);
         assert_eq!(request.archive.name, "Test");
-        assert_eq!(request.archive.gzip_level, 6);
+        assert_eq!(request.archive.gzip_level, 4);
         assert_eq!(request.languages, Some(vec!["en".to_string()]));
         assert!(request.building_levels);
         assert!(request.sar);

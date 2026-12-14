@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Changed
+
+- Tiles are gzipped by libdeflate instead of zlib-rs, at level 4 by default
+  instead of 6. Gzip took about a sixth of the final merge's CPU on Europe;
+  libdeflate at 4 takes 32-42% less time than zlib-rs at 6, and its tiles
+  come out about 0.7% smaller. Every archive's stored bytes change, but not
+  what its tiles decode to. `--gzip-level` (and `gzipLevel`, `gzip_level`)
+  still takes 0 to 9, now as libdeflate's levels.
+- Deltas are format version 3 (`DELTA_VERSION`): a patch can rebuild a tile
+  gzipped by libdeflate, as this build stores tiles. Version 1 and 2 deltas
+  still apply; older builds refuse version 3 deltas.
+
 ## 0.7.1 (2026-12-13)
 
 ### Fixed

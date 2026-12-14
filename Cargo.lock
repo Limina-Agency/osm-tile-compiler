@@ -2009,6 +2009,7 @@ dependencies = [
  "i_overlay",
  "icu_experimental",
  "libc",
+ "libdeflater",
  "libmimalloc-sys",
  "mimalloc",
  "osm-pbf-ingest",

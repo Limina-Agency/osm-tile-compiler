@@ -64,6 +64,7 @@ i_overlay = "9.2"
 geo-types = { workspace = true }
 geojson = { workspace = true }
 flate2 = { workspace = true }
+libdeflater = { workspace = true }
 pmtiles = { workspace = true, features = ["write"] }
 rayon = { workspace = true }
 crossbeam-channel = "0.5"
