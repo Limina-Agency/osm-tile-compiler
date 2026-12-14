@@ -448,9 +448,10 @@ impl<P: Profile> Worker<'_, P> {
                     }
                     self.sources += 1;
                     let mut contribution = P::Contribution::default();
-                    crate::stage_profile::time(crate::stage_profile::Counter::Evaluate, || {
-                        profile.evaluate(&source, &mut self.features, &mut contribution)
-                    });
+                    crate::stage_profile::time_sampled(
+                        crate::stage_profile::Counter::Evaluate,
+                        || profile.evaluate(&source, &mut self.features, &mut contribution),
+                    );
                     drop(source);
                     self.feature_count += self.features.len() as u64;
                     let mut features = std::mem::take(&mut self.features);

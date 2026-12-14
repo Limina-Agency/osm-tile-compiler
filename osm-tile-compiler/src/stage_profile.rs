@@ -122,6 +122,30 @@ pub(crate) fn time<T>(counter: Counter, operation: impl FnOnce() -> T) -> T {
     result
 }
 
+/// `time` for work done so often (once per OSM element, say) that reading
+/// the clock twice and adding to shared counters each time would cost
+/// more than a little: the thread counts the operations itself and times
+/// one in 16 at random, which stands for the 16.
+#[inline]
+pub(crate) fn time_sampled<T>(counter: Counter, operation: impl FnOnce() -> T) -> T {
+    if !enabled() {
+        return operation();
+    }
+    let timed = LOCAL_LAYERS
+        .try_with(|local| local.borrow_mut().timed(SAMPLED_COUNTER_ONE_IN))
+        .unwrap_or(false);
+    let started = timed.then(Instant::now);
+    let result = operation();
+    let nanos = started.map_or(0, |started| {
+        started.elapsed().as_nanos() as u64 * u64::from(SAMPLED_COUNTER_ONE_IN)
+    });
+    let _ = LOCAL_LAYERS.try_with(|local| local.borrow_mut().add_counter(counter, nanos));
+    result
+}
+
+/// See `time_sampled`.
+const SAMPLED_COUNTER_ONE_IN: u32 = 16;
+
 /// Adds one operation of `elapsed` and `bytes` to `counter`.
 #[inline]
 pub(crate) fn add(counter: Counter, elapsed: Duration, bytes: u64) {
@@ -169,22 +193,46 @@ const LAYER_SLOTS: usize = 64;
 /// Zooms past the last share it.
 const ZOOM_SLOTS: usize = 24;
 const LAYER_CELLS: usize = LayerPhase::ALL.len() * LAYER_SLOTS * ZOOM_SLOTS;
-/// Per phase, layer and zoom: operations and nanoseconds.
-static LAYER_TIMES: [[AtomicU64; 2]; LAYER_CELLS] =
-    [const { [const { AtomicU64::new(0) }; 2] }; LAYER_CELLS];
+/// Per phase, layer and zoom: operations, operations timed and their
+/// nanoseconds.
+static LAYER_TIMES: [[AtomicU64; 3]; LAYER_CELLS] =
+    [const { [const { AtomicU64::new(0) }; 3] }; LAYER_CELLS];
 /// The layer of each slot, in the order they were first seen.
 static LAYER_NAMES: Mutex<Vec<Box<str>>> = Mutex::new(Vec::new());
 /// Operations a thread adds up before it publishes them, so that threads
 /// timing the same layer and zoom don't fight over one cache line.
-const LAYER_FLUSH_EVERY: u32 = 512;
+const LAYER_FLUSH_EVERY: u32 = 4096;
+/// One render operation (a feature at a zoom) in this many is timed, at
+/// random, and the layer's time is scaled up from those: a continent has
+/// over a billion, and reading the clock twice for each cost 2% of the
+/// read stage. Every encode operation is timed.
+const RENDER_TIMED_ONE_IN: u32 = 16;
 
 /// A thread's layer times not yet added to `LAYER_TIMES`, and the slots of
 /// the layer names it has seen.
-#[derive(Default)]
 struct LocalLayers {
     slots: Vec<(Box<str>, u16)>,
-    pending: Vec<(usize, u64, u64)>,
+    /// Per cell, as in `LAYER_TIMES`.
+    pending: Box<[[u64; 3]]>,
+    touched: Vec<u16>,
+    /// `time_sampled` counters: operations and estimated nanoseconds.
+    counters: [[u64; 2]; Counter::COUNT],
     count: u32,
+    /// xorshift state, for picking the operations to time.
+    random: u32,
+}
+
+impl Default for LocalLayers {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            pending: vec![[0; 3]; LAYER_CELLS].into_boxed_slice(),
+            touched: Vec::new(),
+            counters: [[0; 2]; Counter::COUNT],
+            count: 0,
+            random: 0x9e37_79b9,
+        }
+    }
 }
 
 impl LocalLayers {
@@ -206,13 +254,26 @@ impl LocalLayers {
         slot
     }
 
-    fn add(&mut self, cell: usize, nanos: u64) {
-        match self.pending.iter_mut().find(|(c, ..)| *c == cell) {
-            Some(entry) => {
-                entry.1 += 1;
-                entry.2 += nanos;
-            }
-            None => self.pending.push((cell, 1, nanos)),
+    /// Whether to time the next operation, one in `every` at random.
+    fn timed(&mut self, every: u32) -> bool {
+        if every <= 1 {
+            return true;
+        }
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 17;
+        self.random ^= self.random << 5;
+        self.random % every == 0
+    }
+
+    fn add(&mut self, cell: usize, nanos: Option<u64>) {
+        let entry = &mut self.pending[cell];
+        if *entry == [0; 3] {
+            self.touched.push(cell as u16);
+        }
+        entry[0] += 1;
+        if let Some(nanos) = nanos {
+            entry[1] += 1;
+            entry[2] += nanos;
         }
         self.count += 1;
         if self.count >= LAYER_FLUSH_EVERY {
@@ -220,10 +281,29 @@ impl LocalLayers {
         }
     }
 
+    fn add_counter(&mut self, counter: Counter, nanos: u64) {
+        let entry = &mut self.counters[counter as usize];
+        entry[0] += 1;
+        entry[1] += nanos;
+        self.count += 1;
+        if self.count >= LAYER_FLUSH_EVERY {
+            self.flush();
+        }
+    }
+
     fn flush(&mut self) {
-        for (cell, operations, nanos) in self.pending.drain(..) {
-            LAYER_TIMES[cell][0].fetch_add(operations, Ordering::Relaxed);
-            LAYER_TIMES[cell][1].fetch_add(nanos, Ordering::Relaxed);
+        for (counter, entry) in self.counters.iter_mut().enumerate() {
+            if entry[0] > 0 {
+                let [operations, nanos] = std::mem::take(entry);
+                COUNTERS[counter][0].fetch_add(operations, Ordering::Relaxed);
+                COUNTERS[counter][1].fetch_add(nanos, Ordering::Relaxed);
+            }
+        }
+        for cell in self.touched.drain(..) {
+            let entry = std::mem::take(&mut self.pending[usize::from(cell)]);
+            for (slot, value) in LAYER_TIMES[usize::from(cell)].iter().zip(entry) {
+                slot.fetch_add(value, Ordering::Relaxed);
+            }
         }
         self.count = 0;
     }
@@ -252,17 +332,17 @@ pub(crate) fn layer_slot(layer: &str) -> Option<u16> {
         .ok()
 }
 
-/// Publishes the calling thread's layer times. Threads do so by
-/// themselves every few hundred operations and when they exit; a thread
+/// Publishes the calling thread's layer times and sampled counters. Threads do so by
+/// themselves every few thousand operations and when they exit; a thread
 /// that outlives a stage calls this at the stage's end.
 pub(crate) fn flush_layers() {
     let _ = LOCAL_LAYERS.try_with(|local| local.borrow_mut().flush());
 }
 
-/// Times one operation of a layer at a zoom until dropped, while a profile
-/// runs.
+/// Counts one operation of a layer at a zoom, and times it until dropped
+/// if it is one of those timed, while a profile runs.
 #[must_use = "a layer's work is timed until the span is dropped"]
-pub(crate) struct LayerSpan(Option<(usize, Instant)>);
+pub(crate) struct LayerSpan(Option<(usize, Option<Instant>)>);
 
 impl LayerSpan {
     #[inline]
@@ -270,7 +350,14 @@ impl LayerSpan {
         Self(slot.map(|slot| {
             let zoom = usize::from(zoom).min(ZOOM_SLOTS - 1);
             let cell = (phase as usize * LAYER_SLOTS + usize::from(slot)) * ZOOM_SLOTS + zoom;
-            (cell, Instant::now())
+            let every = match phase {
+                LayerPhase::Render => RENDER_TIMED_ONE_IN,
+                LayerPhase::Encode => 1,
+            };
+            let timed = LOCAL_LAYERS
+                .try_with(|local| local.borrow_mut().timed(every))
+                .unwrap_or(false);
+            (cell, timed.then(Instant::now))
         }))
     }
 }
@@ -279,21 +366,21 @@ impl Drop for LayerSpan {
     #[inline]
     fn drop(&mut self) {
         if let Some((cell, started)) = self.0.take() {
-            let nanos = started.elapsed().as_nanos() as u64;
+            let nanos = started.map(|started| started.elapsed().as_nanos() as u64);
             let _ = LOCAL_LAYERS.try_with(|local| local.borrow_mut().add(cell, nanos));
         }
     }
 }
 
-fn layer_times() -> Box<[[u64; 2]]> {
+fn layer_times() -> Box<[[u64; 3]]> {
     LAYER_TIMES
         .iter()
-        .map(|cell| [0, 1].map(|i| cell[i].load(Ordering::Relaxed)))
+        .map(|cell| [0, 1, 2].map(|i| cell[i].load(Ordering::Relaxed)))
         .collect()
 }
 
 /// The layers' work between two snapshots of `LAYER_TIMES`, most first.
-fn layer_reports(start: &[[u64; 2]], end: &[[u64; 2]]) -> Vec<LayerReport> {
+fn layer_reports(start: &[[u64; 3]], end: &[[u64; 3]]) -> Vec<LayerReport> {
     let names = lock(&LAYER_NAMES).clone();
     let mut reports = Vec::new();
     for phase in LayerPhase::ALL {
@@ -301,12 +388,15 @@ fn layer_reports(start: &[[u64; 2]], end: &[[u64; 2]]) -> Vec<LayerReport> {
             let mut zooms = Vec::new();
             for zoom in 0..ZOOM_SLOTS {
                 let cell = (phase as usize * LAYER_SLOTS + slot) * ZOOM_SLOTS + zoom;
-                let operations = end[cell][0].saturating_sub(start[cell][0]);
+                let [operations, timed, nanos] =
+                    [0, 1, 2].map(|i| end[cell][i].saturating_sub(start[cell][i]));
                 if operations > 0 {
+                    // Scaled up from the operations timed.
+                    let seconds = nanos as f64 / 1e9 * operations as f64 / timed.max(1) as f64;
                     zooms.push(LayerZoomReport {
                         zoom: zoom as u8,
                         operations,
-                        thread_seconds: end[cell][1].saturating_sub(start[cell][1]) as f64 / 1e9,
+                        thread_seconds: seconds,
                     });
                 }
             }
@@ -388,7 +478,7 @@ struct Started {
     process_cpu: Option<Duration>,
     driver_cpu: Option<Duration>,
     counters: [[u64; 3]; Counter::COUNT],
-    layers: Box<[[u64; 2]]>,
+    layers: Box<[[u64; 3]]>,
     #[cfg(target_os = "linux")]
     threads: linux::Snapshot,
 }
@@ -426,6 +516,8 @@ impl Drop for Stage {
         };
         let cpu = since(process_cpu(), started.process_cpu);
         let driver = since(thread_cpu(), started.driver_cpu);
+        // The driver may have timed layers and sampled counters too.
+        flush_layers();
         let end_counters = counters();
         let counters = Counter::ALL
             .iter()
@@ -443,8 +535,6 @@ impl Drop for Stage {
                 })
             })
             .collect();
-        // The driver may have timed layers too.
-        flush_layers();
         let layers = layer_reports(&started.layers, &layer_times());
         #[cfg(target_os = "linux")]
         let (thread_groups, peak_rss) = linux::end_stage(&started.threads);
