@@ -21,8 +21,9 @@ name: Europe sharded compile
 # the same way, one after the other on the same runner. Both archives are
 # digested tile by tile (benchmarks/identity/digest.py) and compared, so the
 # run checks that head's output is byte-identical to base's and measures
-# both on the same data and hardware. Head runs first and keeps the shards;
-# base deletes them as it reads them. The job fails if the tiles differ.
+# both on the same data and hardware. The first to compile (ORDER) keeps the
+# shards; the second deletes them as it reads them. The job fails if the
+# tiles differ.
 #
 # Runs on a push to this branch, or by hand. Only the reports are kept unless
 # upload_archive is set (then head's archive).
@@ -79,6 +80,8 @@ env:
   # The compiler head is compared with: perf/tile-cpu's base, the Europe
   # read and disk branch (perf/europe-read-disk-unified) merged with main.
   BASE_REF: 518f33bc88b83a8b0a5640790bd9d41d8841fefe
+  # Which compiles first (and keeps the shards for the other).
+  ORDER: base head
   DATA: /data
   LOGS: ${{ github.workspace }}/logs
   CARGO_TERM_COLOR: never
@@ -270,17 +273,19 @@ jobs:
           rm "$DATA/$NAME.osm.pbf"
           df -h "$DATA"
 
-      # Head first, keeping the shards for base, which then deletes each
-      # shard once read, as the single-compile workflow does.
-      - name: Compile the shards with head, then base
+      # The first keeps the shards for the second, which then deletes each
+      # shard once read, as the single-compile workflow does. ORDER says
+      # which goes first; the run of 2026-12-14 went head first.
+      - name: Compile the shards with both compilers
         run: |
           mkdir -p "$DATA/sources"
           export OTC_SHARDS="$(cat "$DATA/shards/shards.spec")"
           export OTC_GLOBAL_RELATIONS="$DATA/shards/relations.osm.pbf"
           omit=()
           [ "$OMIT_SOURCES" != none ] && omit=(--omit-sources "$OMIT_SOURCES")
-          for side in head base; do
-            export OTC_SHARDS_DELETE=$([ "$side" = base ] && echo 1 || echo 0)
+          first=${ORDER%% *}
+          for side in $ORDER; do
+            export OTC_SHARDS_DELETE=$([ "$side" = "$first" ] && echo 0 || echo 1)
             mkdir -p "$DATA/tmp"
             echo "== $side ($(date -u +%FT%TZ))"
             set +e
@@ -307,6 +312,7 @@ jobs:
             else
               rm "$DATA/base.pmtiles"
             fi
+            rm -rf "$DATA/tmp"
             df -h "$DATA"
           done
 
