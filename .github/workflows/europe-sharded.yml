@@ -16,12 +16,20 @@ name: Europe sharded compile
 # with profile-guided optimization (scripts/pgo.sh), unless the build input
 # says otherwise.
 #
+# A/B mode (this branch): the same shards are compiled twice, by this
+# branch's compiler ("head") and by the one at BASE_REF ("base"), each built
+# the same way, one after the other on the same runner. Both archives are
+# digested tile by tile (benchmarks/identity/digest.py) and compared, so the
+# run checks that head's output is byte-identical to base's and measures
+# both on the same data and hardware. Head runs first and keeps the shards;
+# base deletes them as it reads them. The job fails if the tiles differ.
+#
 # Runs on a push to this branch, or by hand. Only the reports are kept unless
-# upload_archive is set.
+# upload_archive is set (then head's archive).
 
 on:
   push:
-    branches: [ci/europe-sharded-run]
+    branches: [ci/europe-tile-cpu]
   workflow_dispatch:
     inputs:
       area:
@@ -68,6 +76,9 @@ env:
     https://download.openstreetmap.fr/extracts/europe/poland/malopolskie-latest.osm.pbf
   # Where the extract is downloaded from: a mirror of download.geofabrik.de.
   MIRROR: ${{ inputs.mirror || 'https://ftp5.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de' }}
+  # The compiler head is compared with: perf/tile-cpu's base, the Europe
+  # read and disk branch (perf/europe-read-disk-unified) merged with main.
+  BASE_REF: 518f33bc88b83a8b0a5640790bd9d41d8841fefe
   DATA: /data
   LOGS: ${{ github.workspace }}/logs
   CARGO_TERM_COLOR: never
@@ -93,6 +104,10 @@ jobs:
           path: compiler
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.BASE_REF }}
+          path: base
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
           repository: Limina-Agency/osm-pbf-ingest
           ref: main
           path: ingest
@@ -106,7 +121,7 @@ jobs:
           [ -x /usr/bin/time ] || sudo apt-get install -y -q time
           (cd compiler && rustup toolchain install && rustup component add llvm-tools)
           (cd ingest && rustup toolchain install && cargo build --release --locked --example split_shards)
-          (cd compiler && git rev-parse HEAD; cd ../ingest && git rev-parse HEAD) | tee "$LOGS/revisions.txt"
+          (cd compiler && git rev-parse HEAD; cd ../base && git rev-parse HEAD; cd ../ingest && git rev-parse HEAD) | tee "$LOGS/revisions.txt"
           df -h
 
       - name: Pool the free disk space into one volume
@@ -151,46 +166,57 @@ jobs:
       # connections on 2026-12-12, so it trains on openstreetmap.fr's Paris
       # and Malopolskie (PGO_TRAIN). The training compiles fetch the datasets
       # into $DATA/sources, which the compile below then reuses.
-      - name: Build the compiler (${{ env.BUILD }})
+      # Both compilers are built the same way, from the same training
+      # extracts, which are downloaded once.
+      - name: Build the compilers (${{ env.BUILD }})
         run: |
           start=$(date +%s)
           export CARGO_TARGET_DIR="$DATA/target"
           host=$(rustc -vV | sed -n 's/^host: //p')
           mkdir -p "$DATA/bin" "$DATA/sources"
-          cd compiler
-          case "$BUILD" in
-            pgo)
-              mkdir -p "$DATA/pgo-train"
-              # openstreetmap.fr's extracts carry no box in their header, which
-              # a compile without --bounds needs: osmium writes the data's.
-              sudo apt-get update -q > /dev/null && sudo apt-get install -y -q osmium-tool > /dev/null
-              train=()
-              for url in $PGO_TRAIN; do
-                file="$DATA/pgo-train/$(basename "$url")"
-                raw="$DATA/pgo-train/raw-$(basename "$url")"
-                curl -fsSL --retry 10 --retry-connrefused --retry-delay 30 -o "$raw" "$url"
-                box=$(osmium fileinfo -e -g data.bbox "$raw" | tr -d '()')
-                osmium extract -b "$box" -s simple --set-bounds -o "$file" "$raw"
-                rm "$raw"
-                train+=("$file")
-              done
-              TARGET=$host PGO_DIR="$DATA/pgo" PGO_SOURCES="$DATA/sources" scripts/pgo.sh "${train[@]}"
-              cp "$CARGO_TARGET_DIR/$host/dist/osm-tile-compiler" "$DATA/bin/"
-              rm -rf "$DATA/pgo" "$DATA/pgo-train"
-              ;;
-            dist)
-              cargo build --profile dist --locked -p osm-tile-compiler
-              cp "$CARGO_TARGET_DIR/dist/osm-tile-compiler" "$DATA/bin/"
-              ;;
-            *)
-              cargo build --release --locked -p osm-tile-compiler
-              cp "$CARGO_TARGET_DIR/release/osm-tile-compiler" "$DATA/bin/"
-              ;;
-          esac
-          rm -rf "$CARGO_TARGET_DIR" ~/.cargo/registry/src
-          echo "compiler_build=$BUILD compiler_build_seconds=$(( $(date +%s) - start ))" | tee -a "$LOGS/timings.txt"
-          echo "OTC=$DATA/bin/osm-tile-compiler" >> "$GITHUB_ENV"
-          "$DATA/bin/osm-tile-compiler" --version
+          train=()
+          if [ "$BUILD" = pgo ]; then
+            mkdir -p "$DATA/pgo-train"
+            # openstreetmap.fr's extracts carry no box in their header, which
+            # a compile without --bounds needs: osmium writes the data's.
+            sudo apt-get update -q > /dev/null && sudo apt-get install -y -q osmium-tool > /dev/null
+            for url in $PGO_TRAIN; do
+              file="$DATA/pgo-train/$(basename "$url")"
+              raw="$DATA/pgo-train/raw-$(basename "$url")"
+              curl -fsSL --retry 10 --retry-connrefused --retry-delay 30 -o "$raw" "$url"
+              box=$(osmium fileinfo -e -g data.bbox "$raw" | tr -d '()')
+              osmium extract -b "$box" -s simple --set-bounds -o "$file" "$raw"
+              rm "$raw"
+              train+=("$file")
+            done
+          fi
+          for side in head base; do
+            src=compiler
+            [ "$side" = base ] && src=base
+            (
+              cd "$src"
+              case "$BUILD" in
+                pgo)
+                  TARGET=$host PGO_DIR="$DATA/pgo" PGO_SOURCES="$DATA/sources" scripts/pgo.sh "${train[@]}"
+                  cp "$CARGO_TARGET_DIR/$host/dist/osm-tile-compiler" "$DATA/bin/$side"
+                  rm -rf "$DATA/pgo"
+                  ;;
+                dist)
+                  cargo build --profile dist --locked -p osm-tile-compiler
+                  cp "$CARGO_TARGET_DIR/dist/osm-tile-compiler" "$DATA/bin/$side"
+                  ;;
+                *)
+                  cargo build --release --locked -p osm-tile-compiler
+                  cp "$CARGO_TARGET_DIR/release/osm-tile-compiler" "$DATA/bin/$side"
+                  ;;
+              esac
+            )
+            rm -rf "$CARGO_TARGET_DIR"
+            "$DATA/bin/$side" --version
+          done
+          rm -rf "$DATA/pgo-train" ~/.cargo/registry/src
+          echo "compiler_build=$BUILD compilers_build_seconds=$(( $(date +%s) - start ))" | tee -a "$LOGS/timings.txt"
+          echo "OTC=$DATA/bin/head" >> "$GITHUB_ENV"
           du -sh "$DATA/sources"
           df -h "$DATA"
 
@@ -244,34 +270,75 @@ jobs:
           rm "$DATA/$NAME.osm.pbf"
           df -h "$DATA"
 
-      - name: Compile the shards
+      # Head first, keeping the shards for base, which then deletes each
+      # shard once read, as the single-compile workflow does.
+      - name: Compile the shards with head, then base
         run: |
-          mkdir -p "$DATA/tmp" "$DATA/sources"
+          mkdir -p "$DATA/sources"
           export OTC_SHARDS="$(cat "$DATA/shards/shards.spec")"
           export OTC_GLOBAL_RELATIONS="$DATA/shards/relations.osm.pbf"
-          # Each shard but the first (the input named below) is deleted once
-          # read, so the shards' disk goes to the sort runs and the archive.
-          export OTC_SHARDS_DELETE=1
           omit=()
           [ "$OMIT_SOURCES" != none ] && omit=(--omit-sources "$OMIT_SOURCES")
-          set +e
-          /usr/bin/time -v -o "$LOGS/compile.time" \
-            "$OTC" compile "$DATA/shards/shard-00.osm.pbf" \
-            --output "$DATA/$NAME.pmtiles" --temp-dir "$DATA/tmp" --sources "$DATA/sources" --fetch \
-            "${omit[@]}" --threads 4 --bounds $(cat "$LOGS/bounds.txt") --json \
-            --profile "$LOGS/compile-profile.json" > "$LOGS/compile.json" 2> "$LOGS/compile.err"
-          status=$?
-          set -e
-          grep -v '^warning' "$LOGS/compile.err" | tail -40
-          grep -E "Maximum resident|Elapsed|Exit status" "$LOGS/compile.time"
-          exit $status
+          for side in head base; do
+            export OTC_SHARDS_DELETE=$([ "$side" = base ] && echo 1 || echo 0)
+            mkdir -p "$DATA/tmp"
+            echo "== $side ($(date -u +%FT%TZ))"
+            set +e
+            /usr/bin/time -v -o "$LOGS/$side-compile.time" \
+              "$DATA/bin/$side" compile "$DATA/shards/shard-00.osm.pbf" \
+              --output "$DATA/$side.pmtiles" --temp-dir "$DATA/tmp" --sources "$DATA/sources" --fetch \
+              "${omit[@]}" --threads 4 --bounds $(cat "$LOGS/bounds.txt") --json \
+              --profile "$LOGS/$side-compile-profile.json" > "$LOGS/$side-compile.json" 2> "$LOGS/$side-compile.err"
+            status=$?
+            set -e
+            grep -v '^warning' "$LOGS/$side-compile.err" | tail -45
+            grep -E "Maximum resident|Elapsed|Exit status" "$LOGS/$side-compile.time"
+            [ $status -eq 0 ] || exit $status
+            rm -rf "$DATA/tmp"
+            ls -l "$DATA/$side.pmtiles" | tee "$LOGS/$side-archive.txt"
+            sha256sum "$DATA/$side.pmtiles" | tee -a "$LOGS/$side-archive.txt"
+            start=$(date +%s)
+            python3 compiler/benchmarks/identity/digest.py "$DATA/$side.pmtiles" \
+              --json "$LOGS/$side-digest.json" --tiles "$DATA/$side.tiles"
+            echo "${side}_digest_seconds=$(( $(date +%s) - start ))" | tee -a "$LOGS/timings.txt"
+            if [ "$side" = head ]; then
+              "$DATA/bin/head" inspect "$DATA/head.pmtiles" > "$LOGS/inspect.txt" 2>&1 || true
+              [ "${{ inputs.upload_archive }}" = true ] || rm "$DATA/head.pmtiles"
+            else
+              rm "$DATA/base.pmtiles"
+            fi
+            df -h "$DATA"
+          done
 
-      - name: Archive summary
+      - name: Compare head with base
         run: |
-          ls -l "$DATA/$NAME.pmtiles" | tee "$LOGS/archive.txt"
-          sha256sum "$DATA/$NAME.pmtiles" | tee -a "$LOGS/archive.txt"
-          "$OTC" inspect "$DATA/$NAME.pmtiles" > "$LOGS/inspect.txt" 2>&1 || true
-          head -60 "$LOGS/inspect.txt"
+          set +e
+          python3 compiler/benchmarks/identity/digest.py --compare \
+            "$LOGS/base-digest.json" "$LOGS/head-digest.json" \
+            --tiles "$DATA/base.tiles" "$DATA/head.tiles" --limit 50 | tee "$LOGS/compare.txt"
+          status=${PIPESTATUS[0]}
+          set -e
+          python3 - "$LOGS" <<'PY' | tee "$LOGS/ab.txt"
+          import json, sys
+          logs = sys.argv[1]
+          def load(side):
+              d = json.load(open(f"{logs}/{side}-compile-profile.json"))
+              stages = {}
+              for s in d["stages"]:
+                  a = stages.setdefault(s["name"], [0.0, 0.0])
+                  a[0] += s["wall_seconds"]
+                  a[1] += s["cpu_seconds"] or 0.0
+              return d, stages
+          (bd, bs), (hd, hs) = load("base"), load("head")
+          print(f"{'':24} {'base wall':>10} {'head wall':>10} {'change':>7} {'base cpu':>10} {'head cpu':>10} {'change':>7}")
+          rows = [("total", (bd["total_seconds"], bd["process_cpu_seconds"]), (hd["total_seconds"], hd["process_cpu_seconds"]))]
+          rows += [(n, bs[n], hs.get(n, [0, 0])) for n in bs]
+          for name, b, h in rows:
+              ch = lambda x, y: f"{(y / x - 1) * 100:+.1f}%" if x else "-"
+              print(f"{name:24} {b[0]:10.1f} {h[0]:10.1f} {ch(b[0], h[0]):>7} {b[1]:10.1f} {h[1]:10.1f} {ch(b[1], h[1]):>7}")
+          print(f"peak RSS: base {bd['peak_rss_bytes'] / 2**30:.2f} GiB, head {hd['peak_rss_bytes'] / 2**30:.2f} GiB")
+          PY
+          exit $status
 
       - name: Keep the reports
         if: always()
@@ -285,5 +352,5 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive
-          path: ${{ env.DATA }}/${{ env.NAME }}.pmtiles
+          path: ${{ env.DATA }}/head.pmtiles
           compression-level: 0
