@@ -9,6 +9,7 @@ use super::record_codec::{
 use super::render::Record;
 use super::spill::{RunReader, RunWriter};
 use crate::control::Control;
+use crate::stage_profile::Counter;
 use crate::{
     ArchiveCenter, CompileBounds, TileFormat,
     archive::ArchiveOptions,
@@ -1869,6 +1870,7 @@ fn encode_ordered<J: Send, R: Send, S, W: FnMut(R) -> Result<(), String>>(
                             break;
                         }
                     }
+                    crate::stage_profile::flush_layers();
                 })
                 .map_err(|e| format!("Start OMT tile encoder: {e}"))?;
         }
@@ -2304,6 +2306,17 @@ impl EncodeTimings {
         }
     }
 }
+/// Runs `operation`, timed by the stage profile's `counter` while a profile
+/// runs and by `accumulator` in benchmark-profiling builds.
+#[inline]
+fn timed<T>(
+    counter: Counter,
+    accumulator: &mut crate::profiling::Accumulator,
+    operation: impl FnOnce() -> T,
+) -> T {
+    crate::stage_profile::time(counter, || accumulator.measure(operation))
+}
+
 /// An encoded tile and the uncompressed size of each of its layers.
 struct EncodedTile {
     bytes: Vec<u8>,
@@ -2326,28 +2339,32 @@ fn encode_layer_records(
     // OpenMapTiles' post-processing goes by its layer names, which another
     // schema's layers may share.
     if omt_rules {
-        records = timings.density.measure(|| point_density(records));
-        records = timings
-            .geometry
-            .measure(|| merge_geometries_controlled(records, top, control))?;
+        records = timed(Counter::EncodeMerge, &mut timings.density, || {
+            point_density(records)
+        });
+        records = timed(Counter::EncodeMerge, &mut timings.geometry, || {
+            merge_geometries_controlled(records, top, control)
+        })?;
     }
-    let layer = timings
-        .dictionaries
-        .measure(|| encode_layer(name, &records))
-        .map_err(|e| format!("Failed to encode layer {name}: {e}"))?;
+    let layer = timed(Counter::EncodeBuild, &mut timings.dictionaries, || {
+        encode_layer(name, &records)
+    })
+    .map_err(|e| format!("Failed to encode layer {name}: {e}"))?;
     if layer.num_features() == 0 {
         return Ok(None);
     }
-    let mvt = timings.protobuf_gzip.measure(|| layer.encode());
+    let mvt = timed(Counter::EncodeProtobuf, &mut timings.protobuf_gzip, || {
+        layer.encode()
+    });
     match tile_format {
         TileFormat::Mvt => Ok(Some(mvt)),
         // The MVT layer is transcoded, so that both formats hold the same
         // features down to the coordinate.
         TileFormat::Mlt => {
-            let mlt = timings
-                .mlt
-                .measure(|| crate::mlt::from_mvt(&mvt))
-                .map_err(|e| format!("Failed to encode layer {name} as MLT: {e}"))?;
+            let mlt = timed(Counter::EncodeMlt, &mut timings.mlt, || {
+                crate::mlt::from_mvt(&mvt)
+            })
+            .map_err(|e| format!("Failed to encode layer {name} as MLT: {e}"))?;
             Ok((!mlt.is_empty()).then_some(mlt))
         }
     }
@@ -2363,10 +2380,10 @@ fn finish_tile(
     if sizes.is_empty() {
         return Ok(None);
     }
-    let bytes = timings
-        .protobuf_gzip
-        .measure(|| gzip.gzip(&tile))
-        .map_err(|e| format!("Failed to gzip a tile: {e}"))?;
+    let bytes = timed(Counter::EncodeGzip, &mut timings.protobuf_gzip, || {
+        gzip.gzip(&tile)
+    })
+    .map_err(|e| format!("Failed to gzip a tile: {e}"))?;
     Ok(Some(EncodedTile {
         bytes,
         layers: sizes,
@@ -2406,6 +2423,7 @@ fn encode_job(
     if let Some(key) = &memo_key
         && let Some(tile) = scratch.memo.get(key)
     {
+        crate::stage_profile::add(Counter::EncodeRepeat, std::time::Duration::ZERO, 0);
         return Ok((tile, None));
     }
     // Records arrive sorted by layer, so each layer is one run of them.
@@ -2479,6 +2497,12 @@ fn encode_job(
     let mut old_layers: Option<Vec<u8>> = None;
     let mut tile = Vec::new();
     let mut sizes = Vec::new();
+    // Only the profile reads it.
+    let zoom = if crate::stage_profile::enabled() {
+        pmtiles::TileId::new(id).map_or(0, |id| pmtiles::TileCoord::from(id).z())
+    } else {
+        0
+    };
     let mut entries = Vec::with_capacity(if hashing { groups.len() } else { 0 });
     for (index, (layer, records)) in groups.into_iter().enumerate() {
         let name = layer.name();
@@ -2512,7 +2536,12 @@ fn encode_job(
             }
             _ => {
                 count(|c| &c.layers_encoded, 1);
-                let records = timings.decode.measure(|| {
+                let _span = crate::stage_profile::LayerSpan::start(
+                    crate::stage_profile::LayerPhase::Encode,
+                    crate::stage_profile::layer_slot(name),
+                    zoom,
+                );
+                let records = timed(Counter::EncodeDecode, &mut timings.decode, || {
                     records
                         .into_iter()
                         .map(EncodedRecord::decode)
