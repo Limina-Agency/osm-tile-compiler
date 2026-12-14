@@ -82,6 +82,9 @@ env:
   BASE_REF: 518f33bc88b83a8b0a5640790bd9d41d8841fefe
   # Which compiles first (and keeps the shards for the other).
   ORDER: base head
+  # Whether both compiles run with --profile, which costs head a little
+  # more than base (its profiler times more). Off measures what ships.
+  PROFILE: false
   DATA: /data
   LOGS: ${{ github.workspace }}/logs
   CARGO_TERM_COLOR: never
@@ -275,7 +278,7 @@ jobs:
 
       # The first keeps the shards for the second, which then deletes each
       # shard once read, as the single-compile workflow does. ORDER says
-      # which goes first; the run of 2026-12-14 went head first.
+      # which goes first; run 1 (2026-12-14) went head first, run 2 base first.
       - name: Compile the shards with both compilers
         run: |
           mkdir -p "$DATA/sources"
@@ -288,13 +291,27 @@ jobs:
             export OTC_SHARDS_DELETE=$([ "$side" = "$first" ] && echo 0 || echo 1)
             mkdir -p "$DATA/tmp"
             echo "== $side ($(date -u +%FT%TZ))"
+            profile=()
+            [ "$PROFILE" = true ] && profile=(--profile "$LOGS/$side-compile-profile.json")
             set +e
+            date +%s.%N > "$LOGS/$side-start.txt"
             /usr/bin/time -v -o "$LOGS/$side-compile.time" \
               "$DATA/bin/$side" compile "$DATA/shards/shard-00.osm.pbf" \
               --output "$DATA/$side.pmtiles" --temp-dir "$DATA/tmp" --sources "$DATA/sources" --fetch \
               "${omit[@]}" --threads 4 --bounds $(cat "$LOGS/bounds.txt") --json \
-              --profile "$LOGS/$side-compile-profile.json" > "$LOGS/$side-compile.json" 2> "$LOGS/$side-compile.err"
+              "${profile[@]}" > "$LOGS/$side-compile.json" 2> "$LOGS/$side-compile.err" &
+            timer=$!
+            # The compiler's CPU seconds every 2 s, so that the stages' CPU
+            # is known without --profile: time, user + system ticks.
+            while kill -0 $timer 2>/dev/null; do
+              child=$(pgrep -P $timer | head -1)
+              [ -n "$child" ] && awk -v t="$(date +%s.%N)" '{print t, $14 + $15}' "/proc/$child/stat" 2>/dev/null
+              sleep 2
+            done > "$LOGS/$side-cpu.log" &
+            sampler=$!
+            wait $timer
             status=$?
+            wait $sampler
             set -e
             grep -v '^warning' "$LOGS/$side-compile.err" | tail -45
             grep -E "Maximum resident|Elapsed|Exit status" "$LOGS/$side-compile.time"
@@ -325,24 +342,37 @@ jobs:
           status=${PIPESTATUS[0]}
           set -e
           python3 - "$LOGS" <<'PY' | tee "$LOGS/ab.txt"
-          import json, sys
+          import json, re, sys
           logs = sys.argv[1]
           def load(side):
-              d = json.load(open(f"{logs}/{side}-compile-profile.json"))
-              stages = {}
-              for s in d["stages"]:
-                  a = stages.setdefault(s["name"], [0.0, 0.0])
-                  a[0] += s["wall_seconds"]
-                  a[1] += s["cpu_seconds"] or 0.0
-              return d, stages
-          (bd, bs), (hd, hs) = load("base"), load("head")
-          print(f"{'':24} {'base wall':>10} {'head wall':>10} {'change':>7} {'base cpu':>10} {'head cpu':>10} {'change':>7}")
-          rows = [("total", (bd["total_seconds"], bd["process_cpu_seconds"]), (hd["total_seconds"], hd["process_cpu_seconds"]))]
-          rows += [(n, bs[n], hs.get(n, [0, 0])) for n in bs]
-          for name, b, h in rows:
-              ch = lambda x, y: f"{(y / x - 1) * 100:+.1f}%" if x else "-"
-              print(f"{name:24} {b[0]:10.1f} {h[0]:10.1f} {ch(b[0], h[0]):>7} {b[1]:10.1f} {h[1]:10.1f} {ch(b[1], h[1]):>7}")
-          print(f"peak RSS: base {bd['peak_rss_bytes'] / 2**30:.2f} GiB, head {hd['peak_rss_bytes'] / 2**30:.2f} GiB")
+              start = float(open(f"{logs}/{side}-start.txt").read())
+              samples = [tuple(map(float, l.split())) for l in open(f"{logs}/{side}-cpu.log") if l.strip()]
+              time = open(f"{logs}/{side}-compile.time").read()
+              grab = lambda key: float(re.search(rf"{key}: ([0-9.]+)", time).group(1))
+              cpu_total = grab("User time \\(seconds\\)") + grab("System time \\(seconds\\)")
+              rss = grab("Maximum resident set size \\(kbytes\\)") * 1024
+              marks = [(float(m.group(1)), m.group(2)) for m in
+                       re.finditer(r"^\[ *([0-9.]+)s\] (.*)$", open(f"{logs}/{side}-compile.err").read(), re.M)]
+              summary = json.load(open(f"{logs}/{side}-compile.json"))
+              total = summary["total_seconds"]
+              def cpu_at(t):
+                  # Ticks (1/100 s) of the last sample at or before start + t.
+                  at = [c for (when, c) in samples if when <= start + t]
+                  return at[-1] / 100 if at else 0.0
+              stages = []
+              for i, (t, name) in enumerate(marks):
+                  end = marks[i + 1][0] if i + 1 < len(marks) else None
+                  wall = (end if end is not None else total) - t
+                  cpu = (cpu_at(end) if end is not None else cpu_total) - cpu_at(t)
+                  stages.append((name, wall, cpu))
+              return total, cpu_total, rss, stages
+          (bt, bc, br, bs), (ht, hc, hr, hs) = load("base"), load("head")
+          ch = lambda x, y: f"{(y / x - 1) * 100:+.1f}%" if x else "-"
+          print(f"{'':40} {'base wall':>10} {'head wall':>10} {'change':>7} {'base cpu':>10} {'head cpu':>10} {'change':>7}")
+          rows = [("total", bt, ht, bc, hc)] + [(b[0], b[1], h[1], b[2], h[2]) for b, h in zip(bs, hs)]
+          for name, bw, hw, bcpu, hcpu in rows:
+              print(f"{name[:40]:40} {bw:10.1f} {hw:10.1f} {ch(bw, hw):>7} {bcpu:10.1f} {hcpu:10.1f} {ch(bcpu, hcpu):>7}")
+          print(f"peak RSS: base {br / 2**30:.2f} GiB, head {hr / 2**30:.2f} GiB (stage CPU from 2 s samples)")
           PY
           exit $status
 
