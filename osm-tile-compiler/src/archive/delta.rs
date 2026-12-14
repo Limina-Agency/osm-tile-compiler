@@ -21,13 +21,15 @@
 //!   0x02 literal  varint length, then that many bytes
 //!   0x03 patch    varint offset, varint length: an old tile's stored bytes;
 //!                 u8 its compression (1 none, 2 gzip); u8 how the new tile
-//!                 is stored (a gzip level, or 255 for no compression);
+//!                 is stored: 255 for no compression, 0 to 9 for zlib-rs
+//!                 gzip at that level (as compilers up to 0.7 stored tiles),
+//!                 or (version 3) 64 + a level, 0 to 9, for libdeflate gzip;
 //!                 varint the new tile's stored length; varint patch length,
 //!                 then the patch (`tile_patch`)
-//! signatures   (version 2) each 97 bytes: u8 algorithm (1 ed25519), the
+//! signatures   (version 2 on) each 97 bytes: u8 algorithm (1 ed25519), the
 //!              32-byte public key, the 64-byte signature
-//! count        (version 2) u32, the number of signatures
-//! magic        (version 2) 8 bytes "OTCSIGNS"
+//! count        (version 2 on) u32, the number of signatures
+//! magic        (version 2 on) 8 bytes "OTCSIGNS"
 //! ```
 //!
 //! The operations, run in order, write the new archive from its first byte to
@@ -41,7 +43,9 @@
 //! written, and by more than one key. `apply` with trusted keys reads the
 //! delta once to check its signatures before it writes anything, and checks
 //! the span again as it applies it. A version 1 delta, which has no footer,
-//! still applies, as an unsigned delta.
+//! still applies, as an unsigned delta. Version 3 added the libdeflate
+//! levels, so that an older build refuses a delta whose tiles it could not
+//! gzip as the new archive stores them, rather than calling it corrupt.
 //!
 //! A changed tile travels as a patch against the old tile at the same
 //! position when the new tile's stored bytes can be reproduced from its
@@ -61,7 +65,7 @@ use std::path::{Path, PathBuf};
 /// The manifest's `format`.
 pub const DELTA_FORMAT: &str = "osm-tile-compiler-delta";
 /// The file layout's version; see `docs/formats.md` for when it changes.
-pub const DELTA_VERSION: u32 = 2;
+pub const DELTA_VERSION: u32 = 3;
 const MAGIC: &[u8; 8] = b"OTCDELTA";
 const FOOTER_MAGIC: &[u8; 8] = b"OTCSIGNS";
 /// A signature in the footer: algorithm, public key, signature.
@@ -105,7 +109,7 @@ pub struct DeltaManifest {
     /// Always `DELTA_FORMAT`.
     pub format: String,
     /// The layout's version: `DELTA_VERSION` for deltas this build writes,
-    /// or 1.
+    /// or an earlier one.
     pub version: u32,
     /// The archive the delta applies to.
     pub base: ArchiveDigest,
@@ -367,7 +371,8 @@ struct TilePatch {
     base: Segment,
     /// The base tile's compression, as the PMTiles header codes it.
     base_compression: u8,
-    /// How the rebuilt tile is stored: a gzip level, or `STORED`.
+    /// How the rebuilt tile is stored: a level code (see `encode_tile`), or
+    /// `STORED`.
     level: u8,
     /// The rebuilt tile's stored size.
     target_length: u64,
@@ -376,6 +381,22 @@ struct TilePatch {
 
 /// A patch's `level` for tiles stored without compression.
 const STORED: u8 = 255;
+/// A patch's `level` for libdeflate at level 0 (`crate::tile_gzip`); 1 to 9
+/// follow it. Levels 0 to 9 are zlib-rs (`flate2`) at that level.
+const LIBDEFLATE: u8 = 64;
+/// How many gzip level codes there are: zlib-rs and libdeflate, 0 to 9.
+const LEVEL_CODES: usize = 20;
+/// Where a gzip level code's answer goes in a `[_; LEVEL_CODES]`, or `None`
+/// for a code no tile is stored with.
+fn level_slot(level: u8) -> Option<usize> {
+    match level {
+        0..=9 => Some(usize::from(level)),
+        _ if (LIBDEFLATE..=LIBDEFLATE + 9).contains(&level) => {
+            Some(10 + usize::from(level - LIBDEFLATE))
+        }
+        _ => None,
+    }
+}
 /// No tile, decoded, is larger; a delta asking for more is corrupt.
 const MAX_TILE_BYTES: usize = 256 << 20;
 
@@ -413,10 +434,17 @@ fn decode_tile(bytes: &[u8], compression: u8) -> Option<Vec<u8>> {
     }
 }
 
-/// Stores a decoded tile as the compiler does: gzip at `level`, or as it is.
+/// Stores a decoded tile as a compiler does: as it is (`STORED`), gzipped
+/// by libdeflate at `level - LIBDEFLATE` as this compiler gzips tiles, or by
+/// zlib-rs at `level` as compilers up to 0.7 did. `level` is one
+/// `level_slot` knows.
 fn encode_tile(raw: &[u8], level: u8) -> Vec<u8> {
     if level == STORED {
         return raw.to_vec();
+    }
+    if level >= LIBDEFLATE {
+        return crate::tile_gzip::gzip(raw, u32::from(level - LIBDEFLATE))
+            .expect("libdeflate's output buffer holds its bound");
     }
     let mut encoder = flate2::write::GzEncoder::new(
         Vec::with_capacity(raw.len() / 2),
@@ -458,19 +486,26 @@ fn read_at(file: &File, offset: u64, length: u64) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The first gzip level, tried in the order `first`, 6, then 0 to 9, that
-/// `reproduces`; `tried` remembers each level's answer so no level is
-/// encoded twice for a tile.
+/// The first gzip level code, tried in the order `first`, libdeflate at the
+/// default level, then at 0 to 9, then zlib-rs at 6, then at 0 to 9, that
+/// `reproduces`; `tried` remembers each code's answer so no code is encoded
+/// twice for a tile.
 fn find_level(
     first: Option<u8>,
-    tried: &mut [Option<bool>; 10],
+    tried: &mut [Option<bool>; LEVEL_CODES],
     mut reproduces: impl FnMut(u8) -> bool,
 ) -> Option<u8> {
+    let default = LIBDEFLATE + crate::tile_gzip::DEFAULT_LEVEL as u8;
     first
         .into_iter()
+        .chain([default])
+        .chain(LIBDEFLATE..=LIBDEFLATE + 9)
         .chain([6])
         .chain(0..=9)
-        .find(|&level| *tried[usize::from(level)].get_or_insert_with(|| reproduces(level)))
+        .find(|&level| {
+            level_slot(level)
+                .is_some_and(|slot| *tried[slot].get_or_insert_with(|| reproduces(level)))
+        })
 }
 
 /// What patching one changed tile would give, worked out without the
@@ -488,8 +523,8 @@ enum Trial {
     Unreproducible,
     Reproducible {
         base: Segment,
-        /// Each gzip level's answer, for the levels tried so far.
-        tried: [Option<bool>; 10],
+        /// Each gzip level code's answer, for the codes tried so far.
+        tried: [Option<bool>; LEVEL_CODES],
         /// The patch, when it is smaller than the tile and rebuilds it.
         patch: Option<Vec<u8>>,
     },
@@ -541,7 +576,7 @@ impl Patcher<'_> {
         ) else {
             return Trial::Unpatchable;
         };
-        let mut tried = [None; 10];
+        let mut tried = [None; LEVEL_CODES];
         if self.target_compression != 1
             && find_level(guess, &mut tried, |level| {
                 encode_tile(&new, level) == stored
@@ -1307,9 +1342,9 @@ fn read_manifest_from(input: &mut impl Read) -> Result<DeltaManifest, String> {
         return Err("not a delta archive".into());
     }
     let version = u32::from_le_bytes(lead[8..12].try_into().unwrap());
-    if version != 1 && version != DELTA_VERSION {
+    if !(1..=DELTA_VERSION).contains(&version) {
         return Err(format!(
-            "delta version {version} is not supported; this build reads versions 1 and {DELTA_VERSION}"
+            "delta version {version} is not supported; this build reads versions 1 to {DELTA_VERSION}"
         ));
     }
     let length = u32::from_le_bytes(lead[12..16].try_into().unwrap());
@@ -1420,7 +1455,7 @@ fn read_step(
             if *written + length > manifest.target.bytes || patch_length > length {
                 return Err(corrupt("it writes past the new archive's size"));
             }
-            if level != STORED && level > 9 {
+            if level != STORED && level_slot(level).is_none() {
                 return Err(corrupt("a patch names an unknown compression"));
             }
             let mut patch = vec![0; patch_length as usize];
@@ -1708,7 +1743,7 @@ mod tests {
                 .collect();
             encode_tile(&raw, level)
         };
-        for level in [6, 9, 1] {
+        for level in [LIBDEFLATE + 4, LIBDEFLATE + 1, 6, 9, 1] {
             let (a, b, c) = (tile("", 6), tile("an edit", level), tile("other", level));
             let report = round_trip(&[(0, &a), (1, &a), (2, &a)], &[(0, &a), (1, &b), (2, &c)]);
             assert_eq!(report.manifest.patched_tiles, 2, "{report:?}");
@@ -1803,7 +1838,8 @@ mod tests {
             .collect();
         let target: Vec<(u64, Vec<u8>)> = (0..400)
             .map(|id| {
-                let level = [1, 9, 6, 0, 3][(id / 7 % 5) as usize];
+                let level = [1, LIBDEFLATE + 4, 9, 6, LIBDEFLATE, 0, LIBDEFLATE + 9, 3]
+                    [(id / 7 % 8) as usize];
                 (id, encode_tile(&raw(id, id % 4 != 0), level))
             })
             .collect();
@@ -1984,7 +2020,8 @@ mod tests {
         bytes.truncate(bytes.len() - FOOTER_TAIL_BYTES as usize);
         bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
         let text = String::from_utf8_lossy(&bytes).into_owned();
-        let at = text.find(r#""version":2"#).unwrap() + r#""version":"#.len();
+        let at =
+            text.find(&format!(r#""version":{DELTA_VERSION}"#)).unwrap() + r#""version":"#.len();
         bytes[at] = b'1';
         std::fs::write(&delta, &bytes).unwrap();
         assert_eq!(read_manifest(&delta).unwrap().version, 1);
@@ -2062,9 +2099,14 @@ mod tests {
         archive(&a, &[(0, &encode_tile(&raw, 6))], "{}");
         let base_file = File::open(&a).unwrap();
         let base_layout = layout(&a).unwrap();
-        for stored_level in [1, 6, 9] {
+        for stored_level in [1, 6, 9, LIBDEFLATE + 4, LIBDEFLATE + 9] {
             let stored = encode_tile(&edited, stored_level);
-            for (guess, before) in [(None, Some(9)), (Some(1), Some(8)), (Some(9), None)] {
+            for (guess, before) in [
+                (None, Some(9)),
+                (Some(1), Some(8)),
+                (Some(9), None),
+                (Some(LIBDEFLATE + 1), Some(LIBDEFLATE + 4)),
+            ] {
                 let mut patcher = Patcher {
                     base_tiles: &base_layout.tiles,
                     base_file: &base_file,
@@ -2076,7 +2118,7 @@ mod tests {
                 };
                 let trial = patcher.trial(guess, 0, &stored);
                 let patch = patcher.settle(trial, &stored).unwrap().unwrap();
-                let expected = find_level(before, &mut [None; 10], |level| {
+                let expected = find_level(before, &mut [None; LEVEL_CODES], |level| {
                     encode_tile(&edited, level) == stored
                 });
                 assert_eq!(Some(patch.level), expected);

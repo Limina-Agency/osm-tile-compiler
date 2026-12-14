@@ -31,7 +31,6 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::binary_heap::PeekMut;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, hash_map};
 use std::fs::{self, File};
-use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -2375,7 +2374,7 @@ fn finish_tile(
     tile: Vec<u8>,
     sizes: Vec<(String, u64)>,
     timings: &mut EncodeTimings,
-    gzip: &mut TileGzip,
+    gzip: &mut crate::tile_gzip::TileGzip,
 ) -> Result<Option<EncodedTile>, String> {
     if sizes.is_empty() {
         return Ok(None);
@@ -2596,86 +2595,19 @@ fn encode_layer(name: &str, records: &[Record]) -> fast_mvt::MvtResult<MvtLayerB
     Ok(layer)
 }
 
-#[cfg(test)]
-fn gzip(bytes: &[u8], level: u32) -> std::io::Result<Vec<u8>> {
-    let mut encoder = flate2::write::GzEncoder::new(
-        Vec::with_capacity(bytes.len() / 2),
-        flate2::Compression::new(level),
-    );
-    encoder.write_all(bytes)?;
-    encoder.finish()
-}
-
 /// An encoder thread's state that outlives a tile: its gzip compressor and
 /// its recently encoded small tiles.
 #[derive(Default)]
 struct EncoderScratch {
-    gzip: Option<TileGzip>,
+    gzip: Option<crate::tile_gzip::TileGzip>,
     memo: TileMemo,
 }
 impl EncoderScratch {
-    fn gzip(&mut self, level: u32) -> &mut TileGzip {
-        if self.gzip.as_ref().is_none_or(|gzip| gzip.level != level) {
-            self.gzip = Some(TileGzip::new(level));
+    fn gzip(&mut self, level: u32) -> &mut crate::tile_gzip::TileGzip {
+        if self.gzip.as_ref().is_none_or(|gzip| gzip.level() != level) {
+            self.gzip = Some(crate::tile_gzip::TileGzip::new(level));
         }
         self.gzip.as_mut().expect("set above")
-    }
-}
-
-/// Gzips tiles byte for byte as a new `flate2::write::GzEncoder` per tile
-/// would, but with one deflate state, reset between tiles, instead of
-/// allocating and clearing a new one (about 300 KiB) for each: that is half
-/// the cost of a small tile's gzip. The deflate stream gets its input in the
-/// same calls as `GzEncoder` gives it, and the header and trailer are the
-/// ones `GzEncoder` writes.
-struct TileGzip {
-    level: u32,
-    header: Vec<u8>,
-    /// Holds an empty vector between tiles.
-    deflate: flate2::write::DeflateEncoder<Vec<u8>>,
-}
-impl TileGzip {
-    const HEADER_BYTES: usize = 10;
-
-    fn new(level: u32) -> Self {
-        let compression = flate2::Compression::new(level);
-        // The header of an empty stream, as `GzEncoder` writes it.
-        let mut empty = flate2::write::GzEncoder::new(Vec::new(), compression)
-            .finish()
-            .unwrap_or_default();
-        empty.truncate(Self::HEADER_BYTES);
-        Self {
-            level,
-            header: empty,
-            deflate: flate2::write::DeflateEncoder::new(Vec::new(), compression),
-        }
-    }
-
-    fn gzip(&mut self, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
-        if self.header.len() != Self::HEADER_BYTES {
-            return Err(std::io::Error::other("gzip header unavailable"));
-        }
-        let mut out = Vec::with_capacity(bytes.len() / 2);
-        out.extend_from_slice(&self.header);
-        *self.deflate.get_mut() = out;
-        // `reset` finishes the stream into `out`, then resets the state.
-        let deflated = self
-            .deflate
-            .write_all(bytes)
-            .and_then(|()| self.deflate.reset(Vec::new()));
-        let mut out = match deflated {
-            Ok(out) => out,
-            Err(error) => {
-                // The state is unknown after a failure: start a new one.
-                *self = Self::new(self.level);
-                return Err(error);
-            }
-        };
-        let mut crc = flate2::Crc::new();
-        crc.update(bytes);
-        out.extend_from_slice(&crc.sum().to_le_bytes());
-        out.extend_from_slice(&crc.amount().to_le_bytes());
-        Ok(out)
     }
 }
 
@@ -6213,37 +6145,6 @@ mod tests {
             source,
             feature: 0,
             record: 0,
-        }
-    }
-    #[test]
-    fn tile_gzip_matches_a_new_gzip_encoder_per_tile() {
-        let mut state = 7u64;
-        let mut noise = |len: usize| {
-            (0..len)
-                .map(|_| {
-                    state = state
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(1442695040888963407);
-                    (state >> 59) as u8
-                })
-                .collect::<Vec<u8>>()
-        };
-        // Sizes on both sides of flate2's 32 KiB write buffer.
-        let inputs = [
-            vec![1u8],
-            b"layer".repeat(30),
-            noise(40_000),
-            noise(300_000),
-            (0..100_000u32)
-                .flat_map(|i| (i % 300).to_le_bytes())
-                .collect(),
-        ];
-        for level in [0, 1, 6, 9] {
-            let mut gzip_state = TileGzip::new(level);
-            // Twice through, so that every input also follows a reset.
-            for bytes in inputs.iter().chain(&inputs) {
-                assert_eq!(gzip_state.gzip(bytes).unwrap(), gzip(bytes, level).unwrap());
-            }
         }
     }
     #[test]

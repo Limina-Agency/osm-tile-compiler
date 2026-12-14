@@ -24,7 +24,7 @@ fn format_versions_are_pinned() {
     assert_eq!(OMT_SCHEMA_VERSION, "3.16.0");
     assert_eq!(
         (DELTA_FORMAT, DELTA_VERSION),
-        ("osm-tile-compiler-delta", 2)
+        ("osm-tile-compiler-delta", 3)
     );
     assert_eq!(
         (SIGNATURE_FORMAT, SIGNATURE_VERSION),
