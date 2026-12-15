@@ -6,7 +6,9 @@ use super::{
 use crate::{
     compile_area::Region,
     coordinate_groups::*,
-    generalization::{GeometryPolicy, generalize_world_geometry_with_policy},
+    generalization::{
+        GeometryPolicy, generalize_world_geometry_with_policy, scaled_world_geometry_survives,
+    },
     tile_geometry::{TileGeometry, TilePoint, TileRingGroup},
     tile_slicer::*,
 };
@@ -1087,11 +1089,7 @@ pub(super) fn emit_records(
             let Some(unit) = unit_source.get_or_init(|| geometry_to_world(original, 0)) else {
                 continue;
             };
-            let world = scale_world(unit, z);
-            if generalize_world_geometry_with_policy(policy, world)
-                .geometry
-                .is_none()
-            {
+            if !scaled_world_geometry_survives(policy, unit, f64::from(1u32 << z)) {
                 continue;
             }
         }
@@ -1112,36 +1110,33 @@ pub(super) fn emit_records(
             let Some(unit) = unit_source.get_or_init(|| geometry_to_world(original, 0)) else {
                 continue;
             };
-            let world = scale_world(unit, z);
             let p = GeometryPolicy {
                 min_line_length: 80.0 * 16.0,
                 min_polygon_area: (80.0_f64 * 16.0).powi(2),
                 ..policy
             };
-            if generalize_world_geometry_with_policy(p, world)
-                .geometry
-                .is_none()
-            {
+            if !scaled_world_geometry_survives(p, unit, f64::from(1u32 << z)) {
                 continue;
             }
         }
         let Some(unit) = unit_geometry.get_or_init(|| feature_unit_geometry(&feature)) else {
             continue;
         };
-        let world = scale_world(unit, z);
         let simplify_policy = GeometryPolicy {
             min_line_length: 0.0,
             min_polygon_area: 0.0,
             min_hole_area_world: 0.0,
             ..policy
         };
-        let mut world = match world {
-            WorldGeometry::Polygon(groups) => {
-                WorldGeometry::Polygon(super::simplify::polygons(groups, tolerance / 256.))
-            }
+        let mut world = match unit {
+            // Scaled and simplified a ring at a time in reused buffers.
+            WorldGeometry::Polygon(groups) => WorldGeometry::Polygon(
+                super::simplify::scaled_polygons(groups, f64::from(1u32 << z), tolerance / 256.),
+            ),
             other => {
                 let Some(world) =
-                    generalize_world_geometry_with_policy(simplify_policy, other).geometry
+                    generalize_world_geometry_with_policy(simplify_policy, scale_world(other, z))
+                        .geometry
                 else {
                     continue;
                 };

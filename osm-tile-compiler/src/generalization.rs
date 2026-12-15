@@ -1,4 +1,16 @@
 use crate::coordinate_groups::{WorldGeometry, WorldPoint, WorldRingGroup};
+use std::cell::RefCell;
+
+/// Buffers longer than this many points are given back after use rather
+/// than kept for the next geometry on the thread.
+const SCRATCH_KEEP_POINTS: usize = 1 << 16;
+
+thread_local! {
+    // The keep mask of `simplify_world_polyline_in_place`.
+    static KEEP: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+    // A scaled line in `scaled_world_geometry_survives`.
+    static LINE: RefCell<Vec<WorldPoint>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Resolved geometry policy, independent of source-layer classification.
 /// Lengths are in 4096-extent tile units; polygon area is in squared tile
@@ -77,6 +89,58 @@ pub(crate) fn generalize_world_geometry_with_policy(
     };
 
     GeneralizationOutcomeWorld { geometry, stats }
+}
+
+/// Whether `generalize_world_geometry_with_policy(rules, g)` returns a
+/// geometry, where `g` is `unit` with every coordinate multiplied by `scale`.
+/// Nothing is built: polygons are decided by their area alone, as there, and
+/// lines are generalized one at a time in a reused buffer.
+pub(crate) fn scaled_world_geometry_survives(
+    rules: GeometryPolicy,
+    unit: &WorldGeometry,
+    scale: f64,
+) -> bool {
+    let scaled = |p: &WorldPoint| WorldPoint::new(p.x * scale, p.y * scale);
+    match unit {
+        WorldGeometry::Point(points) => !points.is_empty(),
+        WorldGeometry::Line(lines) => {
+            let tolerance = rules.simplification_tolerance / 4096.0;
+            let min_line_length = rules.min_line_length / 4096.0;
+            LINE.with_borrow_mut(|line| {
+                let survives = lines.iter().any(|unit| {
+                    line.clear();
+                    line.extend(unit.iter().map(scaled));
+                    generalize_world_line_in_place(line, tolerance, min_line_length)
+                });
+                if line.capacity() > SCRATCH_KEEP_POINTS {
+                    *line = Vec::new();
+                }
+                survives
+            })
+        }
+        WorldGeometry::Polygon(groups) => {
+            let min_area = rules.min_polygon_area / (4096.0 * 4096.0);
+            let ring_area = |ring: &[WorldPoint]| {
+                ring.windows(2)
+                    .map(|points| {
+                        let (a, b) = (scaled(&points[0]), scaled(&points[1]));
+                        a.x * b.y - b.x * a.y
+                    })
+                    .sum::<f64>()
+                    .abs()
+                    * 0.5
+            };
+            let total_area = groups
+                .iter()
+                .map(|group| {
+                    (ring_area(&group.exterior)
+                        - group.holes.iter().map(|ring| ring_area(ring)).sum::<f64>())
+                    .max(0.0)
+                })
+                .sum::<f64>();
+            !(groups.is_empty() || total_area < min_area)
+        }
+    }
 }
 
 fn generalize_world_polygon(
@@ -162,19 +226,25 @@ fn generalize_world_line(
     tolerance: f64,
     min_length: f64,
 ) -> Option<Vec<WorldPoint>> {
-    let mut line = dedupe_adjacent_world(line);
+    let mut line = line;
+    generalize_world_line_in_place(&mut line, tolerance, min_length).then_some(line)
+}
+
+/// `generalize_world_line` on `line` itself: true when it keeps the line.
+fn generalize_world_line_in_place(
+    line: &mut Vec<WorldPoint>,
+    tolerance: f64,
+    min_length: f64,
+) -> bool {
+    // `dedup_by` hands over the point and the last one kept, in that order.
+    line.dedup_by(|point, last| approx_world_point(*last, *point));
     if line.len() < 2 {
-        return None;
+        return false;
     }
     if tolerance > 0.0 {
-        simplify_world_polyline_in_place(&mut line, tolerance);
+        simplify_world_polyline_in_place(line, tolerance);
     }
-    let simplified = line;
-    if simplified.len() < 2 || world_polyline_length(&simplified) < min_length {
-        None
-    } else {
-        Some(simplified)
-    }
+    line.len() >= 2 && world_polyline_length(line) >= min_length
 }
 
 fn simplify_world_polyline(points: &[WorldPoint], tolerance: f64) -> Vec<WorldPoint> {
@@ -188,20 +258,20 @@ fn simplify_world_polyline_in_place(points: &mut Vec<WorldPoint>, tolerance: f64
     if points.len() <= 2 {
         return;
     }
-    let mut keep = vec![false; points.len()];
-    keep[0] = true;
-    keep[points.len() - 1] = true;
-    simplify_world_range(
-        points,
-        0,
-        points.len() - 1,
-        tolerance * tolerance,
-        &mut keep,
-    );
-    let mut index = 0;
-    points.retain(|_| {
-        index += 1;
-        keep[index - 1]
+    KEEP.with_borrow_mut(|keep| {
+        keep.clear();
+        keep.resize(points.len(), false);
+        keep[0] = true;
+        keep[points.len() - 1] = true;
+        simplify_world_range(points, 0, points.len() - 1, tolerance * tolerance, keep);
+        let mut index = 0;
+        points.retain(|_| {
+            index += 1;
+            keep[index - 1]
+        });
+        if keep.capacity() > SCRATCH_KEEP_POINTS {
+            *keep = Vec::new();
+        }
     });
 }
 
@@ -343,5 +413,97 @@ mod tests {
         let result = generalize_world_geometry_with_policy(policy, geometry);
         assert!(result.geometry.is_none(), "net area excludes holes");
         assert_eq!(result.stats.polygon_features_dropped_small, 1);
+    }
+
+    #[test]
+    fn scaled_survival_matches_generalizing_the_scaled_geometry() {
+        let p = WorldPoint::new;
+        let scale = |g: &WorldGeometry, s: f64| {
+            let ring = |r: &Vec<WorldPoint>| r.iter().map(|q| p(q.x * s, q.y * s)).collect();
+            match g {
+                WorldGeometry::Point(points) => WorldGeometry::Point(ring(points)),
+                WorldGeometry::Line(lines) => WorldGeometry::Line(lines.iter().map(ring).collect()),
+                WorldGeometry::Polygon(groups) => WorldGeometry::Polygon(
+                    groups
+                        .iter()
+                        .map(|g| WorldRingGroup {
+                            exterior: ring(&g.exterior),
+                            holes: g.holes.iter().map(ring).collect(),
+                        })
+                        .collect(),
+                ),
+            }
+        };
+        let square = |x: f64, size: f64| {
+            vec![
+                p(x, x),
+                p(x + size, x),
+                p(x + size, x + size),
+                p(x, x + size),
+                p(x, x),
+            ]
+        };
+        let base = 0.53;
+        let geometries = [
+            WorldGeometry::Point(vec![]),
+            WorldGeometry::Point(vec![p(0.1, 0.2)]),
+            WorldGeometry::Line(vec![]),
+            WorldGeometry::Line(vec![
+                vec![p(base, base), p(base, base)],
+                vec![
+                    p(base, base),
+                    p(base + 1e-7, base + 3e-8),
+                    p(base + 2e-7, base),
+                ],
+            ]),
+            WorldGeometry::Line(vec![vec![
+                p(base, base),
+                p(base + 1e-5, base + 1e-6),
+                p(base + 3e-5, base - 2e-6),
+                p(base + 6e-5, base),
+            ]]),
+            WorldGeometry::Polygon(vec![]),
+            WorldGeometry::Polygon(vec![WorldRingGroup {
+                exterior: square(base, 3e-6),
+                holes: vec![square(base + 1e-6, 1e-6)],
+            }]),
+            WorldGeometry::Polygon(vec![
+                WorldRingGroup {
+                    exterior: square(base, 2e-5),
+                    holes: vec![],
+                },
+                WorldRingGroup {
+                    exterior: square(base + 1e-4, 1e-5),
+                    holes: vec![square(base + 1e-4, 1e-5)],
+                },
+            ]),
+        ];
+        let mut outcomes = [0usize; 2];
+        for geometry in &geometries {
+            for z in 0..=15u8 {
+                let s = f64::from(1u32 << z);
+                for size in [0.0, 1.0, 4.0, 80.0] {
+                    for tolerance in [0.0, 0.1, 1.0] {
+                        let rules = GeometryPolicy {
+                            simplification_tolerance: tolerance * 16.0,
+                            min_line_length: size * 16.0,
+                            min_polygon_area: (size * 16.0).powi(2),
+                            min_hole_area_world: (size / 256.0).powi(2),
+                        };
+                        let expected =
+                            generalize_world_geometry_with_policy(rules, scale(geometry, s))
+                                .geometry
+                                .is_some();
+                        assert_eq!(
+                            scaled_world_geometry_survives(rules, geometry, s),
+                            expected,
+                            "{geometry:?} z {z} size {size} tolerance {tolerance}"
+                        );
+                        outcomes[usize::from(expected)] += 1;
+                    }
+                }
+            }
+        }
+        assert!(outcomes[0] > 0 && outcomes[1] > 0, "{outcomes:?}");
     }
 }
