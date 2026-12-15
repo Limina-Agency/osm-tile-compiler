@@ -35,7 +35,6 @@ use pmtiles::{TileCoord, TileId};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -1033,17 +1032,12 @@ fn encode_tile(
 
 /// `bytes` gzipped as the compiler gzips tiles.
 pub(crate) fn gzip(bytes: &[u8]) -> Result<Vec<u8>, String> {
-    gzip_level(bytes, 6)
+    gzip_level(bytes, crate::tile_gzip::DEFAULT_LEVEL)
 }
 
 /// `bytes` gzipped at `level`, 0 (stored) to 9.
 pub(crate) fn gzip_level(bytes: &[u8], level: u32) -> Result<Vec<u8>, String> {
-    let mut encoder = flate2::write::GzEncoder::new(
-        Vec::with_capacity(bytes.len() / 2),
-        flate2::Compression::new(level),
-    );
-    encoder.write_all(bytes).map_err(|e| e.to_string())?;
-    encoder.finish().map_err(|e| e.to_string())
+    crate::tile_gzip::gzip(bytes, level).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

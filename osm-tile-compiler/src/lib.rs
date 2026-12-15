@@ -131,6 +131,7 @@ mod style;
 mod style_blocks;
 mod style_pack;
 mod tile_geometry;
+mod tile_gzip;
 mod tile_list;
 mod tile_sizes;
 mod tile_slicer;

@@ -432,7 +432,7 @@ pub(crate) fn validate(request: &OpenMapTilesRequest) -> Result<(), String> {
     if request.threads == 0 {
         return Err("threads must be positive".into());
     }
-    if request.archive.gzip_level > 9 {
+    if request.archive.gzip_level > crate::tile_gzip::MAX_LEVEL {
         return Err(format!(
             "the gzip level must be 0 to 9, got {}",
             request.archive.gzip_level

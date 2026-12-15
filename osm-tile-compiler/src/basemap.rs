@@ -262,7 +262,7 @@ impl BasemapRequest {
         if self.threads == 0 {
             return Err(invalid("threads must be positive".into()));
         }
-        if self.archive.gzip_level > 9 {
+        if self.archive.gzip_level > crate::tile_gzip::MAX_LEVEL {
             return Err(invalid(format!(
                 "the gzip level must be 0 to 9, got {}",
                 self.archive.gzip_level
