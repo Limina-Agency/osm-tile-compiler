@@ -14,6 +14,13 @@
   gzipped by libdeflate, as this build stores tiles. Version 1 and 2 deltas
   still apply; older builds refuse version 3 deltas.
 
+### Fixed
+
+- The Linux Python wheels are attached to the release again. In 0.7.1 they
+  built and imported, but writing their checksums into the folder the
+  manylinux container had created failed, so only the macOS and Windows
+  wheels and the source distribution were attached.
+
 ## 0.7.1 (2026-12-13)
 
 ### Fixed
