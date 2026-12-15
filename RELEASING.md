@@ -18,12 +18,17 @@
    not match the crate version, runs the CI checks, then builds the compiler
    binary for Linux (x86_64 and arm64), macOS (arm64 and x86_64) and Windows
    (x86_64) and attaches the archives and their SHA-256 checksums to the
-   GitHub release. It signs the macOS and Windows binaries first when the
-   signing secrets below are set, and also attaches the Python bindings'
-   abi3 wheels for the same five targets (manylinux_2_28 on Linux) and their
-   source distribution, each with its SHA-256. When the repository variable
-   `PYPI_PUBLISH` is `true`, its `pypi` job then publishes the wheels and the
-   sdist to PyPI (see "PyPI" below).
+   GitHub release. The binaries are built with the `dist` profile (fat
+   LTO) and profile-guided optimization: `scripts/pgo.sh` compiles Berlin
+   and Małopolskie, downloaded from Geofabrik, with the supplemental
+   datasets, using an instrumented build, then builds again with the
+   profiles; this adds about 10 minutes to each build. It signs the macOS
+   and Windows binaries first when the signing secrets below are set, and
+   also attaches the Python bindings' abi3 wheels for the same five targets
+   (manylinux_2_28 on Linux, built with the `dist` profile but without PGO)
+   and their source distribution, each with its SHA-256. When the
+   repository variable `PYPI_PUBLISH` is `true`, its `pypi` job then
+   publishes the wheels and the sdist to PyPI (see "PyPI" below).
 4. Publish `osm-tile-compiler` to crates.io. Its `osm-pbf-ingest` dependency
    must be a crates.io release by then: drop any `[patch.crates-io]` entry
    in the workspace `Cargo.toml` that points at a git branch.

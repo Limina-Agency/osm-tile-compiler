@@ -16,6 +16,7 @@ flate2 = { version = "1.1", features = ["zlib-rs"] }
 geo = { version = "0.34.0", default-features = false }
 geo-types = { version = "0.7.20", default-features = false }
 geojson = "1.0"
+libdeflater = "1.26"
 osm-pbf-ingest = "0.8.0"
 pmtiles = { version = "0.28.1", default-features = false }
 rayon = "1.10"
@@ -24,6 +25,17 @@ serde_json = "1.0.154"
 sha2 = "0.11"
 tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+
+# The profile release binaries are built with (release.yml, the Python wheels):
+# `cargo build --profile dist`, output in target/dist/. Fat LTO across all
+# crates and one codegen unit make compiles about 4% faster on Poland and
+# Germany (read stage and sort/encode/write alike) and leave the archives
+# byte-identical, for twice the build time. `release` stays as it is, so
+# `cargo test --release` and local builds don't pay for it.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
 
 # geo's relate debug-asserts on some valid polygon pairs whose rings touch
 # (polygon_validity's polygons_conflict_matches_geo_relate finds them). Release

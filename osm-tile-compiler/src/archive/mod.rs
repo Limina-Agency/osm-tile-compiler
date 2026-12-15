@@ -177,7 +177,7 @@ impl Default for ArchiveOptions {
             name: "OpenMapTiles".into(),
             description: "Native Rust OpenMapTiles profile".into(),
             attribution: DEFAULT_ATTRIBUTION.into(),
-            gzip_level: 6,
+            gzip_level: crate::tile_gzip::DEFAULT_LEVEL,
             tile_format: crate::TileFormat::Mvt,
             tile_compression: crate::TileCompression::Gzip,
         }
