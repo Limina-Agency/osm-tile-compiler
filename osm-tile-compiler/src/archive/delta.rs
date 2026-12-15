@@ -1138,11 +1138,24 @@ pub(super) fn diff(
         }
         _ => None,
     };
-    pending.keep(file)?;
+    // Leave the delta staged until the optional list has been written.
     let changed_tiles = match changed {
         Some((path, tiles)) => Some((path.clone(), crate::tile_list::write(path, tiles)?)),
         None => None,
     };
+    if let Err(error) = pending.keep(file) {
+        // write uses create_new, so only a list created by this invocation
+        // needs rolling back.
+        if let Some((path, _)) = &changed_tiles
+            && let Err(cleanup) = std::fs::remove_file(path)
+        {
+            return Err(format!(
+                "{error}; failed to remove {}: {cleanup}",
+                path.display()
+            ));
+        }
+        return Err(error);
+    }
     Ok(DiffReport {
         delta_bytes,
         manifest,

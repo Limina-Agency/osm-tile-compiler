@@ -779,6 +779,57 @@ fn profile_reports_every_stage_and_keeps_the_archive() {
 }
 
 #[test]
+fn diff_retries_after_changed_tiles_directory_is_created() {
+    let scratch = tempfile::tempdir().unwrap();
+    let seeds = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fuzz/seeds/pmtiles");
+    let base = seeds.join("b.pmtiles");
+    let target = seeds.join("t.pmtiles");
+    let delta = scratch.path().join("retry.delta");
+    let directory = scratch.path().join("missing");
+    let list = directory.join("list");
+    let diff = |list: &Path| {
+        run([
+            "diff".as_ref(),
+            base.as_os_str(),
+            target.as_os_str(),
+            "--output".as_ref(),
+            delta.as_os_str(),
+            "--changed-tiles".as_ref(),
+            list.as_os_str(),
+        ])
+    };
+
+    let failed = diff(&list);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert!(text(&failed.stderr).contains(list.to_str().unwrap()));
+    assert!(scratch.path().read_dir().unwrap().next().is_none());
+
+    // Both destinations name the same file. Delta publication fails after
+    // list creation, and the command must remove the list it created.
+    let collision = diff(&delta);
+    assert_eq!(collision.status.code(), Some(1), "{collision:?}");
+    assert!(scratch.path().read_dir().unwrap().next().is_none());
+
+    std::fs::create_dir(&directory).unwrap();
+    let retried = diff(&list);
+    assert!(retried.status.success(), "{retried:?}");
+    assert!(list.is_file());
+    let rebuilt = scratch.path().join("rebuilt.pmtiles");
+    let applied = run([
+        "apply".as_ref(),
+        base.as_os_str(),
+        delta.as_os_str(),
+        "--output".as_ref(),
+        rebuilt.as_os_str(),
+    ]);
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(
+        std::fs::read(rebuilt).unwrap(),
+        std::fs::read(target).unwrap()
+    );
+}
+
+#[test]
 fn diff_and_apply_rebuild_a_compiled_archive() {
     let dir = tempfile::tempdir().unwrap();
     let path = |name: &str| dir.path().join(name);
