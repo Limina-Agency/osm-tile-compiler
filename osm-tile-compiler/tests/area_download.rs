@@ -387,9 +387,31 @@ fn live_geofabrik_download() {
         || false,
     )
     .unwrap();
-    assert_eq!(
-        found.expect("no Found event"),
-        recorded_monaco(),
-        "Geofabrik's index has changed; update fixtures/geofabrik-index-v1-nogeom.json"
+    assert_live_monaco_identity(found.expect("no Found event"));
+}
+
+fn assert_live_monaco_identity(mut actual: Extract) {
+    let recorded = recorded_monaco();
+    // The live index has served both the legacy path and the per-region
+    // path. The smoke above already downloads and verifies the PBF.
+    // Accept those two URLs while keeping the fixture's identity check.
+    let region_url = "https://download.geofabrik.de/europe/monaco/monaco-latest.osm.pbf";
+    assert!(
+        actual.url == recorded.url || actual.url == region_url,
+        "unexpected Monaco PBF URL: {}",
+        actual.url
     );
+    actual.url.clone_from(&recorded.url);
+    assert_eq!(
+        actual, recorded,
+        "Geofabrik's Monaco identity has changed; update the recorded index"
+    );
+}
+
+#[test]
+fn live_monaco_identity_accepts_both_index_urls() {
+    assert_live_monaco_identity(recorded_monaco());
+    let mut region = recorded_monaco();
+    region.url = "https://download.geofabrik.de/europe/monaco/monaco-latest.osm.pbf".into();
+    assert_live_monaco_identity(region);
 }
