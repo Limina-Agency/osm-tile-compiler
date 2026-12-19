@@ -7,10 +7,13 @@ name: Europe sharded compile
 #
 # Disk is the tight part: the extract (~31 GB), its shards (~27 GB), the
 # compile's scratch and the archive do not fit the runner's free space, so
-# the job pools the root disk's and /mnt's free space into one volume and
-# drops the extract once it is split, and the compile drops each shard once
-# it is read (OTC_SHARDS_DELETE). The archive's header still comes from a
-# shard, which carries the extract's replication timestamp.
+# the job pools the root disk's and /mnt's free space into one volume, the
+# splitter gives the extract's disk back as it writes the shards
+# (--consume-input: each blob becomes a hole once no pass reads it again, so
+# the split peaks near the shards' size instead of extract plus shards), and
+# the compile drops each shard once it is read (OTC_SHARDS_DELETE). The
+# archive's header still comes from a shard, which carries the extract's
+# replication timestamp.
 #
 # The compiler is built as release.yml builds it: the dist profile (fat LTO)
 # with profile-guided optimization (scripts/pgo.sh), unless the build input
@@ -94,7 +97,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Limina-Agency/osm-pbf-ingest
-          ref: main
+          # split_shards --consume-input; back to main once it is merged there.
+          ref: perf/split-consume-input
           path: ingest
 
       # The compiler is built after the disk is pooled (below): the PGO
@@ -133,7 +137,13 @@ jobs:
           sudo lvcreate -l 100%FREE -n data pool
           sudo mkfs.ext4 -q -m 0 -E lazy_itable_init=1,lazy_journal_init=1 /dev/pool/data
           sudo mkdir -p "$DATA"
-          sudo mount -o noatime /dev/pool/data "$DATA"
+          # mkfs discards the whole volume, which leaves the images sparse:
+          # the root disk fills as blocks are first written, and gets nothing
+          # back when a file is deleted (run 48939136209: root's free space
+          # kept falling after the extract was deleted). With discard, blocks
+          # freed in /data (a deleted extract or shard, the splitter's and the
+          # final merge's punched holes) are punched out of the images too.
+          sudo mount -o noatime,discard /dev/pool/data "$DATA"
           sudo chown "$(id -u):$(id -g)" "$DATA"
           df -h
 
@@ -233,12 +243,13 @@ jobs:
           mkdir -p "$DATA/shards"
           /usr/bin/time -v -o "$LOGS/split.time" \
             ingest/target/release/examples/split_shards "$DATA/$NAME.osm.pbf" "$DATA/shards" \
-            --balanced "$SHARDS" --zlib 1 > "$LOGS/split.json" 2> "$LOGS/split.err"
+            --balanced "$SHARDS" --zlib 1 --consume-input > "$LOGS/split.json" 2> "$LOGS/split.err"
           python3 -c "
           import json; d = json.load(open('$LOGS/split.json'))
           print('split', round(d['seconds'], 1), 's, peak', d['peak_rss_mib'], 'MiB')
           for name, seconds in d['report']['passes']: print(f'  {name}: {seconds:.1f} s')
-          print('input', d['report']['input_bytes'], 'output', d['report']['output_bytes'])"
+          r = d['report']
+          print('input', r['input_bytes'], 'released', r.get('input_bytes_released'), 'output', r['output_bytes'])"
           grep -E "Maximum resident|Elapsed" "$LOGS/split.time"
           ls -l "$DATA/shards" | tee "$LOGS/shards.txt"
           rm "$DATA/$NAME.osm.pbf"
