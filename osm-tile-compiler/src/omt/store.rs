@@ -5943,9 +5943,12 @@ mod tests {
     }
     #[test]
     fn encoder_runs_an_oversized_job_alone_but_overlaps_small_ones() {
-        let events = Mutex::new(vec![]);
-        let run = |first_bytes: usize| {
-            events.lock().unwrap().clear();
+        let run = |first_bytes: usize, expect_overlap: bool| {
+            let events = Mutex::new(vec![]);
+            let mut written = vec![];
+            let (started_tx, started_rx) = crossbeam_channel::bounded(1);
+            let (finished_tx, finished_rx) = crossbeam_channel::bounded(1);
+            let timeout = std::time::Duration::from_secs(30);
             encode_ordered(
                 2,
                 Limits::narrow(8, 10),
@@ -5953,25 +5956,43 @@ mod tests {
                 || (),
                 |_, index: usize| {
                     events.lock().unwrap().push(format!("start {index}"));
-                    if index == 0 {
+                    if expect_overlap {
+                        if index == 0 {
+                            started_tx.send(()).map_err(|e| e.to_string())?;
+                            finished_rx
+                                .recv_timeout(timeout)
+                                .map_err(|e| format!("small job 1 did not finish: {e}"))?;
+                        } else {
+                            started_rx
+                                .recv_timeout(timeout)
+                                .map_err(|e| format!("small job 0 did not start: {e}"))?;
+                        }
+                    } else if index == 0 {
+                        // Give a wrongly admitted follower time to overlap.
                         std::thread::sleep(std::time::Duration::from_millis(200));
                     }
                     events.lock().unwrap().push(format!("end {index}"));
+                    if expect_overlap && index == 1 {
+                        finished_tx.send(()).map_err(|e| e.to_string())?;
+                    }
+                    Ok(index)
+                },
+                |index| {
+                    written.push(index);
                     Ok(())
                 },
-                |_| Ok(()),
                 |stream| {
                     stream.send(0, first_bytes)?;
                     stream.send(1, 1)
                 },
             )
             .unwrap();
-            events.lock().unwrap().clone()
+            assert_eq!(written, [0, 1]);
+            events.into_inner().unwrap()
         };
-        assert_eq!(run(11), ["start 0", "end 0", "start 1", "end 1"]);
-        // Both jobs start on their own workers in either order; job 1 runs
-        // entirely while job 0 is still encoding.
-        let events = run(1);
+        assert_eq!(run(11, false), ["start 0", "end 0", "start 1", "end 1"]);
+        // Either worker may enter first, but job 1 ends while job 0 is active.
+        let events = run(1, true);
         let at = |event: &str| events.iter().position(|e| e == event).unwrap();
         assert!(
             at("start 0") < at("end 1") && at("end 1") < at("end 0"),
