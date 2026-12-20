@@ -17,6 +17,44 @@ pub(crate) type Vertex = [i32; 2];
 /// The prefix of the errors for encodings this decoder doesn't read.
 pub(crate) const UNSUPPORTED: &str = "unsupported: ";
 
+// A per-stream safety limit for expanded integer and boolean values during
+// inspection, not a limit in the format. An integer stream uses at most 64 MiB
+// for its expanded u64 values.
+const MAX_INSPECTION_VALUES: usize = 8 * 1024 * 1024;
+
+fn expanded_value_count(count: u64, limit: Option<usize>) -> Result<usize, String> {
+    let count = usize::try_from(count).map_err(|_| "expanded value count overflows")?;
+    if let Some(limit) = limit
+        && count > limit
+    {
+        return Err(format!(
+            "expanded stream exceeds the inspection limit of {limit} values"
+        ));
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_INSPECTION_VALUES, expanded_value_count};
+
+    #[test]
+    fn expanded_value_counts_respect_the_inspection_limit() {
+        let limit = MAX_INSPECTION_VALUES as u64;
+        let policy = Some(MAX_INSPECTION_VALUES);
+        assert_eq!(expanded_value_count(0, policy), Ok(0));
+        assert_eq!(
+            expanded_value_count(limit, policy),
+            Ok(MAX_INSPECTION_VALUES)
+        );
+        assert!(expanded_value_count(limit + 1, policy).is_err());
+        assert_eq!(
+            expanded_value_count(limit + 1, None),
+            Ok(MAX_INSPECTION_VALUES + 1)
+        );
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Value {
     Bool(bool),
@@ -54,6 +92,15 @@ pub(crate) struct Layer {
 
 /// The v1 layers of a tile; frames with other tags are skipped.
 pub(crate) fn decode(tile: &[u8]) -> Result<Vec<Layer>, String> {
+    decode_with_limit(tile, None)
+}
+
+/// Decode layers for archive inspection under its bounded expansion policy.
+pub(crate) fn decode_for_inspection(tile: &[u8]) -> Result<Vec<Layer>, String> {
+    decode_with_limit(tile, Some(MAX_INSPECTION_VALUES))
+}
+
+fn decode_with_limit(tile: &[u8], expanded_limit: Option<usize>) -> Result<Vec<Layer>, String> {
     let mut layers = Vec::new();
     for (tag, frame) in frames(tile)? {
         if tag != TAG_V1 {
@@ -62,7 +109,11 @@ pub(crate) fn decode(tile: &[u8]) -> Result<Vec<Layer>, String> {
         let mut at = 0;
         read_varint(frame, &mut at)?;
         at += 1;
-        let mut input = Input { bytes: frame, at };
+        let mut input = Input {
+            bytes: frame,
+            at,
+            expanded_limit,
+        };
         layers.push(input.layer()?);
         if input.at != frame.len() {
             return Err(format!(
@@ -97,6 +148,7 @@ enum Ids {
 struct Input<'a> {
     bytes: &'a [u8],
     at: usize,
+    expanded_limit: Option<usize>,
 }
 
 impl<'a> Input<'a> {
@@ -269,20 +321,30 @@ impl<'a> Input<'a> {
 
     fn bool_payload(&mut self, header: &Header) -> Result<Vec<bool>, String> {
         let payload = self.take(header.byte_length)?;
-        let bytes = header.num_values.div_ceil(8) as usize;
+        let count = expanded_value_count(header.num_values, self.expanded_limit)?;
+        let bytes = count.div_ceil(8);
         let bitmap = match header.logical {
             (3, 0) => {
-                let mut out = Vec::with_capacity(bytes);
+                let mut out = Vec::new();
                 let mut at = 0;
                 while at < payload.len() {
                     let control = payload[at];
                     at += 1;
+                    let count = if control < 128 {
+                        usize::from(control) + 3
+                    } else {
+                        256 - usize::from(control)
+                    };
+                    if count > bytes - out.len() {
+                        return Err("a byte run exceeds its declared bitmap length".into());
+                    }
+                    out.try_reserve(count)
+                        .map_err(|e| format!("cannot reserve boolean RLE output: {e}"))?;
                     if control < 128 {
                         let byte = *payload.get(at).ok_or("a byte run ends early")?;
                         at += 1;
-                        out.extend(std::iter::repeat_n(byte, usize::from(control) + 3));
+                        out.extend(std::iter::repeat_n(byte, count));
                     } else {
-                        let count = 256 - usize::from(control);
                         out.extend_from_slice(
                             payload.get(at..at + count).ok_or("a byte run ends early")?,
                         );
@@ -300,7 +362,7 @@ impl<'a> Input<'a> {
                 bitmap.len()
             ));
         }
-        Ok((0..header.num_values as usize)
+        Ok((0..count)
             .map(|i| bitmap[i / 8] >> (i % 8) & 1 == 1)
             .collect())
     }
@@ -320,16 +382,24 @@ impl<'a> Input<'a> {
         };
         let expand = |words: &[u64]| -> Result<Vec<u64>, String> {
             let (runs, count) = header.rle.ok_or("an RLE stream has no run count")?;
-            let runs = runs as usize;
-            if words.len() != runs * 2 {
+            let runs = usize::try_from(runs).map_err(|_| "RLE run count overflows")?;
+            if runs.checked_mul(2) != Some(words.len()) {
                 return Err("an RLE stream holds the wrong number of words".into());
             }
-            let mut out = Vec::with_capacity(count as usize);
-            for i in 0..runs {
-                out.extend(std::iter::repeat_n(words[runs + i], words[i] as usize));
-            }
-            if out.len() as u64 != count {
+            let (lengths, values) = words.split_at(runs);
+            let total = lengths.iter().try_fold(0u64, |total, length| {
+                total.checked_add(*length).ok_or("RLE length overflows")
+            })?;
+            if total != count {
                 return Err("RLE runs do not add up to the value count".into());
+            }
+            let count = expanded_value_count(count, self.expanded_limit)?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(count)
+                .map_err(|e| format!("cannot reserve integer RLE output: {e}"))?;
+            for (&length, &value) in lengths.iter().zip(values) {
+                let length = usize::try_from(length).map_err(|_| "RLE length overflows")?;
+                out.extend(std::iter::repeat_n(value, length));
             }
             Ok(out)
         };
@@ -624,7 +694,11 @@ pub(crate) fn layer_name(frame: &[u8]) -> Result<String, String> {
     let mut at = 0;
     read_varint(frame, &mut at)?;
     at += 1;
-    let mut input = Input { bytes: frame, at };
+    let mut input = Input {
+        bytes: frame,
+        at,
+        expanded_limit: None,
+    };
     let name = input.string()?;
     if name.is_empty() {
         return Err("an MLT layer has an empty name".into());

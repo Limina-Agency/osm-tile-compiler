@@ -593,7 +593,7 @@ fn check_mlt(
             continue;
         }
         let name = decode::layer_name(frame)?;
-        if let Err(e) = decode::decode(frame)
+        if let Err(e) = decode::decode_for_inspection(frame)
             && !e.starts_with(decode::UNSUPPORTED)
         {
             return Err(format!("layer {name}: {e}"));
