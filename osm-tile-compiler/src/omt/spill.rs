@@ -4,30 +4,40 @@
 //! `[record count: u32 LE]`, then for each of `STREAMS` streams
 //! `[compressed length: u32 LE][raw length: u32 LE]`, then each stream's zstd
 //! frame (none for an empty stream). A record's bytes are spread over the
-//! streams by kind: sort keys, insertion sequences, then the payload's parts
-//! (see `record_codec::split_payload`), so that each zstd frame holds bytes
-//! that look alike. Keys and sequences are deltas from the previous record of
-//! the block, which in a sorted run are mostly zero.
+//! streams by kind, so that each zstd frame holds bytes that look alike: its
+//! place in the sort first, in the key streams, then the payload's parts
+//! (see `record_codec::split_payload`).
+//!
+//! The key streams say as little as a sorted run allows:
+//! - `GROUPS`: per tile and layer, the tile ID less the previous group's, the
+//!   layer, and how many records follow.
+//! - `SORT_KEYS`: the sort key less the previous record's of the group.
+//! - `IDS`: the feature ID without its last digit, less the previous record's
+//!   when the two share group and sort key.
+//! - `ORIGINS`: the ID's last digit, the source's ordinal and the feature's
+//!   place in it, usually in one byte: an OSM object's ordinal follows from
+//!   its ID (see `ingest::way_ordinal`).
+//! - `RECORDS`: the record's place in its feature.
 //!
 //! Records reach the writer already split (`record_codec::encode_split`)
-//! and leave the reader still split: a record read back holds its parts of
-//! the block's payload streams (`Payload`), which `record_codec::decode_split`
-//! decodes without rebuilding the payload.
+//! and leave the reader still split: a block read back (`RunBlock`) holds its
+//! payload streams whole and where each record's parts start in them, which
+//! `record_codec::decode_split` decodes without rebuilding the payload.
 //!
 //! Blocks are compressed independently so that a reader holds one raw block,
 //! not a zstd window: a merge keeps up to `MERGE_FAN_IN` readers open at
 //! once. The decompression context and the compressed bytes are per thread
 //! and shared by every reader on it.
 use super::record_codec::{
-    LAYER_NAMES, PAYLOAD_STREAMS, Payload, Reader, put_varint, put_zigzag, skip_payload,
+    LAYER_NAMES, PAYLOAD_STREAMS, Payload, Reader, put_part, put_varint, put_zigzag, skip_payload,
 };
 use super::store::{
     EncodedRecord, LAYER_VERBATIM, Layer, MAX_LAYER_BYTES, MAX_RECORD_BYTES, Seq, SortKey,
-    frame_bytes,
 };
 use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -38,66 +48,52 @@ pub(super) const BLOCK_BYTES: usize = 64 * 1024;
 /// a fraction of the time.
 const LEVEL: i32 = 1;
 /// Starts every run file, so that a file of another format is refused.
-const MAGIC: [u8; 4] = *b"OTR2";
-const KEYS: usize = 0;
-const STREAMS: usize = 2 + PAYLOAD_STREAMS;
+const MAGIC: [u8; 4] = *b"OTR3";
+/// The key streams, in the order the module documentation lists them: the
+/// first and the last by place.
+const KEY_STREAMS: usize = 5;
+const GROUPS: usize = 0;
+const RECORDS: usize = KEY_STREAMS - 1;
+const STREAMS: usize = KEY_STREAMS + PAYLOAD_STREAMS;
 const BLOCK_HEADER_BYTES: usize = 4 + 8 * STREAMS;
 /// A stream of one block holds at most a block and one record, which
 /// splitting can grow by a byte for each ring.
 const MAX_STREAM_BYTES: usize = BLOCK_BYTES + 2 * MAX_RECORD_BYTES + 1024;
+/// What a record's key streams take, about: with the payload it decides
+/// when a block is full.
+const KEY_BYTES: usize = 8;
+
+/// An origin that does not fit one byte: the ID's last digit, the source
+/// ordinal as a zigzag delta from the expected one and the feature follow.
+const ORIGIN_VERBATIM: u8 = 0xff;
+/// The most a one-byte origin's feature can be: below what, with the other
+/// bits set, reads `ORIGIN_VERBATIM`.
+const ORIGIN_MAX_FEATURE: u32 = 30;
+
+/// The source ordinal to expect for a record of feature ID `id`, after a
+/// record of source `previous`: an OSM object's follows from its ID, and a
+/// supplement's record mostly comes after another of the same source.
+fn expected_source(id: u64, previous: u64) -> u64 {
+    match super::ingest::ordinal_of_feature_id(id) {
+        Some(ordinal) => ordinal,
+        None => previous,
+    }
+}
 
 fn other(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
 }
 
-/// The key and sequence of the previous record of a block.
+/// The key of the previous record of a block.
 #[derive(Default)]
 struct Previous {
     tile_id: u64,
     layer: Option<Layer>,
     sort_key: i64,
     id: u64,
-    seq: Seq,
-}
-
-impl Previous {
-    fn same_layer(&self, tile_id: u64, layer: &Layer) -> bool {
-        self.tile_id == tile_id && self.layer.as_ref() == Some(layer)
-    }
-
-    /// A sort key is a delta within a tile's layer.
-    fn sort_base(&self, tile_id: u64, layer: &Layer) -> i64 {
-        if self.same_layer(tile_id, layer) {
-            self.sort_key
-        } else {
-            0
-        }
-    }
-
-    /// An id is a delta among records of equal sort key.
-    fn id_base(&self, tile_id: u64, layer: &Layer, sort_key: i64) -> u64 {
-        if self.same_layer(tile_id, layer) && self.sort_key == sort_key {
-            self.id
-        } else {
-            0
-        }
-    }
-
-    fn feature_base(&self, source: u64) -> u32 {
-        if self.seq.source == source {
-            self.seq.feature
-        } else {
-            0
-        }
-    }
-
-    fn set(&mut self, key: &SortKey) {
-        self.tile_id = key.tile_id;
-        self.layer = Some(key.layer.clone());
-        self.sort_key = key.sort_key;
-        self.id = key.id;
-        self.seq = key.seq;
-    }
+    source: u64,
+    /// The records of the group so far.
+    group: u32,
 }
 
 /// Writes a run. `finish` writes the last block; a writer dropped without it
@@ -106,6 +102,8 @@ pub(super) struct RunWriter<W: Write = BufWriter<File>> {
     out: W,
     streams: [Vec<u8>; STREAMS],
     records: u32,
+    /// The size of the block so far, about.
+    filled: usize,
     previous: Previous,
     /// The block header, then the compressed streams.
     block: Vec<u8>,
@@ -131,6 +129,7 @@ impl<W: Write> RunWriter<W> {
             out,
             streams: Default::default(),
             records: 0,
+            filled: 0,
             previous: Previous::default(),
             block: Vec::new(),
             frame: Vec::new(),
@@ -164,37 +163,58 @@ impl<W: Write> RunWriter<W> {
         }
         #[cfg(feature = "benchmark-profiling")]
         payload_dump::record(key.tile_id, parts);
-        let [keys, sequences, payload @ ..] = &mut self.streams;
+        let [groups, sort_keys, ids, origins, records, payload @ ..] = &mut self.streams;
         for (stream, part) in payload.iter_mut().zip(parts) {
-            stream.extend_from_slice(part);
+            put_part(stream, part);
         }
-        let sort_base = self.previous.sort_base(key.tile_id, &key.layer);
-        let id_base = self.previous.id_base(key.tile_id, &key.layer, key.sort_key);
-        put_varint(keys, key.tile_id.wrapping_sub(self.previous.tile_id));
-        match &key.layer {
-            Layer::Known(id) => keys.push(*id),
-            Layer::Other(name) => {
-                keys.push(LAYER_VERBATIM);
-                put_varint(keys, name.len() as u64);
-                keys.extend_from_slice(name.as_bytes());
+        let previous = &mut self.previous;
+        let mut id_base = previous.id / 10;
+        if previous.group == 0
+            || previous.tile_id != key.tile_id
+            || previous.layer.as_ref() != Some(&key.layer)
+        {
+            if previous.group > 0 {
+                put_varint(groups, u64::from(previous.group));
             }
+            put_varint(groups, key.tile_id.wrapping_sub(previous.tile_id));
+            match &key.layer {
+                Layer::Known(id) => groups.push(*id),
+                Layer::Other(name) => {
+                    groups.push(LAYER_VERBATIM);
+                    put_varint(groups, name.len() as u64);
+                    groups.extend_from_slice(name.as_bytes());
+                }
+            }
+            previous.tile_id = key.tile_id;
+            previous.layer = Some(key.layer.clone());
+            previous.sort_key = 0;
+            previous.group = 0;
+            id_base = 0;
+        } else if previous.sort_key != key.sort_key {
+            id_base = 0;
         }
-        put_zigzag(keys, key.sort_key.wrapping_sub(sort_base));
-        put_zigzag(keys, key.id.wrapping_sub(id_base) as i64);
-        put_zigzag(
-            sequences,
-            key.seq.source.wrapping_sub(self.previous.seq.source) as i64,
-        );
-        let feature_base = self.previous.feature_base(key.seq.source);
-        put_zigzag(
-            sequences,
-            i64::from(key.seq.feature) - i64::from(feature_base),
-        );
-        put_varint(sequences, u64::from(key.seq.record));
-        self.previous.set(key);
+        put_zigzag(sort_keys, key.sort_key.wrapping_sub(previous.sort_key));
+        put_varint(ids, (key.id / 10).wrapping_sub(id_base));
+        let digit = (key.id % 10) as u8;
+        let source = key
+            .seq
+            .source
+            .wrapping_sub(expected_source(key.id, previous.source));
+        if digit < 4 && source < 2 && key.seq.feature <= ORIGIN_MAX_FEATURE {
+            origins.push(digit << 6 | (source as u8) << 5 | key.seq.feature as u8);
+        } else {
+            origins.extend_from_slice(&[ORIGIN_VERBATIM, digit]);
+            put_zigzag(origins, source as i64);
+            put_varint(origins, u64::from(key.seq.feature));
+        }
+        put_varint(records, u64::from(key.seq.record));
+        previous.sort_key = key.sort_key;
+        previous.id = key.id;
+        previous.source = key.seq.source;
+        previous.group += 1;
         self.records += 1;
-        self.raw_bytes += frame_bytes(key, &lens) as u64;
-        if self.streams.iter().map(Vec::len).sum::<usize>() >= BLOCK_BYTES {
+        self.filled += stored + KEY_BYTES;
+        if self.filled >= BLOCK_BYTES {
             self.write_block().map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -204,6 +224,7 @@ impl<W: Write> RunWriter<W> {
         if self.records == 0 {
             return Ok(());
         }
+        put_varint(&mut self.streams[GROUPS], u64::from(self.previous.group));
         self.block.clear();
         self.block.resize(BLOCK_HEADER_BYTES, 0);
         self.block[..4].copy_from_slice(&self.records.to_le_bytes());
@@ -222,16 +243,18 @@ impl<W: Write> RunWriter<W> {
             let compressed = compressed as u32;
             self.block[at..at + 4].copy_from_slice(&compressed.to_le_bytes());
             self.block[at + 4..at + 8].copy_from_slice(&(stream.len() as u32).to_le_bytes());
+            self.raw_bytes += stream.len() as u64;
             stream.clear();
         }
         self.out.write_all(&self.block)?;
         self.records = 0;
+        self.filled = 0;
         self.previous = Previous::default();
         Ok(())
     }
 
-    /// Writes the last block and returns the records' size as frames, the
-    /// uncompressed measure the progress counts in.
+    /// Writes the last block and returns the size of the blocks'
+    /// uncompressed streams, the measure the progress counts in.
     pub(super) fn finish(mut self) -> Result<u64, String> {
         self.write_block()
             .and_then(|_| self.out.flush())
@@ -290,8 +313,15 @@ mod payload_dump {
 }
 
 thread_local! {
-    static DECOMPRESS: RefCell<Option<(zstd::bulk::Decompressor<'static>, Vec<u8>)>> =
-        const { RefCell::new(None) };
+    static DECOMPRESS: RefCell<Option<Decompress>> = const { RefCell::new(None) };
+}
+
+/// What every reader on a thread shares: the decompression context, a
+/// compressed stream, and a block's key streams.
+struct Decompress {
+    context: zstd::bulk::Decompressor<'static>,
+    frame: Vec<u8>,
+    keys: Vec<u8>,
 }
 
 /// How many bytes of a run the final merge reads before it gives them back
@@ -387,22 +417,140 @@ fn punch_hole(_file: &File, _offset: u64, _len: u64) -> bool {
     false
 }
 
-/// Reads a run written by `RunWriter`, record by record.
+/// The records of one tile's layer in a block.
+pub(super) struct Group {
+    pub tile_id: u64,
+    pub layer: Layer,
+    /// Their places in the block.
+    pub records: Range<u32>,
+}
+
+/// What orders a record within its tile's layer.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct RecordKey {
+    pub sort_key: i64,
+    pub id: u64,
+    pub seq: Seq,
+}
+
+/// A block read back: its records' keys, in sorted order, and their payloads
+/// as the block's payload streams hold them.
+pub(super) struct RunBlock {
+    pub groups: Vec<Group>,
+    pub keys: Vec<RecordKey>,
+    /// Where each record's parts start in `payload`, then where the last
+    /// one's end.
+    bounds: Vec<[u32; PAYLOAD_STREAMS]>,
+    /// The payload streams, one after another.
+    payload: Arc<Vec<u8>>,
+    /// The size of the block's uncompressed streams, as `RunWriter::finish`
+    /// counts it.
+    pub raw_bytes: u64,
+}
+
+impl RunBlock {
+    /// What a record takes in memory besides its payload.
+    pub(super) const RECORD_BYTES: usize =
+        size_of::<RecordKey>() + size_of::<[u32; PAYLOAD_STREAMS]>();
+
+    fn ranges(&self, record: u32) -> [(u32, u32); PAYLOAD_STREAMS] {
+        let record = record as usize;
+        let (starts, ends) = (self.bounds[record], self.bounds[record + 1]);
+        std::array::from_fn(|i| (starts[i], ends[i]))
+    }
+
+    /// The parts of a record's payload, one per payload stream.
+    pub(super) fn parts(&self, record: u32) -> [&[u8]; PAYLOAD_STREAMS] {
+        self.ranges(record)
+            .map(|(start, end)| &self.payload[start as usize..end as usize])
+    }
+
+    /// The payload bytes of `records` together.
+    pub(super) fn payload_bytes(&self, records: &Range<u32>) -> usize {
+        let starts = &self.bounds[records.start as usize];
+        let ends = &self.bounds[records.end as usize];
+        starts
+            .iter()
+            .zip(ends)
+            .map(|(start, end)| (end - start) as usize)
+            .sum()
+    }
+
+    /// The record at `record`, of `group`, on its own.
+    fn record(&self, group: &Group, record: u32) -> EncodedRecord {
+        let key = &self.keys[record as usize];
+        EncodedRecord {
+            key: SortKey {
+                tile_id: group.tile_id,
+                layer: group.layer.clone(),
+                sort_key: key.sort_key,
+                id: key.id,
+                seq: key.seq,
+            },
+            payload: Payload::new(self.payload.clone(), self.ranges(record)),
+        }
+    }
+
+    /// A block of `records`, in their order, as if read from a run.
+    #[cfg(test)]
+    pub(super) fn of_records(records: Vec<EncodedRecord>) -> Self {
+        let mut block = Self {
+            groups: Vec::new(),
+            keys: Vec::new(),
+            bounds: Vec::new(),
+            payload: Arc::default(),
+            raw_bytes: 0,
+        };
+        let mut streams: [Vec<u8>; PAYLOAD_STREAMS] = Default::default();
+        let mut starts = Vec::new();
+        for (index, record) in records.into_iter().enumerate() {
+            let (key, index) = (record.key, index as u32);
+            starts.push(streams.each_ref().map(|stream| stream.len() as u32));
+            for (stream, part) in streams.iter_mut().zip(record.payload.parts()) {
+                stream.extend_from_slice(part);
+            }
+            match block.groups.last_mut() {
+                Some(group) if group.tile_id == key.tile_id && group.layer == key.layer => {
+                    group.records.end = index + 1;
+                }
+                _ => block.groups.push(Group {
+                    tile_id: key.tile_id,
+                    layer: key.layer,
+                    records: index..index + 1,
+                }),
+            }
+            block.keys.push(RecordKey {
+                sort_key: key.sort_key,
+                id: key.id,
+                seq: key.seq,
+            });
+        }
+        starts.push(streams.each_ref().map(|stream| stream.len() as u32));
+        let mut base = 0;
+        let bases = streams.each_ref().map(|stream| {
+            base += stream.len() as u32;
+            base - stream.len() as u32
+        });
+        block.bounds = starts
+            .into_iter()
+            .map(|starts| std::array::from_fn(|i| bases[i] + starts[i]))
+            .collect();
+        block.payload = Arc::new(streams.concat());
+        block
+    }
+}
+
+/// Reads a run written by `RunWriter`, block by block or record by record.
 pub(super) struct RunReader<R: Read = RunFile> {
     input: R,
-    /// The block's keys and sequences streams.
-    keys: Vec<u8>,
-    sequences: Vec<u8>,
-    /// The block's payload streams, one after another, which its records'
-    /// payloads share, and where each stream ends.
-    payload: Arc<Vec<u8>>,
-    ends: [usize; PAYLOAD_STREAMS],
-    /// How far the keys and sequences streams have been read, then where in
-    /// `payload` each payload stream has been read to.
-    positions: [usize; STREAMS],
-    records: u32,
-    previous: Previous,
     started: bool,
+    /// The block `next` reads from, and the places of its next group and
+    /// record in it.
+    block: Option<RunBlock>,
+    group: usize,
+    record: u32,
+    /// The uncompressed bytes of the blocks read since `take_bytes_read`.
+    bytes_read: u64,
 }
 
 impl RunReader {
@@ -421,19 +569,39 @@ impl<R: Read> RunReader<R> {
     pub(super) fn new(input: R) -> Self {
         Self {
             input,
-            keys: Vec::new(),
-            sequences: Vec::new(),
-            payload: Arc::default(),
-            ends: [0; PAYLOAD_STREAMS],
-            positions: [0; STREAMS],
-            records: 0,
-            previous: Previous::default(),
             started: false,
+            block: None,
+            group: 0,
+            record: 0,
+            bytes_read: 0,
         }
     }
 
-    /// Reads the next block; false at the end of the input.
-    fn next_block(&mut self) -> io::Result<bool> {
+    /// Reads the next block, or `None` at the end of the run.
+    pub(super) fn next_block(&mut self) -> Result<Option<RunBlock>, String> {
+        let block = DECOMPRESS.with_borrow_mut(|state| {
+            let state = match state {
+                Some(state) => state,
+                None => state.insert(Decompress {
+                    context: zstd::bulk::Decompressor::new().map_err(|e| e.to_string())?,
+                    frame: Vec::new(),
+                    keys: Vec::new(),
+                }),
+            };
+            match self.read_streams(state).map_err(|e| e.to_string())? {
+                Some(streams) => streams.parse(&state.keys).map(Some),
+                None => Ok(None),
+            }
+        })?;
+        if let Some(block) = &block {
+            self.bytes_read += block.raw_bytes;
+        }
+        Ok(block)
+    }
+
+    /// Reads and decompresses the next block's streams, the key streams into
+    /// `state.keys`; `None` at the end of the input.
+    fn read_streams(&mut self, state: &mut Decompress) -> io::Result<Option<Streams>> {
         if !self.started {
             let mut magic = [0u8; MAGIC.len()];
             self.input
@@ -448,7 +616,7 @@ impl<R: Read> RunReader<R> {
         let mut filled = 0;
         while filled < header.len() {
             match self.input.read(&mut header[filled..]) {
-                Ok(0) if filled == 0 => return Ok(false),
+                Ok(0) if filled == 0 => return Ok(None),
                 Ok(0) => return Err(other("Truncated OMT run block header")),
                 Ok(read) => filled += read,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -457,7 +625,6 @@ impl<R: Read> RunReader<R> {
         }
         let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap()) as usize;
         let records = word(0);
-        let mut total = 0usize;
         let mut sizes = [(0usize, 0usize); STREAMS];
         for (index, size) in sizes.iter_mut().enumerate() {
             let (compressed, raw) = (word(4 + 8 * index), word(8 + 8 * index));
@@ -467,168 +634,200 @@ impl<R: Read> RunReader<R> {
             {
                 return Err(other("Malformed OMT run block header"));
             }
-            total += raw;
             *size = (compressed, raw);
         }
-        // Every record takes at least a byte of keys.
-        if records == 0 || records > sizes[KEYS].1 || total == 0 {
+        // Every record takes at least a byte of most key streams.
+        if records == 0 || records > sizes[RECORDS].1 {
             return Err(other("Malformed OMT run block header"));
         }
-        let payload_bytes = sizes[2..].iter().map(|&(_, raw)| raw).sum::<usize>();
-        // The records of the last block may still hold its payload streams,
-        // so each block's go into a buffer of their own.
+        let raw = |streams: &[(usize, usize)]| streams.iter().map(|&(_, raw)| raw).sum::<usize>();
+        let (key_bytes, payload_bytes) = (raw(&sizes[..KEY_STREAMS]), raw(&sizes[KEY_STREAMS..]));
+        // The records of a block share its payload streams for as long as
+        // any of them is in use, so each block's go into a buffer of their
+        // own.
         let mut payload = vec![0u8; payload_bytes];
-        let mut ends = [0; PAYLOAD_STREAMS];
-        DECOMPRESS.with_borrow_mut(|state| {
-            let (decompressor, frame) = match state {
-                Some(state) => state,
-                None => state.insert((zstd::bulk::Decompressor::new()?, Vec::new())),
-            };
-            let mut start = 0;
-            for (index, (compressed, raw)) in sizes.into_iter().enumerate() {
-                if index >= 2 {
-                    ends[index - 2] = start + raw;
-                }
-                if raw == 0 {
-                    match index {
-                        KEYS => self.keys.clear(),
-                        1 => self.sequences.clear(),
-                        _ => {}
-                    }
-                    continue;
-                }
-                frame.resize(compressed, 0);
+        state.keys.resize(key_bytes, 0);
+        let mut ends = [0; STREAMS];
+        let mut start = 0;
+        for (index, (compressed, raw)) in sizes.into_iter().enumerate() {
+            if index == KEY_STREAMS {
+                start = 0;
+            }
+            let end = start + raw;
+            ends[index] = end;
+            if raw > 0 {
+                state.frame.resize(compressed, 0);
                 self.input
-                    .read_exact(frame)
+                    .read_exact(&mut state.frame)
                     .map_err(|e| other(format!("Truncated OMT run block: {e}")))?;
-                let size = if index < 2 {
-                    let stream = match index {
-                        KEYS => &mut self.keys,
-                        _ => &mut self.sequences,
-                    };
-                    stream.clear();
-                    stream.reserve_exact(raw);
-                    decompressor.decompress_to_buffer(frame.as_slice(), stream)
+                let target = if index < KEY_STREAMS {
+                    &mut state.keys[start..end]
                 } else {
-                    let part = &mut payload[start..start + raw];
-                    start += raw;
-                    decompressor.decompress_to_buffer(frame.as_slice(), part)
-                }
-                .map_err(|e| other(format!("Corrupt OMT run block: {e}")))?;
+                    &mut payload[start..end]
+                };
+                let size = state
+                    .context
+                    .decompress_to_buffer(state.frame.as_slice(), target)
+                    .map_err(|e| other(format!("Corrupt OMT run block: {e}")))?;
                 if size != raw {
                     return Err(other("OMT run block has the wrong length"));
                 }
             }
-            Ok(())
-        })?;
-        self.payload = Arc::new(payload);
-        self.positions = [0; STREAMS];
-        // Each payload stream starts where the one before ends.
-        self.positions[3..].copy_from_slice(&ends[..PAYLOAD_STREAMS - 1]);
-        self.ends = ends;
-        self.records = records as u32;
-        self.previous = Previous::default();
-        Ok(true)
-    }
-
-    /// The records of the next block, in order, or none at the end of the
-    /// run.
-    pub(super) fn next_block_records(&mut self) -> Result<Vec<EncodedRecord>, String> {
-        let mut records = vec![];
-        if let Some(first) = self.next()? {
-            records.reserve_exact(self.records as usize + 1);
-            records.push(first);
-            while self.records > 0 {
-                records.extend(self.next()?);
-            }
+            start = end;
         }
-        Ok(records)
+        Ok(Some(Streams {
+            records,
+            payload,
+            ends,
+            raw_bytes: (key_bytes + payload_bytes) as u64,
+        }))
     }
 
-    /// Whether every stream of the block has been read to its end.
-    fn block_read(&self) -> bool {
-        self.positions[KEYS] == self.keys.len()
-            && self.positions[1] == self.sequences.len()
-            && self.positions[2..] == self.ends
+    /// The uncompressed bytes of the blocks read since the last call.
+    pub(super) fn take_bytes_read(&mut self) -> u64 {
+        std::mem::take(&mut self.bytes_read)
     }
 
     /// The next record, or `None` at the end of the run.
     pub(super) fn next(&mut self) -> Result<Option<EncodedRecord>, String> {
-        if self.records == 0 {
-            if !self.block_read() {
-                return Err("Trailing bytes in OMT run block".into());
+        loop {
+            if let Some(block) = &self.block {
+                while let Some(group) = block.groups.get(self.group) {
+                    if self.record < group.records.end {
+                        self.record += 1;
+                        return Ok(Some(block.record(group, self.record - 1)));
+                    }
+                    self.group += 1;
+                }
             }
-            if !self.next_block().map_err(|e| e.to_string())? {
+            (self.group, self.record) = (0, 0);
+            self.block = self.next_block()?;
+            if self.block.is_none() {
                 return Ok(None);
             }
         }
-        let mut keys = Reader::new(&self.keys[self.positions[KEYS]..]);
-        let mut sequences = Reader::new(&self.sequences[self.positions[1]..]);
-        let tile_id = keys.varint()?.wrapping_add(self.previous.tile_id);
-        let layer = match keys.u8()? {
-            LAYER_VERBATIM => {
-                let name = keys.str()?;
-                if name.len() > MAX_LAYER_BYTES {
-                    return Err("OMT record exceeds bounded frame limit".into());
-                }
-                Layer::new(name)
-            }
-            id if usize::from(id) < LAYER_NAMES.len() => Layer::Known(id),
-            _ => return Err("Unknown OMT frame layer".into()),
+    }
+}
+
+/// A block's payload streams, and where each of its streams ends: the key
+/// streams in the key bytes, the payload streams in `payload`.
+struct Streams {
+    records: usize,
+    payload: Vec<u8>,
+    ends: [usize; STREAMS],
+    raw_bytes: u64,
+}
+
+impl Streams {
+    /// Finds the block's records, whose key streams `keys` holds.
+    fn parse(self, keys: &[u8]) -> Result<RunBlock, String> {
+        let stream = |bytes: &'_ [u8], index: usize, first: usize| -> Range<usize> {
+            let start = if index == first {
+                0
+            } else {
+                self.ends[index - 1]
+            };
+            debug_assert!(self.ends[index] <= bytes.len());
+            start..self.ends[index]
         };
-        let sort_key = keys
-            .zigzag()?
-            .wrapping_add(self.previous.sort_base(tile_id, &layer));
-        let id =
-            (keys.zigzag()? as u64).wrapping_add(self.previous.id_base(tile_id, &layer, sort_key));
-        let source = (sequences.zigzag()? as u64).wrapping_add(self.previous.seq.source);
-        let feature = sequences
-            .zigzag()?
-            .checked_add(i64::from(self.previous.feature_base(source)))
-            .and_then(|feature| u32::try_from(feature).ok())
-            .ok_or("Invalid OMT record sequence")?;
-        let record = sequences
-            .varint()?
-            .try_into()
-            .map_err(|_| "Invalid OMT record sequence")?;
-        let starts: [usize; PAYLOAD_STREAMS] = std::array::from_fn(|i| self.positions[2 + i]);
-        let mut parts: [Reader; PAYLOAD_STREAMS] =
-            std::array::from_fn(|i| Reader::new(&self.payload[starts[i]..self.ends[i]]));
-        skip_payload(&mut parts)?;
-        let ranges: [(u32, u32); PAYLOAD_STREAMS] = std::array::from_fn(|i| {
-            let end = self.ends[i] - parts[i].remaining();
-            (starts[i] as u32, end as u32)
+        let [
+            mut groups,
+            mut sort_keys,
+            mut ids,
+            mut origins,
+            mut record_places,
+        ]: [Reader; KEY_STREAMS] = std::array::from_fn(|i| Reader::new(&keys[stream(keys, i, 0)]));
+        let mut payload: [Reader; PAYLOAD_STREAMS] = std::array::from_fn(|i| {
+            Reader::new(&self.payload[stream(&self.payload, KEY_STREAMS + i, KEY_STREAMS)])
         });
-        if ranges
-            .iter()
-            .map(|&(start, end)| (end - start) as usize)
-            .sum::<usize>()
-            > MAX_RECORD_BYTES
-        {
-            return Err("OMT record exceeds bounded record limit".into());
-        }
-        self.positions[KEYS] = self.keys.len() - keys.remaining();
-        self.positions[1] = self.sequences.len() - sequences.remaining();
-        for (position, (_, end)) in self.positions[2..].iter_mut().zip(ranges) {
-            *position = end as usize;
-        }
-        self.records -= 1;
-        let key = SortKey {
-            tile_id,
-            layer,
-            sort_key,
-            id,
-            seq: Seq {
-                source,
-                feature,
-                record,
-            },
+        let ends: [usize; PAYLOAD_STREAMS] = std::array::from_fn(|i| self.ends[KEY_STREAMS + i]);
+        // Payload streams are far below 4 GiB together (`MAX_STREAM_BYTES`).
+        let place = |payload: &[Reader; PAYLOAD_STREAMS]| {
+            std::array::from_fn::<u32, PAYLOAD_STREAMS, _>(|i| {
+                (ends[i] - payload[i].remaining()) as u32
+            })
         };
-        self.previous.set(&key);
-        Ok(Some(EncodedRecord {
-            key,
-            payload: Payload::new(self.payload.clone(), ranges),
-        }))
+        let mut block = RunBlock {
+            groups: Vec::new(),
+            keys: Vec::with_capacity(self.records),
+            bounds: Vec::with_capacity(self.records + 1),
+            payload: Arc::default(),
+            raw_bytes: self.raw_bytes,
+        };
+        let mut from = place(&payload);
+        block.bounds.push(from);
+        let (mut tile_id, mut source) = (0u64, 0u64);
+        while block.keys.len() < self.records {
+            tile_id = tile_id.wrapping_add(groups.varint()?);
+            let layer = match groups.u8()? {
+                LAYER_VERBATIM => {
+                    let name = groups.str()?;
+                    if name.len() > MAX_LAYER_BYTES {
+                        return Err("OMT record exceeds bounded frame limit".into());
+                    }
+                    Layer::new(name)
+                }
+                id if usize::from(id) < LAYER_NAMES.len() => Layer::Known(id),
+                _ => return Err("Unknown OMT frame layer".into()),
+            };
+            let first = block.keys.len();
+            let count = usize::try_from(groups.varint()?)
+                .ok()
+                .filter(|&count| count > 0 && count <= self.records - first)
+                .ok_or("Invalid OMT run group")?;
+            let (mut sort_key, mut id_base) = (0i64, 0u64);
+            for _ in 0..count {
+                let step = sort_keys.zigzag()?;
+                if step != 0 {
+                    sort_key = sort_key.wrapping_add(step);
+                    id_base = 0;
+                }
+                id_base = id_base.wrapping_add(ids.varint()?);
+                let origin = origins.u8()?;
+                let (digit, step, feature) = if origin == ORIGIN_VERBATIM {
+                    let digit = origins.u8()?;
+                    let step = origins.zigzag()? as u64;
+                    let feature = u32::try_from(origins.varint()?)
+                        .map_err(|_| "Invalid OMT record sequence")?;
+                    (digit, step, feature)
+                } else {
+                    let step = u64::from(origin >> 5 & 1);
+                    (origin >> 6, step, u32::from(origin & 31))
+                };
+                let id = id_base.wrapping_mul(10).wrapping_add(u64::from(digit));
+                source = expected_source(id, source).wrapping_add(step);
+                let record = u32::try_from(record_places.varint()?)
+                    .map_err(|_| "Invalid OMT record sequence")?;
+                block.keys.push(RecordKey {
+                    sort_key,
+                    id,
+                    seq: Seq {
+                        source,
+                        feature,
+                        record,
+                    },
+                });
+                skip_payload(&mut payload)?;
+                let to = place(&payload);
+                let bytes = from.iter().zip(&to).map(|(from, to)| (to - from) as usize);
+                if bytes.sum::<usize>() > MAX_RECORD_BYTES {
+                    return Err("OMT record exceeds bounded record limit".into());
+                }
+                block.bounds.push(to);
+                from = to;
+            }
+            block.groups.push(Group {
+                tile_id,
+                layer,
+                records: first as u32..block.keys.len() as u32,
+            });
+        }
+        let keys_left = [groups, sort_keys, ids, origins, record_places];
+        if !keys_left.iter().chain(&payload).all(Reader::is_empty) {
+            return Err("Trailing bytes in OMT run block".into());
+        }
+        block.payload = Arc::new(self.payload);
+        Ok(block)
     }
 }
 
@@ -684,9 +883,9 @@ mod tests {
         for (count, sorted) in [(0, true), (1, true), (5000, true), (5000, false)] {
             let records = records(count, sorted);
             let bytes = write(&records);
-            let frames: usize = records.iter().map(EncodedRecord::frame_bytes).sum();
+            let payloads: usize = records.iter().map(|r| r.payload.len()).sum();
             if count == 5000 {
-                assert!(frames > 3 * BLOCK_BYTES, "{frames} bytes of frames");
+                assert!(payloads > 3 * BLOCK_BYTES, "{payloads} payload bytes");
             }
             let read = read(&bytes).unwrap();
             assert_eq!(read.len(), records.len());
@@ -698,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn file_runs_report_frame_bytes() {
+    fn a_writer_and_its_reader_count_the_same_bytes() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("run");
         let records = records(2000, true);
@@ -706,14 +905,25 @@ mod tests {
         for record in &records {
             writer.write(record).unwrap();
         }
-        let frames: usize = records.iter().map(EncodedRecord::frame_bytes).sum();
-        assert_eq!(writer.finish().unwrap(), frames as u64);
+        let written = writer.finish().unwrap();
+        let payloads: usize = records.iter().map(|r| r.payload.len()).sum();
+        assert!(written > payloads as u64);
         let mut reader = RunReader::open(&path).unwrap();
-        let mut count = 0;
+        let (mut count, mut read) = (0, 0);
         while reader.next().unwrap().is_some() {
             count += 1;
+            read += reader.take_bytes_read();
         }
         assert_eq!(count, records.len());
+        assert_eq!(read, written);
+        // Block by block, the same.
+        let mut reader = RunReader::open(&path).unwrap();
+        let (mut count, mut read) = (0, 0);
+        while let Some(block) = reader.next_block().unwrap() {
+            count += block.keys.len();
+            read += block.raw_bytes;
+        }
+        assert_eq!((count, read), (records.len(), written));
     }
 
     #[test]
@@ -800,6 +1010,7 @@ mod tests {
         assert!(damaged(12, MAX_STREAM_BYTES as u32 + 1).is_err());
         assert!(damaged(12, 1).is_err());
         assert!(damaged(0, u32::from_le_bytes(*b"OTR1")).is_err());
+        assert!(damaged(0, u32::from_le_bytes(*b"OTR2")).is_err());
         assert!(read(&[]).is_err());
         assert!(read(&MAGIC).unwrap().is_empty());
     }
