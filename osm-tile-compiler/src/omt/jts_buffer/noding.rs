@@ -3,12 +3,12 @@
 
 use geo::Orientation;
 
-use super::super::polygon_validity::total_order;
+use super::super::polygon_validity::{sweep_order, total_order};
 use super::java_math::java_round;
 use super::{MAX_SEGMENTS, PIXEL, Point, distance, orientation, point_to_segment};
 
 /// A point as an integer that orders by x, then y.
-fn point_order(p: Point) -> u128 {
+pub(super) fn point_order(p: Point) -> u128 {
     u128::from(total_order(p[0])) << 64 | u128::from(total_order(p[1]))
 }
 
@@ -23,10 +23,11 @@ fn point_of_order(order: u128) -> Point {
 
 /// Points to insert into segments: `(segment, point)`, by segment, those of
 /// one segment in the order they were found.
-struct Insertions(Vec<(u32, Point)>);
+#[cfg_attr(test, derive(Clone))]
+pub(super) struct Nodes(Vec<(u32, Point)>);
 
-impl Insertions {
-    fn new(mut found: Vec<(u32, Point)>) -> Self {
+impl Nodes {
+    pub(super) fn new(mut found: Vec<(u32, Point)>) -> Self {
         found.sort_by_key(|&(segment, _)| segment);
         Self(found)
     }
@@ -69,10 +70,10 @@ impl Sweep {
         let mut keyed = unsorted
             .iter()
             .zip(0..)
-            .map(|(b, i)| (total_order(b[0]), i))
-            .collect::<Vec<(u64, u32)>>();
+            .map(|(b, i)| sweep_order(b[0], i))
+            .collect::<Vec<_>>();
         keyed.sort_unstable();
-        let order = keyed.into_iter().map(|(_, i)| i).collect::<Vec<_>>();
+        let order = keyed.into_iter().map(|k| k as u32).collect::<Vec<_>>();
         let boxes = order.iter().map(|&i| unsorted[i as usize]).collect();
         Self { boxes, order }
     }
@@ -104,7 +105,7 @@ impl Sweep {
 /// and two segments that are not adjacent in one string may share a vertex
 /// only where it ends both strings. `None` beyond the size bound.
 ///
-/// `split` is given for the output of [`node_float`]: the segments, as
+/// `split` is given for the output of [`node_float_split`]: the segments, as
 /// `(string, index)`, that are not whole segments of the curves. Two whole
 /// segments cannot make the noding invalid, so only pairs with one of `split`
 /// are tested. The noder saw the two in the same order, with the same result:
@@ -364,22 +365,44 @@ pub(super) struct Curve {
 }
 
 /// A noded edge: the coordinates from one node to the next.
+#[cfg_attr(test, derive(Clone, PartialEq))]
 pub(super) struct Noded {
     pub(super) points: Vec<Point>,
     pub(super) delta: i64,
 }
 
 /// MCIndexNoder with IntersectionAdder: the noded substrings of each curve.
+#[cfg(test)]
 pub(super) fn node_float(curves: &[Curve]) -> Option<Vec<Noded>> {
-    node_float_split(curves).map(|(noded, _)| noded)
+    node_float_split(curves, None).map(|(noded, _)| noded)
 }
 
 /// Segments of noded strings, as `(string, index)`.
 pub(super) type SegmentIds = Vec<(u32, u32)>;
 
-/// [`node_float`], and which segments of the substrings, as `(string, index)`,
+/// `node_float`, and which segments of the substrings, as `(string, index)`,
 /// are only part of a segment of the curves.
-pub(super) fn node_float_split(curves: &[Curve]) -> Option<(Vec<Noded>, SegmentIds)> {
+///
+/// `known` are the nodes, where the tracer has found them.
+pub(super) fn node_float_split(
+    curves: &[Curve],
+    known: Option<Nodes>,
+) -> Option<(Vec<Noded>, SegmentIds)> {
+    let nodes = match known {
+        Some(nodes) => nodes,
+        None => find_nodes(curves)?,
+    };
+    Some(split_curves(curves, nodes))
+}
+
+/// Whether a curve has segments to node.
+fn is_ring(curve: &Curve) -> bool {
+    curve.points.len() >= 4 && curve.points.first() == curve.points.last()
+}
+
+/// Where the segments of the curves meet. They are numbered through all
+/// curves that are rings.
+fn find_nodes(curves: &[Curve]) -> Option<Nodes> {
     struct Segment {
         a: Point,
         b: Point,
@@ -392,15 +415,7 @@ pub(super) fn node_float_split(curves: &[Curve]) -> Option<(Vec<Noded>, SegmentI
             .map(|c| c.points.len().saturating_sub(1))
             .sum(),
     );
-    let mut curve_len = Vec::with_capacity(curves.len());
-    let mut first_segment = Vec::with_capacity(curves.len());
-    for (c, curve) in curves.iter().enumerate() {
-        first_segment.push(segments.len());
-        if curve.points.first() != curve.points.last() || curve.points.len() < 4 {
-            curve_len.push(0);
-            continue;
-        }
-        curve_len.push(curve.points.len() - 1);
+    for (c, curve) in curves.iter().enumerate().filter(|(_, c)| is_ring(c)) {
         for (index, pair) in curve.points.windows(2).enumerate() {
             segments.push(Segment {
                 a: pair[0],
@@ -423,7 +438,7 @@ pub(super) fn node_float_split(curves: &[Curve]) -> Option<(Vec<Noded>, SegmentI
         // IntersectionAdder.isTrivialIntersection
         if found.len() == 1 && s.curve == t.curve {
             let (lo, hi) = (s.index.min(t.index), s.index.max(t.index));
-            let last = curve_len[s.curve] - 1;
+            let last = curves[s.curve].points.len() - 2;
             if hi - lo == 1 || (lo == 0 && hi == last) {
                 return true;
             }
@@ -433,17 +448,20 @@ pub(super) fn node_float_split(curves: &[Curve]) -> Option<(Vec<Noded>, SegmentI
         }
         true
     });
-    let nodes = Insertions::new(nodes);
+    Some(Nodes::new(nodes))
+}
+
+/// The curves split at the nodes, and which segments of the substrings are
+/// only part of a segment of the curves.
+fn split_curves(curves: &[Curve], nodes: Nodes) -> (Vec<Noded>, SegmentIds) {
     let mut taken = 0;
+    let mut first_segment = 0;
     let mut split = Vec::new();
     let mut inner = Vec::<Point>::new();
     let mut output = Vec::with_capacity(curves.len());
-    for (c, curve) in curves.iter().enumerate() {
-        let n = curve_len[c];
-        if n == 0 {
-            continue;
-        }
+    for curve in curves.iter().filter(|curve| is_ring(curve)) {
         let points = &curve.points;
+        let n = points.len() - 1;
         // A vertex is a node where an intersection falls on it, besides the
         // two ends of the string.
         let mut node_vertex = vec![false; n + 1];
@@ -451,7 +469,7 @@ pub(super) fn node_float_split(curves: &[Curve]) -> Option<(Vec<Noded>, SegmentI
         node_vertex[n] = true;
         let from = taken;
         for i in 0..n {
-            for &(_, p) in nodes.take(first_segment[c] + i, &mut taken) {
+            for &(_, p) in nodes.take(first_segment + i, &mut taken) {
                 if p == points[i] {
                     node_vertex[i] = true;
                 } else if p == points[i + 1] {
@@ -464,7 +482,7 @@ pub(super) fn node_float_split(curves: &[Curve]) -> Option<(Vec<Noded>, SegmentI
         let mut again = from;
         for i in 0..n {
             let (a, b) = (points[i], points[i + 1]);
-            let found = nodes.take(first_segment[c] + i, &mut again);
+            let found = nodes.take(first_segment + i, &mut again);
             if !found.is_empty() {
                 inner.clear();
                 inner.extend(found.iter().map(|&(_, p)| p).filter(|&p| p != a && p != b));
@@ -475,8 +493,9 @@ pub(super) fn node_float_split(curves: &[Curve]) -> Option<(Vec<Noded>, SegmentI
             sequence.push((b, node_vertex[i + 1], true));
         }
         split_at_nodes(&sequence, curve.delta, &mut output, Some(&mut split));
+        first_segment += n;
     }
-    Some((output, split))
+    (output, split)
 }
 
 /// `SegmentNodeList.addCollapsedNodes`: the vertices that become nodes
@@ -680,7 +699,7 @@ pub(super) fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> 
         hot_node.push(same.len() > 1);
     }
     // computeSegmentSnaps
-    let nodes = Insertions::new(nodes);
+    let nodes = Nodes::new(nodes);
     let (mut taken, mut segment) = (0, 0);
     // (point, node, vertex): the rounded noded coordinates are the vertices
     // of the snapped strings, hot pixels their inserted nodes. The strings
@@ -860,7 +879,7 @@ mod tests {
                     Curve { points, delta: 1 }
                 })
                 .collect::<Vec<_>>();
-            let (noded, split) = node_float_split(&curves).unwrap();
+            let (noded, split) = node_float_split(&curves, None).unwrap();
             let all = noding_valid(&noded, None);
             assert_eq!(noding_valid(&noded, Some(&split)), all, "round {round}");
             if all == Some(true) {

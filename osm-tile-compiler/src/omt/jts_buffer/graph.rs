@@ -5,8 +5,9 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use geo::Orientation;
 use geo_types::{Coord, LineString, MultiPolygon, Polygon};
+use smallvec::{SmallVec, smallvec};
 
-use super::noding::{Noded, key};
+use super::noding::{Noded, key, point_order};
 use super::{Envelope, Point, orientation, signed_area};
 
 /// Which JTS polygon builder input order a result follows.
@@ -17,6 +18,9 @@ pub(super) enum Mode {
     /// `OverlayOp`: noded edges in input order.
     Overlay,
 }
+
+/// The directed edges out of a node, in order; most have two or four.
+type Star = SmallVec<[usize; 4]>;
 
 /// JTS `EdgeEnd` order around a node: by quadrant from north-east, then
 /// counter-clockwise.
@@ -155,7 +159,7 @@ pub(super) fn build(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> 
     let mut nodes = HashMap::<(u64, u64), usize>::default();
     nodes.reserve(edges.len() * 2);
     let mut node_points = Vec::<Point>::new();
-    let mut star = Vec::<Vec<usize>>::new();
+    let mut star = Vec::<Star>::new();
     let mut node_index = Vec::with_capacity(edges.len() * 2);
     for d in 0..edges.len() * 2 {
         let k = start_of(d);
@@ -166,7 +170,7 @@ pub(super) fn build(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> 
             } else {
                 points[points.len() - 1]
             });
-            star.push(Vec::new());
+            star.push(smallvec![]);
             star.len() - 1
         });
         node_index.push(n);
@@ -193,11 +197,7 @@ pub(super) fn build(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> 
     // then processed by decreasing rightmost x.
     let subgraphs = if mode == Mode::Buffer {
         let mut sorted = (0..node_points.len()).collect::<Vec<_>>();
-        sorted.sort_by(|&a, &b| {
-            node_points[a][0]
-                .total_cmp(&node_points[b][0])
-                .then(node_points[a][1].total_cmp(&node_points[b][1]))
-        });
+        sorted.sort_by_cached_key(|&n| point_order(node_points[n]));
         let mut visited = vec![false; node_points.len()];
         let mut subgraphs = Vec::<(f64, Vec<usize>)>::new();
         for &n in &sorted {
@@ -555,13 +555,19 @@ fn overlay_depths(edges: &[(Vec<Point>, i64)]) -> Option<Vec<(Option<i64>, Optio
         out_edges[fill[v]] = h;
         fill[v] += 1;
     }
-    for vertex in 0..vertices.len() {
+    let sort_star = |vertex: usize, out_edges: &mut [usize]| {
         let origin = vertices[vertex];
         out_edges[out_start[vertex]..out_start[vertex + 1]].sort_by(|&g, &h| {
             edge_end_order(origin, vertices[to(g)], vertices[to(h)]).then(g.cmp(&h))
         });
+    };
+    // Two edges are next to each other in either order, so the star of most
+    // vertices is sorted only where it starts a component.
+    for vertex in 0..vertices.len() {
+        if out_start[vertex + 1] - out_start[vertex] > 2 {
+            sort_star(vertex, &mut out_edges);
+        }
     }
-    let outgoing = |v: usize| &out_edges[out_start[v]..out_start[v + 1]];
     // Connected components (BufferBuilder.createSubgraphs).
     let mut parent = (0..vertices.len()).collect::<Vec<_>>();
     fn root(parent: &mut [usize], mut i: usize) -> usize {
@@ -571,21 +577,27 @@ fn overlay_depths(edges: &[(Vec<Point>, i64)]) -> Option<Vec<(Option<i64>, Optio
         }
         i
     }
+    let mut components = vertices.len();
     for ((a, b), _) in &segments {
         let (ra, rb) = (root(&mut parent, *a), root(&mut parent, *b));
+        components -= usize::from(ra != rb);
         parent[ra] = rb;
     }
     // (root, vertex) of every vertex with an edge, by root and then vertex:
     // the components in order of their roots.
     let mut by_root = (0..vertices.len())
-        .filter(|&v| !outgoing(v).is_empty())
+        .filter(|&v| out_start[v] < out_start[v + 1])
         .map(|v| (root(&mut parent, v), v))
         .collect::<Vec<_>>();
-    by_root.sort_unstable();
-    let segment_roots = segments
-        .iter()
-        .map(|((a, _), _)| root(&mut parent, *a))
-        .collect::<Vec<_>>();
+    if components > 1 {
+        by_root.sort_unstable();
+    }
+    let segment_roots = if components > 1 {
+        let of = |((a, _), _): &((usize, usize), i64)| root(&mut parent, *a);
+        segments.iter().map(of).collect()
+    } else {
+        vec![]
+    };
     // Depth on the right of each half-edge; the left is right + delta.
     let mut right = vec![None::<i64>; segments.len() * 2];
     // Shared by the components' searches, which stay each in its own.
@@ -602,7 +614,8 @@ fn overlay_depths(edges: &[(Vec<Point>, i64)]) -> Option<Vec<(Option<i64>, Optio
         })?;
         let p = vertices[start];
         let mut outside = 0;
-        for (((a, b), d), r) in segments.iter().zip(&segment_roots) {
+        let others = if components > 1 { &segments[..] } else { &[] };
+        for (((a, b), d), r) in others.iter().zip(&segment_roots) {
             if r == component {
                 continue;
             }
@@ -617,6 +630,8 @@ fn overlay_depths(edges: &[(Vec<Point>, i64)]) -> Option<Vec<(Option<i64>, Optio
         }
         // BufferSubgraph.computeDepths: breadth-first over the nodes, each
         // node's star walked counter-clockwise from an edge of known depth.
+        sort_star(start, &mut out_edges);
+        let outgoing = |v: usize| &out_edges[out_start[v]..out_start[v + 1]];
         let first = outgoing(start)[0];
         right[first] = Some(outside);
         right[first ^ 1] = Some(outside + delta(first));
@@ -761,7 +776,7 @@ fn depth_segment_cmp(a: [Point; 2], b: [Point; 2]) -> std::cmp::Ordering {
 fn rightmost_edge(
     list: &[usize],
     edges: &[(Vec<Point>, i64)],
-    star: &[Vec<usize>],
+    star: &[Star],
     node_of: &impl Fn(usize) -> usize,
     second_of: &impl Fn(usize) -> Point,
 ) -> Option<usize> {
@@ -846,7 +861,7 @@ fn edges_start(edges: &[(Vec<Point>, i64)], d: usize) -> Point {
 fn propagate_depths(
     start: usize,
     outside: i64,
-    star: &[Vec<usize>],
+    star: &[Star],
     node_of: &impl Fn(usize) -> usize,
     edge_delta: &impl Fn(usize) -> i64,
     depths: &mut [(Option<i64>, Option<i64>)],
@@ -879,7 +894,8 @@ fn propagate_depths(
     let mut visited = vec![false; depths.len()];
     visited[start] = true;
     let first = node_of(start);
-    let mut seen = HashSet::from_iter([first]);
+    let mut seen = vec![false; star.len()];
+    seen[first] = true;
     let mut queue = std::collections::VecDeque::from([first]);
     while let Some(n) = queue.pop_front() {
         let list = &star[n];
@@ -906,7 +922,7 @@ fn propagate_depths(
                 continue;
             }
             let other = node_of(d ^ 1);
-            if seen.insert(other) {
+            if !std::mem::replace(&mut seen[other], true) {
                 queue.push_back(other);
             }
         }

@@ -60,7 +60,9 @@ pub(super) use bound::certainly_below;
 use graph::{Mode, build};
 pub(super) use java_math::java_hypot;
 use java_math::java_round;
-use noding::{Curve, Noded, node_float, node_float_split, node_snap_round, noding_valid};
+#[cfg(test)]
+use noding::node_float;
+use noding::{Curve, Noded, Nodes, node_float_split, node_snap_round, noding_valid};
 use offset::add_polygon;
 use overlay::{area_curve, envelope_of, str_tree, union_tree};
 
@@ -102,10 +104,11 @@ fn trace_enabled() -> bool {
     }
 }
 
-/// The traced polygons of `curves`, where they are in general position.
-fn traced(curves: &[Curve], mode: Mode, site: usize) -> Option<MultiPolygon<f64>> {
+/// The traced polygons of `curves`, where they are in general position, or
+/// else the nodes for [`node_float_split`], if they are known.
+fn traced(curves: &[Curve], mode: Mode, site: usize) -> Result<MultiPolygon<f64>, Option<Nodes>> {
     if !trace_enabled() {
-        return None;
+        return Err(None);
     }
     #[cfg(test)]
     let started = std::time::Instant::now();
@@ -114,12 +117,22 @@ fn traced(curves: &[Curve], mode: Mode, site: usize) -> Option<MultiPolygon<f64>
     TRACE_SITES.with(|s| {
         let mut sites = s.get();
         sites[site].0 += 1;
-        sites[site].1 += usize::from(result.is_some());
+        sites[site].1 += usize::from(result.is_ok());
         sites[site].2 += started.elapsed().as_secs_f64();
         s.set(sites);
     });
     #[cfg(not(test))]
     let _ = site;
+    #[cfg(test)]
+    if TRACE_MODE.with(std::cell::Cell::get) == 2
+        && let Err(Some(nodes)) = &result
+    {
+        let given = node_float_split(curves, Some(nodes.clone()));
+        if given != node_float_split(curves, None) {
+            TRACE_MISMATCHES.with(|m| m.set(m.get() + 1));
+            println!("NODES MISMATCH");
+        }
+    }
     let result = result?;
     #[cfg(test)]
     if TRACE_MODE.with(std::cell::Cell::get) == 2 {
@@ -147,7 +160,7 @@ fn traced(curves: &[Curve], mode: Mode, site: usize) -> Option<MultiPolygon<f64>
             }
         }
     }
-    Some(result)
+    Ok(result)
 }
 
 const MITRE_LIMIT: f64 = 5.0;
@@ -235,15 +248,16 @@ fn build_curves(
     distance: f64,
     scale: Option<f64>,
 ) -> Option<MultiPolygon<f64>> {
-    if scale.is_none()
-        && distance != 0.0
-        && let Some(result) = traced(&curves, Mode::Buffer, usize::from(distance < 0.0))
-    {
-        return Some(result);
+    let mut nodes = None;
+    if scale.is_none() && distance != 0.0 {
+        match traced(&curves, Mode::Buffer, usize::from(distance < 0.0)) {
+            Ok(result) => return Some(result),
+            Err(known) => nodes = known,
+        }
     }
     let (noded, split) = match scale {
         None => {
-            let (noded, split) = node_float_split(&curves)?;
+            let (noded, split) = node_float_split(&curves, nodes)?;
             (noded, Some(split))
         }
         Some(scale) => (node_snap_round(&curves, scale, true)?, None),
@@ -636,10 +650,10 @@ fn point_to_segment(p: Point, a: Point, b: Point) -> f64 {
 }
 
 fn polygonize(curves: Vec<Curve>, mode: Mode) -> Option<MultiPolygon<f64>> {
-    if let Some(result) = traced(&curves, mode, 2) {
-        return Some(result);
+    match traced(&curves, mode, 2) {
+        Ok(result) => Some(result),
+        Err(nodes) => build(node_float_split(&curves, nodes)?.0, mode),
     }
-    build(node_float(&curves)?, mode)
 }
 
 #[cfg(test)]
@@ -885,5 +899,48 @@ mod tests {
         assert_eq!(TRACE_MISMATCHES.with(std::cell::Cell::get), 0);
         assert_eq!(traced, run(0));
         assert!(traced.iter().flatten().any(|merged| merged.0.len() == 1));
+    }
+
+    #[test]
+    fn a_refused_trace_gives_the_nodes_of_the_noder() {
+        // Pseudo-random rings on a small grid, which touch, overlap in
+        // lines and fold back all the time.
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move |range: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % range
+        };
+        let (mut given, mut large) = (0, 0);
+        for round in 0..4000 {
+            let grid = 4 + random(12);
+            let curves = (0..1 + random(4))
+                .map(|_| {
+                    let mut points = (0..3 + random(if round % 4 == 0 { 20 } else { 6 }))
+                        .map(|_| [random(grid), random(grid)].map(|v| v as f64 - 3.0))
+                        .collect::<Vec<Point>>();
+                    points.dedup();
+                    if points.len() < 3 || points.first() == points.last() {
+                        points = vec![[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]];
+                    }
+                    points.push(points[0]);
+                    let delta = if random(2) == 0 { 1 } else { -1 };
+                    Curve { points, delta }
+                })
+                .collect::<Vec<_>>();
+            for mode in [Mode::Buffer, Mode::Overlay] {
+                let Err(Some(nodes)) = trace::trace(&curves, mode) else {
+                    continue;
+                };
+                given += 1;
+                large += usize::from(curves.iter().map(|c| c.points.len()).sum::<usize>() > 40);
+                assert!(
+                    node_float_split(&curves, Some(nodes)) == node_float_split(&curves, None),
+                    "round {round}"
+                );
+            }
+        }
+        assert!(given > 4000 && large > 500, "{given} given, {large} large");
     }
 }
