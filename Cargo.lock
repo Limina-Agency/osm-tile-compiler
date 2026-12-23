@@ -1943,13 +1943,13 @@ dependencies = [
 [[package]]
 name = "osm-pbf-ingest"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07eb4e08d710ca8d19b8843ad9193e5258845c74422705a7318f28767eea3850"
+source = "git+https://github.com/Limina-Agency/osm-pbf-ingest?rev=73907e7881769b6b2ab83c59eef99847bbf0961c#73907e7881769b6b2ab83c59eef99847bbf0961c"
 dependencies = [
  "buffa",
  "compact_str",
  "crossbeam-channel",
  "flate2",
+ "libc",
  "libdeflater",
  "memmap2",
  "quick-xml",
