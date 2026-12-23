@@ -289,7 +289,7 @@ pub fn signature_path(file: &Path) -> PathBuf {
     with_suffix(file, ".sig")
 }
 
-fn sha256_of(path: &Path) -> Result<([u8; 32], u64), String> {
+pub(crate) fn sha256_of(path: &Path) -> Result<([u8; 32], u64), String> {
     let mut file =
         File::open(path).map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();

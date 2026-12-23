@@ -6,8 +6,8 @@ use osm_tile_compiler::archive::{
     DELTA_FORMAT, DELTA_VERSION, SIGNATURE_FORMAT, SIGNATURE_VERSION,
 };
 use osm_tile_compiler::{
-    BUILDING_LEVELS_FORMAT, BUILDING_LEVELS_VERSION, MANIFEST_FORMAT, MANIFEST_VERSION,
-    SEARCH_INDEX_FORMAT, SEARCH_INDEX_VERSION,
+    BUILDING_LEVELS_FORMAT, BUILDING_LEVELS_VERSION, KIT_FORMAT, KIT_VERSION, MANIFEST_FORMAT,
+    MANIFEST_VERSION, SEARCH_INDEX_FORMAT, SEARCH_INDEX_VERSION,
 };
 
 #[test]
@@ -21,6 +21,7 @@ fn format_versions_are_pinned() {
         (SEARCH_INDEX_FORMAT, SEARCH_INDEX_VERSION),
         ("search-index", 1)
     );
+    assert_eq!((KIT_FORMAT, KIT_VERSION), ("osm-tile-compiler-kit", 1));
     assert_eq!(OMT_SCHEMA_VERSION, "3.16.0");
     assert_eq!(
         (DELTA_FORMAT, DELTA_VERSION),

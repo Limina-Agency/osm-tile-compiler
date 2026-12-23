@@ -123,6 +123,18 @@ pub(super) fn parse_compile_request(args: &[OsString]) -> Result<Command, String
 }
 
 pub(super) fn parse_compile(args: &[OsString]) -> Result<Command, String> {
+    Ok(match parse_compile_args("compile", args)? {
+        Some(args) => Command::Compile(Box::new(args)),
+        None => Command::Help,
+    })
+}
+
+/// The options of `command`, which takes `compile`'s; none when they ask
+/// for the help.
+pub(super) fn parse_compile_args(
+    command: &str,
+    args: &[OsString],
+) -> Result<Option<CompileArgs>, String> {
     let mut input = None;
     let mut extra_inputs = Vec::new();
     let mut area = None;
@@ -172,7 +184,7 @@ pub(super) fn parse_compile(args: &[OsString]) -> Result<Command, String> {
             continue;
         };
         match flag.as_str() {
-            "--help" | "-h" => return Ok(Command::Help),
+            "--help" | "-h" => return Ok(None),
             "--output" => output = Some(PathBuf::from(value(&mut args, &flag)?)),
             "--format" => {
                 let id = value(&mut args, &flag)?.to_string_lossy().into_owned();
@@ -311,7 +323,7 @@ pub(super) fn parse_compile(args: &[OsString]) -> Result<Command, String> {
                 merge_cache.write = true;
             }
             _ if changes.parse(&flag, &mut args)? => {}
-            _ => return Err(format!("unknown compile option '{flag}'")),
+            _ => return Err(format!("unknown {command} option '{flag}'")),
         }
     }
     let zoom = ZoomRange::new(min_zoom, max_zoom).map_err(|_| {
@@ -337,18 +349,21 @@ pub(super) fn parse_compile(args: &[OsString]) -> Result<Command, String> {
     if area_only && bounds.is_none() && polygon.is_none() {
         return Err("--area-only needs --bounds or --polygon".into());
     }
-    changes.check("compile")?;
+    changes.check(command)?;
     if input.is_some() && area.is_some() {
-        return Err("compile takes an input PBF or --area, not both".into());
+        return Err(format!("{command} takes an input PBF or --area, not both"));
     }
     if area.is_none() && download_dir.is_some() {
         return Err("--download-dir is only used with --area".into());
     }
     let input_given = input.is_some() || area.is_some();
     if !input_given {
-        return Err("compile needs an input PBF or --area <NAME>".into());
+        return Err(format!("{command} needs an input PBF or --area <NAME>"));
     }
-    let output = output.ok_or("compile needs --output <FILE.pmtiles>")?;
+    let output = output.ok_or_else(|| match command {
+        "kit" => "kit needs --output <DIR>".to_owned(),
+        _ => format!("{command} needs --output <FILE.pmtiles>"),
+    })?;
     if output.file_name().is_none() {
         return Err(format!(
             "--output must name a file, got {}",
@@ -392,7 +407,7 @@ pub(super) fn parse_compile(args: &[OsString]) -> Result<Command, String> {
         {
             PathBuf::new()
         }
-        None => return Err("compile needs --sources <DIR>".into()),
+        None => return Err(format!("{command} needs --sources <DIR>")),
     };
     if resume && !changes.is_empty() {
         // The updated extract is written again by every attempt, so no
@@ -416,7 +431,7 @@ pub(super) fn parse_compile(args: &[OsString]) -> Result<Command, String> {
     if sign_delta.is_some() && delta_from.is_none() {
         return Err("--sign-delta signs the --delta-from delta; give --delta-from".into());
     }
-    Ok(Command::Compile(Box::new(CompileArgs {
+    Ok(Some(CompileArgs {
         input,
         extra_inputs,
         output,
@@ -450,7 +465,7 @@ pub(super) fn parse_compile(args: &[OsString]) -> Result<Command, String> {
         schema,
         data_layers,
         features,
-    })))
+    }))
 }
 
 fn pbf_bounds(input: &Path) -> Result<CompileBounds, String> {
@@ -650,11 +665,150 @@ pub(super) fn compile(args: CompileArgs) -> Result<(), String> {
         Some(path) => Some(SecretKey::read(path)?),
         None => None,
     };
+    let mut status = Status::new();
+    let (output_path, profile_path) = (args.output.clone(), args.profile.clone());
+    let (plan_only, resume, json) = (args.plan, args.resume, args.json);
+    let prepared = prepare(args, &mut status)?;
+    if plan_only {
+        prepared.report_plan(&mut status);
+        return prepared.release();
+    }
+    prepared.announce(&output_path, &mut status);
+    let request = &prepared.request;
+    if resume && osm_tile_compiler::checkpoint_directory(request).is_dir() {
+        status.line(&format!(
+            "Resuming from the checkpoint in {}",
+            osm_tile_compiler::checkpoint_directory(request).display()
+        ));
+    }
+    if profile_path.is_some() {
+        osm_tile_compiler::stage_profile::start(request.threads);
+    }
+    let output = run_compile(request, &mut status);
+    let profile = osm_tile_compiler::stage_profile::finish();
+    // A resumable compile that did not finish keeps its checkpoints.
+    let cleanup = if resume && output.is_err() {
+        prepared.keep_scratch();
+        Ok(())
+    } else {
+        prepared.release()
+    };
+    let resume_hint = if resume {
+        "; run the same command again to resume it"
+    } else {
+        ""
+    };
+    let output = output.map_err(|error| match error {
+        CompileError::Cancelled => format!(
+            "the compile was cancelled; {} was not written{resume_hint}",
+            output_path.display()
+        ),
+        error if resume => format!("{error}{resume_hint}"),
+        error => error.to_string(),
+    })?;
+    if let Some(stage) = output.resumed_from {
+        status.line(&format!("Resumed an interrupted compile at {}", stage.id()));
+    }
+    cleanup?;
+    let result = &output.result;
+    report_compile(&mut status, &output);
+    write_profile(&mut status, profile_path.as_deref(), profile)?;
+    if let Some((old, delta_path)) = &delta {
+        let _partial = interrupt::remove_on_exit(archive::partial_path(delta_path));
+        let mut options = archive::DiffOptions::default();
+        options.sign_with = sign_key.clone();
+        let report = archive::diff_with(old, &output_path, delta_path, &options)?;
+        status.line(&format!(
+            "Wrote {}: {}{}",
+            delta_path.display(),
+            delta_summary(&report.manifest, report.delta_bytes),
+            signed_summary(&report.signed_by)
+        ));
+    }
+    if json {
+        print_json(result)?;
+    }
+    Ok(())
+}
+
+/// A compile that is ready to run: its inputs are there, its scratch
+/// directory is claimed and its resources are planned.
+pub(super) struct Prepared {
+    pub(super) request: BasemapRequest,
+    plan: osm_tile_compiler::ResourcePlan,
+    /// The extract with the changes applied, to remove afterwards.
+    updated_input: Option<PathBuf>,
+    /// The locked marker of a default scratch directory.
+    scratch: Option<File>,
+    _scratch_on_exit: Option<interrupt::Registered>,
+}
+
+impl Prepared {
+    /// Says what is about to be compiled into `output`, and with what.
+    pub(super) fn announce(&self, output: &Path, status: &mut Status) {
+        let request = &self.request;
+        let bounds = request.area.bounds.expect("set by prepare");
+        status.line(&format!(
+            "Compiling {} into {} (bounds {} {} {} {}, zooms {}-{}, {} threads)",
+            request.input_pbf.display(),
+            output.display(),
+            bounds.west,
+            bounds.south,
+            bounds.east,
+            bounds.north,
+            request.zoom.min(),
+            request.zoom.max(),
+            request.threads,
+        ));
+        for line in self.plan.lines() {
+            status.line(&format!("  {line}"));
+        }
+        for warning in self.plan.warnings() {
+            status.line(&format!("warning: {warning}"));
+        }
+    }
+
+    /// `--plan`'s output.
+    fn report_plan(&self, status: &mut Status) {
+        for line in self.plan.lines() {
+            status.line(&line);
+        }
+        for warning in self.plan.warnings() {
+            status.line(&format!("warning: {warning}"));
+        }
+        if let Some(error) = self.plan.disk_error() {
+            status.line(&format!("error: {error}"));
+        }
+    }
+
+    /// Removes what the compile needed only while it ran.
+    pub(super) fn release(self) -> Result<(), String> {
+        self.remove_updated_input();
+        match self.scratch {
+            Some(marker) => release_scratch(&self.request.temp_dir, marker),
+            None => Ok(()),
+        }
+    }
+
+    /// Leaves the scratch directory, for `--resume`.
+    fn keep_scratch(self) {
+        self.remove_updated_input();
+    }
+
+    fn remove_updated_input(&self) {
+        if let Some(updated) = &self.updated_input {
+            let _ = std::fs::remove_file(updated);
+        }
+    }
+}
+
+/// Checks a compile, downloads its extract, claims its scratch directory,
+/// applies its changes and plans its resources.
+pub(super) fn prepare(args: CompileArgs, status: &mut Status) -> Result<Prepared, String> {
     if let Some(polygon) = &args.polygon {
         // Read here too, so a bad polygon fails before any download.
         osm_tile_compiler::CompileArea::read(polygon)?;
     }
-    let mut status = Status::new();
     if !args.fetch {
         // A configured schema reads at most the water polygons.
         let configured = args.schema.configured();
@@ -691,7 +845,7 @@ pub(super) fn compile(args: CompileArgs) -> Result<(), String> {
     // After the checks above, so that none fails after a long download.
     let input = match args.input {
         Input::Pbf(path) => path,
-        Input::Area { name, directory } => area_extract(&name, &directory, &mut status)?,
+        Input::Area { name, directory } => area_extract(&name, &directory, status)?,
     };
     let bounds = match args.bounds {
         Some(bounds) => bounds,
@@ -725,14 +879,14 @@ pub(super) fn compile(args: CompileArgs) -> Result<(), String> {
         args.output.with_file_name(name)
     });
     let scratch = if owned_temp {
-        Some(claim_scratch(&temp_dir, args.resume, &mut status)?)
+        Some(claim_scratch(&temp_dir, args.resume, status)?)
     } else {
         None
     };
     // A second Ctrl-C ends the process without waiting for the compile to
     // clean up; a default scratch directory is then removed at least, unless
     // it holds checkpoints to resume from.
-    let _scratch_on_exit =
+    let scratch_on_exit =
         (owned_temp && !args.resume).then(|| interrupt::remove_on_exit(temp_dir.clone()));
     let threads = args
         .threads
@@ -753,7 +907,7 @@ pub(super) fn compile(args: CompileArgs) -> Result<(), String> {
                 // One left by an interrupted compile.
                 let _ = std::fs::remove_file(&path);
                 let request = args.changes.request(&input, &path, clip, threads);
-                run_update(&request, &mut status)
+                run_update(&request, status)
             });
         if let Err(error) = updated {
             let _ = std::fs::remove_file(&path);
@@ -764,8 +918,7 @@ pub(super) fn compile(args: CompileArgs) -> Result<(), String> {
         }
         path
     };
-    let updated_input = (!args.changes.is_empty()).then(|| input.clone());
-    let input_path = input.clone();
+    let updated_input = (!args.changes.is_empty() && !args.plan).then(|| input.clone());
     let mut request =
         BasemapRequest::new(input, args.output.clone(), args.sources, temp_dir.clone());
     request.extra_inputs = args.extra_inputs;
@@ -802,95 +955,14 @@ pub(super) fn compile(args: CompileArgs) -> Result<(), String> {
     // The plan picks the threads unless --threads did, and says where the
     // memory and disk go before anything is read.
     let plan = osm_tile_compiler::ResourcePlan::for_request(&request, args.threads);
-    let threads = plan.threads;
-    request.threads = threads;
-    if args.plan {
-        for line in plan.lines() {
-            status.line(&line);
-        }
-        for warning in plan.warnings() {
-            status.line(&format!("warning: {warning}"));
-        }
-        if let Some(error) = plan.disk_error() {
-            status.line(&format!("error: {error}"));
-        }
-        if let Some(marker) = scratch {
-            release_scratch(&temp_dir, marker)?;
-        }
-        return Ok(());
-    }
-    status.line(&format!(
-        "Compiling {} into {} (bounds {} {} {} {}, zooms {}-{}, {threads} threads)",
-        input_path.display(),
-        args.output.display(),
-        bounds.west,
-        bounds.south,
-        bounds.east,
-        bounds.north,
-        args.zoom.min(),
-        args.zoom.max(),
-    ));
-    for line in plan.lines() {
-        status.line(&format!("  {line}"));
-    }
-    for warning in plan.warnings() {
-        status.line(&format!("warning: {warning}"));
-    }
-    if args.resume && osm_tile_compiler::checkpoint_directory(&request).is_dir() {
-        status.line(&format!(
-            "Resuming from the checkpoint in {}",
-            osm_tile_compiler::checkpoint_directory(&request).display()
-        ));
-    }
-    if args.profile.is_some() {
-        osm_tile_compiler::stage_profile::start(threads);
-    }
-    let output = run_compile(&request, &mut status);
-    let profile = osm_tile_compiler::stage_profile::finish();
-    if let Some(updated) = &updated_input {
-        let _ = std::fs::remove_file(updated);
-    }
-    // A resumable compile that did not finish keeps its checkpoints.
-    let cleanup = match scratch {
-        Some(marker) if !args.resume || output.is_ok() => release_scratch(&temp_dir, marker),
-        _ => Ok(()),
-    };
-    let resume_hint = if args.resume {
-        "; run the same command again to resume it"
-    } else {
-        ""
-    };
-    let output = output.map_err(|error| match error {
-        CompileError::Cancelled => format!(
-            "the compile was cancelled; {} was not written{resume_hint}",
-            args.output.display()
-        ),
-        error if args.resume => format!("{error}{resume_hint}"),
-        error => error.to_string(),
-    })?;
-    if let Some(stage) = output.resumed_from {
-        status.line(&format!("Resumed an interrupted compile at {}", stage.id()));
-    }
-    cleanup?;
-    let result = &output.result;
-    report_compile(&mut status, &output);
-    write_profile(&mut status, args.profile.as_deref(), profile)?;
-    if let Some((old, delta_path)) = &delta {
-        let _partial = interrupt::remove_on_exit(archive::partial_path(delta_path));
-        let mut options = archive::DiffOptions::default();
-        options.sign_with = sign_key.clone();
-        let report = archive::diff_with(old, &args.output, delta_path, &options)?;
-        status.line(&format!(
-            "Wrote {}: {}{}",
-            delta_path.display(),
-            delta_summary(&report.manifest, report.delta_bytes),
-            signed_summary(&report.signed_by)
-        ));
-    }
-    if args.json {
-        print_json(result)?;
-    }
-    Ok(())
+    request.threads = plan.threads;
+    Ok(Prepared {
+        request,
+        plan,
+        updated_input,
+        scratch,
+        _scratch_on_exit: scratch_on_exit,
+    })
 }
 
 /// Runs a compile, printing a line as each stage starts and download

@@ -127,7 +127,7 @@ struct VerifyDeltaJson {
 
 /// Parses `trustedKeys`, as `--trusted-key` does: 64 hex digits, or the path
 /// of a file holding them, such as the `.pub` file `keygen` writes.
-fn trusted_keys(keys: &[String]) -> Result<Vec<PublicKey>, JobError> {
+pub(super) fn trusted_keys(keys: &[String]) -> Result<Vec<PublicKey>, JobError> {
     keys.iter()
         .map(|key| {
             PublicKey::parse(key)

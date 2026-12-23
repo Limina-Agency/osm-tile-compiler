@@ -5,6 +5,8 @@ Usage:
   osm-tile-compiler compile <INPUT.pbf>... --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
   osm-tile-compiler compile --area <NAME> --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
   osm-tile-compiler compile --request <REQUEST.json> [--threads <N>] [--json]
+  osm-tile-compiler kit (<INPUT.pbf>... | --area <NAME>) --output <DIR> --sources <DIR> [--dem <SOURCE>]... [--sign <KEY>] [OPTIONS]
+  osm-tile-compiler verify-kit <DIR> [--trusted-key <KEY>]... [--json]
   osm-tile-compiler data-tiles --data <LAYER>=<FILE>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler append-layers <ARCHIVE> --data <LAYER>=<FILE>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler building-levels <INPUT.pmtiles> <OUTPUT.pmtiles> [--threads <N>]
@@ -29,7 +31,7 @@ Usage:
   osm-tile-compiler pbf-merge <A.pbf> <B.pbf>... --output <OUT.pbf> [--overwrite] [--threads <N>] [--json]
   osm-tile-compiler pbf-clip <INPUT.pbf> --output <OUT.pbf> (--bounds <W S E N> | --polygon <FILE>) [--filter <EXPR>]... [OPTIONS]
   osm-tile-compiler changed-area <INPUT.pbf> --changes <CHANGES.osc>... --output <BOXES.geojson> [OPTIONS]
-  osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>] [--mlt-as-mvt]
+  osm-tile-compiler serve <ARCHIVE|KIT>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>] [--mlt-as-mvt]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler osm-layers <INPUT.pbf> --output <FILE.gpkg|FILE.geojson> [--filter <EXPR>]... [OPTIONS]
   osm-tile-compiler osm-edits <EXTRACT.pbf> --edits <FILE.gpkg>... --output <EDITED.pbf> [--change <FILE.osc>] [--upload-change <FILE.osc>] [--dry-run] [--json]
@@ -56,6 +58,8 @@ Usage:
   osm-tile-compiler compile <INPUT.pbf>... --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
   osm-tile-compiler compile --area <NAME> --output <FILE.pmtiles|FILE.mbtiles> --sources <DIR> [OPTIONS]
   osm-tile-compiler compile --request <REQUEST.json> [--threads <N>] [--json]
+  osm-tile-compiler kit (<INPUT.pbf>... | --area <NAME>) --output <DIR> --sources <DIR> [--dem <SOURCE>]... [--sign <KEY>] [OPTIONS]
+  osm-tile-compiler verify-kit <DIR> [--trusted-key <KEY>]... [--json]
   osm-tile-compiler data-tiles --data <LAYER>=<FILE>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler append-layers <ARCHIVE> --data <LAYER>=<FILE>... --output <FILE.pmtiles|FILE.mbtiles> [OPTIONS]
   osm-tile-compiler building-levels <INPUT.pmtiles> <OUTPUT.pmtiles> [--threads <N>]
@@ -80,7 +84,7 @@ Usage:
   osm-tile-compiler pbf-merge <A.pbf> <B.pbf>... --output <OUT.pbf> [--overwrite] [--threads <N>] [--json]
   osm-tile-compiler pbf-clip <INPUT.pbf> --output <OUT.pbf> (--bounds <W S E N> | --polygon <FILE>) [--filter <EXPR>]... [OPTIONS]
   osm-tile-compiler changed-area <INPUT.pbf> --changes <CHANGES.osc>... --output <BOXES.geojson> [OPTIONS]
-  osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>] [--mlt-as-mvt]
+  osm-tile-compiler serve <ARCHIVE|KIT>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>] [--mlt-as-mvt]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
   osm-tile-compiler osm-layers <INPUT.pbf> --output <FILE.gpkg|FILE.geojson> [--filter <EXPR>]... [OPTIONS]
   osm-tile-compiler osm-edits <EXTRACT.pbf> --edits <FILE.gpkg>... --output <EDITED.pbf> [--change <FILE.osc>] [--upload-change <FILE.osc>] [--dry-run] [--json]
@@ -103,6 +107,14 @@ Commands:
   compile          Compile INPUT.pbf (several are merged first, for an area
                    across extracts), or the Geofabrik extract of a region,
                    into a new PMTiles archive
+  kit              Write everything an area's map needs offline into one
+                   directory: the basemap with search and rescue features,
+                   its search index, hillshade and contour lines, a style
+                   with its fonts and icons, and a manifest of their
+                   SHA-256 that one signature covers (docs/kit.md)
+  verify-kit       Check a kit's signature and every file; exits with 1 if
+                   any is missing or changed or, with --trusted-key, unless
+                   a trusted key signed it
   data-tiles       Tile data layers (--data, --data-layers) alone into a new
                    archive, without an OSM extract: an overlay to draw over
                    a basemap
@@ -170,7 +182,7 @@ Commands:
                    tile list, without writing the updated PBF
   serve            Serve archives (PMTiles or MBTiles) over HTTP for a
                    preview: tiles, TileJSON, a MapLibre style for each, and
-                   the glyphs and sprite of an offline style pack
+                   the glyphs and sprite of an offline style pack; or a kit
   martin-config    Experimental: write a Martin tile server config that
                    serves the archives (and any later added to a directory
                    given), with an OSM Bright style for each
@@ -361,6 +373,35 @@ Compile options:
                         --merge-cache, instead of merging and encoding it
                         again; the archive is the same as without it. Implies
                         --merge-cache
+
+Kit options:
+  --output <DIR>        Directory to write; must not exist yet
+  --dem <SOURCE>        Elevation for hillshade and contour lines, as dem takes
+                        it: a GeoTIFF, a directory, a URL or a .txt list;
+                        repeat for more, the first on top. copernicus-glo30
+                        stands for the Copernicus 30 m model over the area,
+                        downloaded as needed [default: no relief]
+  --blend <M>           Fade the elevation sources into each other over this
+                        many metres, as for dem [default: 0]
+  --no-contours         Hillshade only
+  --no-sar              Leave out the search and rescue layer
+  --no-search-index     Leave out the search index
+  --sign <FILE.key>     Sign the kit with this key (see keygen)
+  --name <TEXT>         The kit's name [default: the directory's]
+  --glyphs <URL>, --sprite <URL>
+                        Where the style's fonts and icons are downloaded
+                        from, as for style --offline
+  --base-url <URL>      The URL the kit will have where it is used, for apps
+                        that need full URLs in a style, such as
+                        file:///sdcard/maps/tatras [default: relative URLs]
+  --json                Print what was written as JSON on stdout
+  The other options are compile's, but for --request, --format, --schema,
+  --features, --plan, --profile, --resume, the merge cache and --delta-from.
+
+Verify-kit options:
+  --trusted-key <KEY>   Require a signature by this public key, given as 64 hex
+                        digits or a .pub file; repeat to trust several
+  --json                Print what was checked as JSON on stdout
 
 Extract options:
   --output <FILE>       Archive to write; must not exist yet

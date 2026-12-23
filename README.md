@@ -450,6 +450,25 @@ adds the `status` class: roads, paths and bridges a field team marked with
 draws it above the basemap, status lines coloured by status. Its schema is
 in [docs/sar.md](docs/sar.md).
 
+## Offline kits
+
+`kit` puts everything an area's map needs offline into one directory: the
+basemap with the `sar` layer, its search index, hillshade and contour lines,
+the style with its fonts and icons, and a manifest of every file's SHA-256
+that one signature covers. `verify-kit` checks it on arrival, and `serve`
+previews it:
+
+```sh
+osm-tile-compiler kit --area malopolskie --bounds 19.70 49.15 20.25 49.35 --area-only \
+  --sources data/sources --dem copernicus-glo30 --sign team.key --output tatras
+osm-tile-compiler verify-kit tatras --trusted-key team.key.pub
+osm-tile-compiler serve tatras
+```
+
+`--dem` takes your own elevation rasters, or `copernicus-glo30` for the
+Copernicus 30 m model over the area. The layout, the manifest and the options
+are in [docs/kit.md](docs/kit.md).
+
 ## Offline search
 
 `compile --search-index` also writes `<NAME>-search.idx`, a small index of

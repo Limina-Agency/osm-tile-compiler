@@ -307,3 +307,53 @@ fn bad_requests_for_the_new_kinds_fail_to_start() {
         message("frobnicate", json!({})).contains("extract, update, diff, apply, inspect, verify")
     );
 }
+
+/// A signed kit of Monaco from a local glyph and sprite mirror, checked, then
+/// damaged.
+#[test]
+fn a_kit_is_written_and_verified() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = |name: &str| temp.path().join(name);
+    for font in ["Noto Sans Regular", "Noto Sans Bold", "Noto Sans Italic"] {
+        std::fs::create_dir_all(path("mirror").join(font)).unwrap();
+        std::fs::write(path("mirror").join(font).join("0-255.pbf"), b"glyphs").unwrap();
+    }
+    std::fs::write(path("mirror").join("sprite.json"), b"{}").unwrap();
+    std::fs::write(path("mirror").join("sprite.png"), b"png").unwrap();
+    let key = osm_tile_compiler::archive::SecretKey::generate().unwrap();
+    key.write_pair(&path("team.key")).unwrap();
+    let request = json!({
+        "directory": path("kit"),
+        "name": "Monaco",
+        "basemap": {
+            "inputPbf": monaco_pbf(),
+            "sources": path("sources"),
+            "tempDir": path("temp"),
+            "omitSources": ["water_polygons", "natural_earth", "lake_centerlines"],
+            "zoom": { "min": 12 },
+            "threads": 2,
+        },
+        "glyphs": path("mirror").join("{fontstack}/{range}.pbf"),
+        "sprite": path("mirror").join("sprite"),
+        "signKey": path("team.key"),
+    });
+    let (result, stages) = run("kit", request.clone());
+    assert_eq!(result["ok"], true, "{result}");
+    let written = &result["result"];
+    assert_eq!(written["manifest"]["basemap"]["sar"], true);
+    assert_eq!(written["manifest"]["searchIndex"], "basemap-search.idx");
+    assert_eq!(stages.last().map(String::as_str), Some("manifest"));
+
+    let check = json!({ "directory": path("kit"), "trustedKeys": [path("team.key.pub")] });
+    let checked = ok("verify_kit", check);
+    assert_eq!(checked["trusted"], true);
+    assert_eq!(checked["signedBy"], json!([written["signedBy"]]));
+
+    // Refused before it starts: the kit is there, and what it chooses itself.
+    let error = start("kit", request.clone()).unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error}");
+    let mut chosen = request;
+    chosen["basemap"]["format"] = "mbtiles".into();
+    let error = start("kit", chosen).unwrap_err();
+    assert!(error.to_string().contains("leave it out"), "{error}");
+}

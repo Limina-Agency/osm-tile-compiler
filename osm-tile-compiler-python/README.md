@@ -102,6 +102,8 @@ dicts, the same fields the command line prints with `--json`.
 | `write_building_levels(archive, output, *, threads)` | Writes the building-level archive of a basemap | no | yes |
 | `style(archive_url, *, glyphs, sprite, sar, tile_format)` | The MapLibre style for an archive, as JSON text | no | no |
 | `write_style_pack(directory, archive_url, **options)` | Writes the style with its glyphs and sprite for offline use | yes | yes |
+| `kit(input_pbf, directory, sources, temp_dir, *, dem, sign_key, **options)` | Writes one area as one signed directory for offline use: basemap, search index, relief and style | yes | yes |
+| `verify_kit(directory, *, trusted_keys)` | Checks a kit's signature and every file | yes | yes |
 | `write_martin_config(inputs, output, *, fonts, sprites)` | Writes a Martin tile server configuration | no | no |
 | `TileServer(archives, *, address, style_pack)` | Serves archives, TileJSON, styles and a map page on a background thread; a context manager | no | no |
 | `dem(sources, output, **options)` | Makes raster-dem elevation tiles from GeoTIFF or COG rasters | yes | yes |
@@ -262,6 +264,17 @@ otc.tile_size_grid("krakow-sensors.pmtiles", "sizes.geojson", zooms=[14])
 `schema_layers("shortbread")` lists a schema's layers, for `layers=` and
 `exclude_layers=`. A layer's `source` is a path, a dict, a GeoDataFrame or an
 Arrow table, as for `compile`.
+
+`kit` takes `compile`'s options but `format`, `schema`, `features` and
+`sort_memory`, writes the `sar` layer and the search index unless told not to,
+and makes hillshade and contour lines from `dem`:
+
+```python
+otc.kit("malopolskie.osm.pbf", "tatras", "sources", "tmp",
+        bounds=(19.70, 49.15, 20.25, 49.35), read="near_area",
+        dem="copernicus-glo30", sign_key="team.key")
+otc.verify_kit("tatras", trusted_keys=["team.key.pub"])["trusted"]  # True
+```
 
 `run_job(kind, request)` runs any request the C ABI takes, in the camelCase
 form `docs/c-abi.md` gives, for anything without a function here; for

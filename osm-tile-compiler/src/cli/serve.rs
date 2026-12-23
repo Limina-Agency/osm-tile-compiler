@@ -40,7 +40,7 @@ pub(super) fn parse(args: &[OsString]) -> Result<Command, String> {
         }
     }
     if serve.archives.is_empty() {
-        return Err("serve needs at least one archive".into());
+        return Err("serve needs at least one archive or kit".into());
     }
     Ok(Command::Serve(serve))
 }
@@ -52,8 +52,13 @@ pub(super) fn run(args: ServeArgs) -> Result<(), String> {
     } else {
         format!("{}:{}", args.host, args.port)
     };
-    let mut request = ServeRequest::new(args.archives, address);
+    let (kits, archives) = args.archives.into_iter().partition(|path| path.is_dir());
+    let mut request = ServeRequest::new(archives, address);
     request.style_pack = args.style_pack;
+    let kits: Vec<PathBuf> = kits;
+    for kit in &kits {
+        request.add_kit(kit).map_err(|e| e.to_string())?;
+    }
     request.mlt_as_mvt = args.mlt_as_mvt;
     let server = TileServer::bind(&request).map_err(|e| e.to_string())?;
     let local = server.local_addr();

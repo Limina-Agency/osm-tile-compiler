@@ -96,6 +96,21 @@ impl ServeRequest {
             mlt_as_mvt: false,
         }
     }
+
+    /// Also serves the archives of the kit in `directory` (see
+    /// [`run_kit`](crate::run_kit)), with its style pack when no other was
+    /// given. Fails with [`CompileError::InvalidRequest`] when it holds no
+    /// kit; [`verify_kit`](crate::verify_kit) checks the files.
+    pub fn add_kit(&mut self, directory: &Path) -> Result<(), CompileError> {
+        let manifest = crate::KitManifest::read(directory)?;
+        self.archives
+            .extend(manifest.map_archives().map(|path| directory.join(path)));
+        if self.style_pack.is_none() {
+            let style = directory.join(&manifest.style.path);
+            self.style_pack = style.parent().map(Path::to_path_buf);
+        }
+        Ok(())
+    }
 }
 
 /// An archive a [`TileServer`] serves.

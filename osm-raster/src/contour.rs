@@ -17,6 +17,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+/// [`run`]'s error when the area is too flat for a line.
+pub const NO_LINES: &str = "the sources hold no contour lines at these zooms and intervals";
+
 /// Pixels of height per tile side, and the margin warped around them so
 /// lines continue across tile edges.
 const GRID: usize = 256;
@@ -501,7 +504,7 @@ fn run_inner(
     let sink = sink.into_inner().unwrap_or_else(|e| e.into_inner());
     let (written, bytes) = (sink.tiles, sink.bytes);
     if written == 0 {
-        return Err("the sources hold no contour lines at these zooms and intervals".into());
+        return Err(NO_LINES.into());
     }
     progress(DemProgress::Writing { tiles: written });
     let lonlat = bounds_to_lonlat(bounds);

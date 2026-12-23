@@ -9,7 +9,7 @@
 //! mirror can go.
 
 use super::{JobError, Progress, Work};
-use super::{archive_jobs, fetch_jobs, update_job};
+use super::{archive_jobs, fetch_jobs, kit_job, update_job};
 use crate::{
     ArchiveCenter, Area, AreaPolygon, BasemapRequest, CompileBounds, CompileError, LayerSelection,
     OutputFormat, ReadScope, Schema, SourcesPolicy, StylePackEvent, StylePackRequest,
@@ -37,6 +37,8 @@ struct Envelope {
 pub const KINDS: &[&str] = &[
     "compile_basemap",
     "write_style_pack",
+    "kit",
+    "verify_kit",
     "extract",
     "update",
     "diff",
@@ -80,6 +82,8 @@ pub fn parse(json: &str) -> Result<(&'static str, Work), JobError> {
     match envelope.kind.as_str() {
         "compile_basemap" => Ok(("compile_basemap", compile_basemap_work(envelope.request)?)),
         "write_style_pack" => Ok(("write_style_pack", write_style_pack_work(envelope.request)?)),
+        "kit" => Ok(("kit", kit_job::kit_work(envelope.request)?)),
+        "verify_kit" => Ok(("verify_kit", kit_job::verify_kit_work(envelope.request)?)),
         "extract" => Ok(("extract", archive_jobs::extract_work(envelope.request)?)),
         "update" => Ok(("update", update_job::update_work(envelope.request)?)),
         "diff" => Ok(("diff", archive_jobs::diff_work(envelope.request)?)),
@@ -367,7 +371,16 @@ fn tile_format(id: &str) -> Result<crate::TileFormat, JobError> {
     })
 }
 
+/// `compile_basemap`'s request, mapped and checked.
 fn compile_basemap_request(request: Value) -> Result<BasemapRequest, JobError> {
+    let request = read_basemap_request(request)?;
+    // Everything that needs no reading or network fails the start, not the job.
+    request.validate()?;
+    Ok(request)
+}
+
+/// `compile_basemap`'s request, mapped but not checked.
+pub(super) fn read_basemap_request(request: Value) -> Result<BasemapRequest, JobError> {
     let json: CompileBasemapJson = serde_json::from_value(request)
         .map_err(|e| JobError::invalid_request(format!("Invalid compile_basemap request: {e}")))?;
     let mut request = BasemapRequest::new(json.input_pbf, json.output, json.sources, json.temp_dir);
@@ -449,8 +462,6 @@ fn compile_basemap_request(request: Value) -> Result<BasemapRequest, JobError> {
                 .map_err(|e| JobError::invalid_request(format!("Invalid schema: {e}")))?,
         )),
     };
-    // Everything that needs no reading or network fails the start, not the job.
-    request.validate()?;
     Ok(request)
 }
 

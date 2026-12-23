@@ -16,6 +16,7 @@
 mod archive_jobs;
 mod fetch_jobs;
 mod kinds;
+mod kit_job;
 mod update_job;
 
 pub use kinds::{KINDS, parse};

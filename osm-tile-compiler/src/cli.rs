@@ -1,4 +1,4 @@
-//! The human command line: `compile`, `building-levels`, `search-index`,
+//! The human command line: `compile`, `kit`, `verify-kit`, `building-levels`, `search-index`,
 //! `search`, `fetch-sources`, `style`, `data-tiles`, `append-layers`, `tile-sizes`, `features`,
 //! `inspect`, `verify`, `extract`, `diff`, `apply`, `update`, `pbf-info`, `pbf-merge`, `pbf-clip`,
 //! `changed-area`, `serve`, `martin-config`, `osm-layers`, `osm-edits`, `osm-tags`, `dem`,
@@ -17,6 +17,7 @@ mod data_layers;
 mod data_tiles;
 mod features;
 mod help;
+mod kit;
 mod martin;
 mod osm_edits;
 mod osm_layers;
@@ -63,6 +64,8 @@ enum Command {
     Version,
     Compile(Box<CompileArgs>),
     CompileRequest(RequestArgs),
+    Kit(Box<kit::KitArgs>),
+    VerifyKit(kit::VerifyKitArgs),
     BuildingLevels(BuildingLevelsArgs),
     SearchIndex(search::SearchIndexArgs),
     Features(features::FeaturesArgs),
@@ -148,6 +151,8 @@ pub fn main(args: Vec<OsString>) -> i32 {
         }
         Command::Compile(args) => compile(*args),
         Command::CompileRequest(args) => compile_request(args),
+        Command::Kit(args) => kit::kit(*args),
+        Command::VerifyKit(args) => kit::verify(args),
         Command::BuildingLevels(args) => building_levels(args),
         Command::SearchIndex(args) => search::search_index(args),
         Command::Features(args) => features::run(args),
@@ -228,6 +233,8 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         Some("--version" | "-V") => Ok(Command::Version),
         Some("compile") if rest.iter().any(|arg| arg == "--request") => parse_compile_request(rest),
         Some("compile") => parse_compile(rest),
+        Some("kit") => kit::parse_kit(rest),
+        Some("verify-kit") => kit::parse_verify_kit(rest),
         Some("building-levels") => parse_building_levels(rest),
         Some("search-index") => search::parse_search_index(rest),
         Some("features") => features::parse(rest),

@@ -69,7 +69,9 @@
 //! [`run_changed_area`]), and writes the MapLibre style for an archive
 //! ([`maplibre_style`]) or an offline pack of it with its fonts and icons
 //! ([`write_style_pack`]), and serves archives and a pack over HTTP for a
-//! preview ([`TileServer`]). For GIS applications it writes the objects of a
+//! preview ([`TileServer`]). [`run_kit`] puts one area's basemap, search
+//! index, relief and style pack in one signed folder, a kit, and
+//! [`verify_kit`] checks one. For GIS applications it writes the objects of a
 //! PBF that match tag filters as GeoPackage or GeoJSON layers
 //! ([`run_osm_layers`], with the writer in [`vector_out`]), applies the
 //! edits made to those layers back to the PBF ([`run_osm_edits`]) and counts
@@ -108,6 +110,7 @@ pub mod features;
 pub mod fuzzing;
 mod generalization;
 pub mod jobs;
+mod kit;
 pub mod martin;
 mod memory;
 mod mlt;
@@ -162,6 +165,14 @@ pub use data_tiles::{CompileDataLayersReport, CompileDataLayersRequest, run_comp
 pub use extracts::{
     Extract, ExtractEvent, GEOFABRIK_INDEX_URL, fetch_extract, fetch_extract_from, find_extract,
     parse_index,
+};
+#[doc(hidden)]
+pub use kit::kit_partial_path;
+#[cfg(feature = "raster")]
+pub use kit::{COPERNICUS_GLO30, COPERNICUS_GLO30_ATTRIBUTION, KitTerrain};
+pub use kit::{
+    KIT_FORMAT, KIT_MANIFEST, KIT_VERSION, KitBasemap, KitContours, KitElevation, KitFile,
+    KitManifest, KitReport, KitRequest, KitStyle, KitVerification, run_kit, verify_kit,
 };
 pub use omt::{
     CompileResult, LANGUAGES as OMT_LANGUAGES, LAYERS as OMT_LAYERS, MergeCacheOptions,

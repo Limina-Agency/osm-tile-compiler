@@ -574,16 +574,36 @@ pub fn compile_basemap(
     )
 }
 
+/// The box `request` compiles: its bounds, or the extracts' header boxes.
+fn compile_bounds(request: &BasemapRequest) -> Result<CompileBounds, String> {
+    match request.area.bounds {
+        Some(bounds) => Ok(bounds),
+        None if request.extra_inputs.is_empty() => read_pbf_bounds(&request.input_pbf),
+        None => union_bounds(&request.inputs()),
+    }
+}
+
+/// The box around what `request` compiles: [`compile_bounds`], and within
+/// it the polygon's box when there is one.
+#[cfg(feature = "raster")]
+pub(crate) fn area_bounds(request: &BasemapRequest) -> Result<CompileBounds, CompileError> {
+    let bounds = compile_bounds(request).map_err(CompileError::InvalidRequest)?;
+    let Some(polygon) = &request.area.polygon else {
+        return Ok(bounds);
+    };
+    bounds
+        .intersection(polygon.load()?.bounds())
+        .ok_or_else(|| {
+            CompileError::InvalidRequest("the polygon lies outside the area's bounds".into())
+        })
+}
+
 fn compile(
     request: &BasemapRequest,
     layers: Option<Vec<String>>,
     control: &Control,
 ) -> Result<BasemapOutput, String> {
-    let bounds = match request.area.bounds {
-        Some(bounds) => bounds,
-        None if request.extra_inputs.is_empty() => read_pbf_bounds(&request.input_pbf)?,
-        None => union_bounds(&request.inputs())?,
-    };
+    let bounds = compile_bounds(request)?;
     let area = request
         .area
         .polygon

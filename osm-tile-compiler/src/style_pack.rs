@@ -124,6 +124,9 @@ pub struct Relief {
     pub contours_url: Option<String>,
     /// The contour archive's layer name.
     pub contour_layer: String,
+    /// The elevation's credit, for the map's corner [default: none; viewers
+    /// that read the archives' own metadata show theirs].
+    pub attribution: Option<String>,
 }
 
 impl Default for Relief {
@@ -135,6 +138,7 @@ impl Default for Relief {
             terrain: false,
             contours_url: None,
             contour_layer: "contour".into(),
+            attribution: None,
         }
     }
 }
@@ -148,7 +152,7 @@ impl Relief {
 
 /// A style source's `url` or `tiles` for an archive URL, as [`Relief`]
 /// takes them.
-fn relief_source(kind: &str, url: &str) -> serde_json::Value {
+fn relief_source(kind: &str, url: &str, relief: &Relief) -> serde_json::Value {
     let mut source = serde_json::json!({ "type": kind });
     if url.contains("{z}") {
         source["tiles"] = serde_json::json!([url]);
@@ -156,6 +160,9 @@ fn relief_source(kind: &str, url: &str) -> serde_json::Value {
         source["url"] = url.into();
     } else {
         source["url"] = format!("pmtiles://{url}").into();
+    }
+    if let Some(attribution) = &relief.attribution {
+        source["attribution"] = attribution.as_str().into();
     }
     source
 }
@@ -193,7 +200,7 @@ pub fn with_relief(style: &str, relief: &Relief) -> String {
     let mut relief_layers = Vec::new();
     let mut label_layers = Vec::new();
     if let Some(url) = &relief.dem_url {
-        let mut source = relief_source("raster-dem", url);
+        let mut source = relief_source("raster-dem", url, relief);
         source["encoding"] = relief.encoding.as_str().into();
         source["tileSize"] = relief.tile_size.into();
         style["sources"]["relief-dem"] = source.clone();
@@ -214,7 +221,7 @@ pub fn with_relief(style: &str, relief: &Relief) -> String {
         }
     }
     if let Some(url) = &relief.contours_url {
-        style["sources"]["relief-contours"] = relief_source("vector", url);
+        style["sources"]["relief-contours"] = relief_source("vector", url, relief);
         let layer = relief.contour_layer.as_str();
         let line = |id: &str, level: i64, width: serde_json::Value, opacity: f64| {
             json!({

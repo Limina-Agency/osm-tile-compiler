@@ -88,6 +88,19 @@ impl RasterSource {
         }
     }
 
+    /// Reads the command line's form: a path, directory, URL or list, then
+    /// optionally `,vertical=geoid|ellipsoid`, `,offset=<metres>` and
+    /// `,priority=<integer>`.
+    pub fn parse(text: &str) -> Result<Self, CompileError> {
+        let spec = SourceSpec::parse(text).map_err(|e| invalid(e.0))?;
+        Ok(Self {
+            path: spec.location,
+            vertical_datum: spec.vertical_datum.into(),
+            vertical_offset: spec.vertical_offset,
+            priority: spec.priority,
+        })
+    }
+
     fn spec(&self) -> SourceSpec {
         SourceSpec {
             location: self.path.clone(),
@@ -213,6 +226,42 @@ pub struct DemRequest {
     pub attribution: Option<String>,
 }
 
+impl DemRequest {
+    /// Terrarium PNG tiles of `sources` at the zooms they support.
+    pub fn new(sources: Vec<RasterSource>, output: impl Into<PathBuf>) -> Self {
+        Self {
+            sources,
+            output: output.into(),
+            archive: None,
+            encoding: None,
+            format: None,
+            precision: None,
+            tile_size: None,
+            min_zoom: None,
+            max_zoom: None,
+            bounds: None,
+            resampling: None,
+            nodata_height: None,
+            band: None,
+            source_crs: None,
+            source_nodata: None,
+            cache: None,
+            threads: None,
+            geoid: None,
+            name: None,
+            description: None,
+            attribution: None,
+            blend: 0.0,
+        }
+    }
+
+    /// Checks everything that needs no reading: the options and the output's
+    /// place. [`run_dem`] runs it first.
+    pub fn validate(&self) -> Result<(), CompileError> {
+        dem_options(self).map(drop)
+    }
+}
+
 /// The options every raster kind shares: how sources are read and
 /// mosaicked.
 struct MosaicOptions<'a> {
@@ -297,6 +346,33 @@ pub struct ContoursRequest {
     pub name: Option<String>,
     #[serde(default)]
     pub attribution: Option<String>,
+}
+
+impl ContoursRequest {
+    /// Contour lines of `sources` at zooms 9 to 14, at intervals chosen by zoom.
+    pub fn new(sources: Vec<RasterSource>, output: impl Into<PathBuf>) -> Self {
+        Self {
+            sources,
+            output: output.into(),
+            archive: None,
+            min_zoom: None,
+            max_zoom: None,
+            bounds: None,
+            interval: None,
+            simplify: None,
+            layer: None,
+            resampling: None,
+            band: None,
+            source_crs: None,
+            source_nodata: None,
+            cache: None,
+            threads: None,
+            geoid: None,
+            name: None,
+            attribution: None,
+            blend: 0.0,
+        }
+    }
 }
 
 /// `raster_mosaic`: sources mosaicked into one float32 Cloud Optimized

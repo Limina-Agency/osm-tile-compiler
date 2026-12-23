@@ -242,6 +242,44 @@ files` with a fraction and no stage. The result is the `StylePackReport`:
 sprite), which are left out; a missing 1x sprite fails the job with
 `download`. A failed or cancelled job leaves no directory behind.
 
+### `kit` and `verify_kit`
+
+```json
+{
+  "directory": "/…/maps/tatras",
+  "name": "Tatras",
+  "basemap": {
+    "inputPbf": "/…/malopolskie.osm.pbf",
+    "sources": "/…/sources",
+    "tempDir": "/…/tmp",
+    "area": {"polygon": "/…/sector.geojson", "read": "near_area"}
+  },
+  "terrain": {"sources": ["copernicus-glo30"], "contours": true, "blend": 0},
+  "signKey": "/…/team.key"
+}
+```
+
+`kit` writes one area as one directory for offline use ([kit.md](kit.md)).
+Only `directory`, which must not exist, and `basemap` are required. `basemap`
+is `compile_basemap`'s request without `output` and `format`, `sar` defaulting
+to true; its `schema` must be OpenMapTiles, and `resume` and `features` are
+refused. `terrain` gives the elevation for hillshade and contour lines: its
+`sources` are the `dem` job's, or `copernicus-glo30`, and `attribution` credits
+them. `searchIndex: false` leaves the search index out. `glyphs`, `sprite` and
+`baseUrl` are `write_style_pack`'s, but `baseUrl` is the kit's own URL. The
+stages are `terrain`, `contours`, the compile's, `style_pack` and `manifest`.
+The result holds the `manifest` as written, the kit's `bytes`, `signedBy`, and
+the reports of its parts.
+
+```json
+{"directory": "/…/maps/tatras", "trustedKeys": ["/…/team.key.pub"]}
+```
+
+`verify_kit` checks the signature and every file. With `trustedKeys` (64 hex
+digits or a file each), one of them must have signed the kit. The result holds
+the `manifest`, `bytes`, `signedBy`, `trusted` and `unlisted`, the files that
+are not part of the kit; a damaged kit fails the job.
+
 ### Archives and updates
 
 These kinds do what the command line's `extract`, `update`, `diff`, `apply`,
