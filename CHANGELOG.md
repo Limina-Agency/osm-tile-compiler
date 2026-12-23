@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (2026-12-23)
+
+The library's API takes no breaking change. It is a new minor version
+because older builds cannot apply the deltas it writes, and because every
+archive's stored bytes change.
 
 ### Changed
 
@@ -8,18 +12,46 @@
   instead of 6. Gzip took about a sixth of the final merge's CPU on Europe;
   libdeflate at 4 takes 32-42% less time than zlib-rs at 6, and its tiles
   come out about 0.7% smaller. Every archive's stored bytes change, but not
-  what its tiles decode to. `--gzip-level` (and `gzipLevel`, `gzip_level`)
-  still takes 0 to 9, now as libdeflate's levels.
+  what its tiles decode to: Europe's 22.8 million tiles decode to the same
+  bytes as before. `--gzip-level` (and `gzipLevel`, `gzip_level`) still takes
+  0 to 9, now as libdeflate's levels (#102).
 - Deltas are format version 3 (`DELTA_VERSION`): a patch can rebuild a tile
   gzipped by libdeflate, as this build stores tiles. Version 1 and 2 deltas
-  still apply; older builds refuse version 3 deltas.
+  still apply; older builds refuse version 3 deltas, so update the apps that
+  apply deltas before the machine that writes them (#102).
+- The release binaries are built with fat LTO and profile-guided
+  optimization, trained on compiles of Berlin and Małopolskie, and the
+  Python wheels with fat LTO. With the changes below, and before the change
+  of gzip, sharded compiles took 10% less time on Poland and 15% less on
+  Germany than a plain release build of 0.7.1's code, for the same archives.
+  `scripts/pgo.sh` makes the same build from source (#103).
+- Sharded compiles (`OTC_SHARDS`, still an experiment) take less than half the disk:
+  `OTC_SHARDS_DELETE=1` deletes each shard but the input once it is read, and
+  on Linux the final merge gives the temporary tile data back to the file
+  system as it reads it. Together they take the disk peak from 11.8 to
+  5.5 GiB on Germany and from 5.7 to 2.5 GiB on Poland. A compile stopped
+  while it reads cannot resume with `OTC_SHARDS_DELETE=1`; one stopped later
+  can (#103).
+- Sharded compiles index the next shard, and read it into the page cache,
+  while the current one finishes. `OTC_SHARDS_PIPELINE=0` and
+  `OTC_SHARDS_PREFETCH=0` turn these off (#103).
 
 ### Fixed
 
+- `inspect` and `verify` no longer run out of memory on a corrupt archive
+  whose directory claims a run of billions of tiles: they took a size for
+  each one. A file of 476 bytes was enough.
+- `inspect` and `verify` report an MLT tile whose streams claim to expand
+  past a fixed limit as a problem instead of reserving the memory (#114).
+- `diff` no longer leaves a delta behind when its changed-tile list cannot
+  be written, which made the same command fail when run again (#109).
 - The Linux Python wheels are attached to the release again. In 0.7.1 they
   built and imported, but writing their checksums into the folder the
   manylinux container had created failed, so only the macOS and Windows
-  wheels and the source distribution were attached.
+  wheels and the source distribution were attached (#107).
+- The lowest versions `Cargo.toml` allows for its dependencies build again;
+  ureq is now 3.6 or later, for its handling of ranges of exact length
+  (#111).
 
 ## 0.7.1 (2026-12-13)
 
