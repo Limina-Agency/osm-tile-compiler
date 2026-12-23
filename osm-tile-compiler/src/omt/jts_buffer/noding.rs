@@ -3,14 +3,9 @@
 
 use geo::Orientation;
 
+use super::super::polygon_validity::total_order;
 use super::java_math::java_round;
 use super::{MAX_SEGMENTS, PIXEL, Point, distance, orientation, point_to_segment};
-
-/// An integer that orders as `f64::total_cmp` orders `v`.
-fn total_order(v: f64) -> u64 {
-    let bits = v.to_bits() as i64;
-    (bits ^ ((((bits >> 63) as u64) >> 1) as i64)) as u64 ^ (1 << 63)
-}
 
 /// A point as an integer that orders by x, then y.
 fn point_order(p: Point) -> u128 {

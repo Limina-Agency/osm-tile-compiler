@@ -230,6 +230,15 @@ pub(super) fn build(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> 
     // (left, right) depths of each JTS directed edge.
     let mut depths = overlay.unwrap_or_else(|| vec![(None, None); edges.len() * 2]);
     if mode == Mode::Buffer {
+        // The y range of each subgraph, which later ones are tested against.
+        let spans = if subgraphs.len() > 1 {
+            subgraphs
+                .iter()
+                .map(|(_, list)| y_span(list, &edges))
+                .collect()
+        } else {
+            vec![(f64::NEG_INFINITY, f64::INFINITY); subgraphs.len()]
+        };
         for (index, (_, list)) in subgraphs.iter().enumerate() {
             let start = rightmost_edge(list, &edges, &star, &node_of, &second_of)?;
             // SubgraphDepthLocater: the depth the subgraphs already
@@ -239,7 +248,7 @@ pub(super) fn build(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> 
                 .iter()
                 .copied()
                 .max_by(|a, b| a[0].total_cmp(&b[0]))?;
-            let outside = stabbed_depth(p, &subgraphs[..index], &edges, &depths);
+            let outside = stabbed_depth(p, &subgraphs[..index], &spans, &edges, &depths);
             propagate_depths(start, outside, &star, &node_of, &edge_delta, &mut depths)?;
         }
     }
@@ -653,8 +662,15 @@ fn overlay_depths(edges: &[(Vec<Point>, i64)]) -> Option<Vec<(Option<i64>, Optio
     Some(depths)
 }
 
-/// `RightmostEdgeFinder.findEdge`: a directed edge of the subgraph whose
-/// right side is outside it.
+/// The least and greatest y of a subgraph's edges.
+fn y_span(list: &[usize], edges: &[(Vec<Point>, i64)]) -> (f64, f64) {
+    list.iter()
+        .flat_map(|&d| &edges[d / 2].0)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| {
+            (lo.min(q[1]), hi.max(q[1]))
+        })
+}
+
 /// JTS `SubgraphDepthLocater.getDepth`: the left depth of the least segment,
 /// by `DepthSegment.compareTo`, among the upward segments of the forward
 /// directed edges of earlier subgraphs that the ray from `p` towards +x
@@ -665,19 +681,14 @@ fn overlay_depths(edges: &[(Vec<Point>, i64)]) -> Option<Vec<(Option<i64>, Optio
 fn stabbed_depth(
     p: Point,
     processed: &[(f64, Vec<usize>)],
+    spans: &[(f64, f64)],
     edges: &[(Vec<Point>, i64)],
     depths: &[(Option<i64>, Option<i64>)],
 ) -> i64 {
     // JTS initialises unset directed-edge depths to -999.
     const UNSET: i64 = -999;
     let mut least: Option<([Point; 2], i64)> = None;
-    for (_, list) in processed {
-        let (low, high) = list
-            .iter()
-            .flat_map(|&d| &edges[d / 2].0)
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| {
-                (lo.min(q[1]), hi.max(q[1]))
-            });
+    for ((_, list), &(low, high)) in processed.iter().zip(spans) {
         if p[1] < low || p[1] > high {
             continue;
         }
@@ -745,6 +756,8 @@ fn depth_segment_cmp(a: [Point; 2], b: [Point; 2]) -> std::cmp::Ordering {
     result.cmp(&0)
 }
 
+/// `RightmostEdgeFinder.findEdge`: a directed edge of the subgraph whose
+/// right side is outside it.
 fn rightmost_edge(
     list: &[usize],
     edges: &[(Vec<Point>, i64)],
@@ -904,11 +917,11 @@ fn propagate_depths(
 /// `PointLocation.isInRing`: inside or on the boundary.
 fn in_ring_or_boundary(p: Point, ring: &[Point]) -> bool {
     for pair in ring.windows(2) {
-        if orientation(pair[0], pair[1], p) == Orientation::Collinear
-            && p[0] >= pair[0][0].min(pair[1][0])
+        if p[0] >= pair[0][0].min(pair[1][0])
             && p[0] <= pair[0][0].max(pair[1][0])
             && p[1] >= pair[0][1].min(pair[1][1])
             && p[1] <= pair[0][1].max(pair[1][1])
+            && orientation(pair[0], pair[1], p) == Orientation::Collinear
         {
             return true;
         }
