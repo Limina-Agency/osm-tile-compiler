@@ -40,10 +40,9 @@ report() { # TITLE NAME...
 
 # Each as its Europe workflow would build it.
 build() {
-  (cd "$SRC/ingest-before" && cargo build --release --locked --example split_shards --example index_pbf)
+  (cd "$SRC/ingest-before" && cargo build --profile dist --locked --example split_shards)
   (cd "$SRC/ingest-after" && cargo build --profile dist --locked --example split_shards --example index_pbf)
-  cp "$SRC/ingest-before/target/release/examples/split_shards" "$bin/split-before"
-  cp "$SRC/ingest-before/target/release/examples/index_pbf" "$bin/index-before"
+  cp "$SRC/ingest-before/target/dist/examples/split_shards" "$bin/split-before"
   cp "$SRC/ingest-after/target/dist/examples/split_shards" "$bin/split-after"
   cp "$SRC/ingest-after/target/dist/examples/index_pbf" "$bin/index_pbf"
 }
@@ -80,9 +79,7 @@ split_and_hash() { # NAME VERSION INDEX [OPTIONS...]
 
 split() {
   local name runs=(before after after-consume)
-  # The older splitter reads only an index without node cells.
-  "$bin/index-before" "$pbf" --index "$pbf.old.idx" --stride 8
-  split_and_hash before before "$pbf.old.idx"
+  split_and_hash before before "$pbf.idx"
   split_and_hash after after "$pbf.idx"
   split_and_hash after-consume after "$pbf.idx" --consume-input
   report "Split" "${runs[@]}"

@@ -1,8 +1,8 @@
 name: Europe split
 
-# Measures osm-pbf-ingest's perf/split-less-io against the branch under it,
-# perf/split-index-consume-input, on Geofabrik's Europe extract, one after the
-# other on the same runner, the extract indexed while it downloads:
+# Measures osm-pbf-ingest's perf/split-less-io against the commit of it that
+# was measured before (run 51432708924), on Geofabrik's Europe extract, one
+# after the other on the same runner, the extract indexed while it downloads:
 #
 # - before: with --index;
 # - after: with --index, then with --index and --consume-input, last, as it
@@ -24,7 +24,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BEFORE_REF: 250625c
+  BEFORE_REF: 2128a26
   AFTER_REF: perf/split-less-io
   # GWDG's mirror of download.geofabrik.de, which refuses or slows runners.
   URL: https://ftp5.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de/europe-latest.osm.pbf
