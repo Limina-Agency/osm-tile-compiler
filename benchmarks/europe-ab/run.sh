@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The steps of a comparison of two versions (.github/workflows/europe-perf-merge.yml):
 #
-#   run.sh build-splitters | build-compilers | download | split-ab | split | compile-ab
+#   run.sh build-splitters | build-compilers | download | split-ab | split | compile-ab | profile
 #
 # Both versions run on the same machine and the same input, one after the
 # other, each starting with an empty page cache. measure.py records every run.
@@ -14,7 +14,7 @@
 #   SHARDS   node-balanced shards
 #   ORDER    compile-ab: which version compiles first, "old new" or "new old"
 #   BUILD_OLD, BUILD_NEW  build-compilers: pgo (the dist profile with
-#              profile-guided optimization) or release
+#              profile-guided optimization) or release; BUILD_OLD may be none
 #   PGO_TRAIN  build-compilers: URLs of the extracts the pgo builds train on
 #   OMIT_SOURCES  supplemental datasets to leave out, or none
 set -euo pipefail
@@ -88,7 +88,7 @@ build_compilers() {
   export CARGO_TARGET_DIR=$DATA/target
   mkdir -p "$DATA/sources"
   case "$BUILD_OLD $BUILD_NEW" in *pgo*) training_extracts ;; esac
-  (build_compiler old "$BUILD_OLD")
+  [ "$BUILD_OLD" = none ] || (build_compiler old "$BUILD_OLD")
   (build_compiler new "$BUILD_NEW")
   rm -rf "$DATA/pgo-train"
 }
@@ -180,6 +180,38 @@ compile_ab() {
   } | tee "$LOGS/tile-identity.txt" | tee -a "$LOGS/report.md" "${GITHUB_STEP_SUMMARY:-/dev/null}"
 }
 
+# One compile of the shards under perf: 49 stacks a second and CPU, and one
+# stack in every 100 major page faults. KEEP_SHARDS=true leaves the shards on disk.
+profile() {
+  local omit=() perf
+  # /usr/bin/perf insists on the running kernel's own package.
+  perf=$(find /usr/lib/linux-tools* -name perf | sort -V | tail -1)
+  [ "${OMIT_SOURCES:-none}" != none ] && omit=(--omit-sources "$OMIT_SOURCES")
+  OTC_SHARDS=$(cat "$DATA/shards/shards.spec")
+  export OTC_SHARDS OTC_GLOBAL_RELATIONS=$DATA/shards/relations.osm.pbf
+  [ "${KEEP_SHARDS:-false}" = true ] || export OTC_SHARDS_DELETE=1
+  mkdir -p "$DATA/tmp"
+  sync
+  echo 3 | sudo tee /proc/sys/vm/drop_caches > /dev/null
+  sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+  # shellcheck disable=SC2046 # four numbers, four arguments
+  "$perf" record -q -o "$DATA/perf.data" --clockid CLOCK_MONOTONIC --call-graph fp -m 4M \
+    -e cpu-clock/freq=49/ -e major-faults/period=100/ -- \
+    python3 "$here/exec-at.py" "$LOGS/start.txt" \
+    /usr/bin/time -v -o "$LOGS/compile.time" "$bin/compile-new" compile "$DATA/shards/shard-00.osm.pbf" \
+    --output "$DATA/new.pmtiles" --temp-dir "$DATA/tmp" --sources "$DATA/sources" --fetch \
+    "${omit[@]}" --threads 4 --bounds $(cat "$LOGS/bounds.txt") --json --profile "$LOGS/stage-profile.json" \
+    > "$LOGS/compile.stdout" 2> "$LOGS/compile.stderr" || {
+    tail -40 "$LOGS/compile.stderr"
+    return 1
+  }
+  grep -E "Elapsed|Maximum resident|Major|File system inputs" "$LOGS/compile.time"
+  ls -l "$DATA/perf.data"
+  "$perf" script -i "$DATA/perf.data" --no-inline -F comm,tid,time,event,ip,sym 2> "$LOGS/perf-script.err" | c++filt |
+    python3 "$here/fold.py" --start "$(cat "$LOGS/start.txt")" --log "$LOGS/compile.stderr" \
+      --json "$LOGS/functions.json" | tee -a "$LOGS/report.md" "${GITHUB_STEP_SUMMARY:-/dev/null}"
+}
+
 case "${1:-}" in
   build-splitters) build_splitters ;;
   build-compilers) build_compilers ;;
@@ -187,5 +219,6 @@ case "${1:-}" in
   split-ab) split_ab ;;
   split) split_once ;;
   compile-ab) compile_ab ;;
-  *) sed -n '2,22p' "$0" >&2; exit 2 ;;
+  profile) profile ;;
+  *) sed -n '2,23p' "$0" >&2; exit 2 ;;
 esac
