@@ -77,6 +77,15 @@ fn feature_attrs(
         .collect()
 }
 
+/// Which of a feature's attributes the records of a zoom have.
+#[derive(Clone, Copy, PartialEq)]
+enum IncludedAttrs {
+    /// As many as start at or below the zoom.
+    First(usize),
+    /// All of them, and so at every later zoom.
+    All,
+}
+
 fn attrs(all: &[(u8, AttrKey, AttrValue)], z: u8) -> AttrMap {
     all.iter()
         .filter(|(min_zoom, ..)| z >= *min_zoom)
@@ -1103,7 +1112,7 @@ pub(super) fn emit_records(
     let unit_geometry = std::cell::OnceCell::new();
     let simplified = std::cell::OnceCell::new();
     let unit_source = std::cell::OnceCell::new();
-    let all_attrs = std::cell::OnceCell::new();
+    let mut all_attrs = None;
     // Only consulted with a min-size source geometry, so the attribute is
     // looked up only then.
     let university_min_size = feature.min_size_source_geometry.is_some()
@@ -1114,7 +1123,7 @@ pub(super) fn emit_records(
     // attributes of a zoom are those starting at or below it, so the same
     // count means the same ones. `_numpoints` differs by zoom, so a feature
     // with it builds every zoom's map anew.
-    let mut previous_attrs: Option<(usize, AttrMap)> = None;
+    let mut previous_attrs: Option<(IncludedAttrs, AttrMap)> = None;
     let mut attrs_version = 0u32;
     let zooms = feature.min_zoom.max(minzoom)..=feature.max_zoom.min(maxzoom);
     for z in zooms.clone() {
@@ -1242,16 +1251,27 @@ pub(super) fn emit_records(
         let maxy = ((bottom + slice_buffer).floor() as i32)
             .min(south_row)
             .min(max);
-        let all = all_attrs.get_or_init(|| {
+        let (all, numpoints) = all_attrs.get_or_insert_with(|| {
             let attrs = source_attrs.take().unwrap_or_default();
             let all = feature_attrs(attrs, &feature.attr_minzoom);
             let numpoints = all.iter().any(|(_, key, _)| *key == "_numpoints");
             (all, numpoints)
         });
-        let (all, numpoints) = (&all.0, all.1);
-        let included = all.iter().filter(|(min_zoom, ..)| z >= *min_zoom).count();
+        let numpoints = *numpoints;
+        let count = all.iter().filter(|(min_zoom, ..)| z >= *min_zoom).count();
+        let included = match &previous_attrs {
+            Some((IncludedAttrs::All, _)) => IncludedAttrs::All,
+            _ if count == all.len() && !numpoints => IncludedAttrs::All,
+            _ => IncludedAttrs::First(count),
+        };
         let attributes = match previous_attrs.take() {
-            Some((count, attributes)) if !numpoints && count == included => attributes,
+            Some((previous, attributes)) if !numpoints && previous == included => attributes,
+            _ if included == IncludedAttrs::All => {
+                attrs_version += 1;
+                // No later zoom has others, so the map takes them.
+                let all = std::mem::take(all).into_iter();
+                AttrMap::from_sorted(all.map(|(_, key, value)| (key, value)).collect())
+            }
             _ => {
                 attrs_version += 1;
                 let mut attributes = attrs(all, z);

@@ -322,22 +322,20 @@ fn merge_kind(a: Option<&'static str>, b: Option<&'static str>) -> Option<&'stat
     }
 }
 impl MetadataSummary {
-    /// Notes the record's layer at its zoom, as `observe` does, but not its
-    /// fields: for a record whose fields an earlier sequence already showed.
-    pub(super) fn observe_zoom(&mut self, record: &Record) {
-        if let Some((min, max)) = self.zooms.get_mut(&*record.layer) {
-            *min = (*min).min(record.zoom);
-            *max = (*max).max(record.zoom);
+    /// Notes that `layer` has records from zoom `first` to `last`.
+    pub(super) fn observe_zooms(&mut self, layer: &AttrKey, first: u8, last: u8) {
+        if let Some((min, max)) = self.zooms.get_mut(layer) {
+            *min = (*min).min(first);
+            *max = (*max).max(last);
         } else {
-            self.zooms
-                .insert(record.layer.clone(), (record.zoom, record.zoom));
+            self.zooms.insert(layer.clone(), (first, last));
         }
     }
 
-    /// `observe`, given the record's encoded attribute names and types.
-    /// Most records have those of an earlier one, which already showed its
-    /// layer all there is to see but the zoom.
-    pub(super) fn observe_encoded(&mut self, record: &Record, seq: Seq, keys: &[u8]) {
+    /// `observe_fields`, given the record's encoded attribute names and
+    /// types. Most records have those of an earlier one, which already showed
+    /// all there is to see.
+    pub(super) fn observe_encoded_fields(&mut self, record: &Record, seq: Seq, keys: &[u8]) {
         if let Some(layer) = layer_id(&record.layer) {
             let slot = usize::from(layer) * 2 + usize::from(record.rank);
             if self.known.len() <= slot {
@@ -346,7 +344,7 @@ impl MetadataSummary {
             let known = &mut self.known[slot];
             let room = known.len() < MAX_KNOWN_FIELDS;
             match known.get_mut(keys) {
-                Some(first) if *first <= seq => return self.observe_zoom(record),
+                Some(first) if *first <= seq => return,
                 Some(first) => *first = seq,
                 None if room => {
                     known.insert(keys.into(), seq);
@@ -354,11 +352,11 @@ impl MetadataSummary {
                 None => {}
             }
         }
-        self.observe(record, seq);
+        self.observe_fields(record, seq);
     }
 
-    pub(super) fn observe(&mut self, record: &Record, seq: Seq) {
-        self.observe_zoom(record);
+    /// Notes the names and types of the record's attributes.
+    fn observe_fields(&mut self, record: &Record, seq: Seq) {
         let fields = self.fields.entry(record.layer.clone()).or_default();
         for (key, value) in &record.attrs {
             if key.starts_with('_') {
@@ -5116,8 +5114,17 @@ mod tests {
                         for reversed in [false, true] {
                             let mut parts =
                                 [MetadataSummary::default(), MetadataSummary::default()];
-                            for (i, r) in records.iter().enumerate() {
-                                parts[(assignment >> i) as usize & 1].observe(r, seq(i as u64));
+                            // A worker may see a later sequence first, and
+                            // the same attributes again.
+                            for i in if reversed { [2, 1, 0, 1] } else { [0, 1, 2, 1] } {
+                                let r = &records[i];
+                                let part = &mut parts[(assignment >> i) as usize & 1];
+                                let mut attrs = AttrParts::default();
+                                super::super::record_codec::encode_split_attrs(
+                                    &r.attrs, &mut attrs,
+                                );
+                                part.observe_encoded_fields(r, seq(i as u64), &attrs.keys);
+                                part.observe_zooms(&r.layer, r.zoom, r.zoom);
                             }
                             let [mut x, mut y] = parts;
                             if reversed {

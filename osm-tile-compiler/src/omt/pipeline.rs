@@ -8,7 +8,7 @@ use super::{
     ingest::Job,
     profile::{Contribution as _, FeatureFilter, Profile},
     render,
-    store::{MetadataSummary, Seq, SortBudget, Sorter, Store},
+    store::{AttrKey, MetadataSummary, Seq, SortBudget, Sorter, Store},
     types::{Feature, Source},
 };
 use crate::compile_area::Region;
@@ -501,13 +501,15 @@ impl<P: Profile> Worker<'_, P> {
         // geometry (`emit_records`), and those of one attribute version
         // share their attributes, so these are encoded once per version.
         // The layer summary only keeps the earliest sequence number of what
-        // it sees, so it needs the first record of each zoom for the layer's
-        // zooms, and the attributes only of the first of each version: later
-        // records of the version carry the same fields with later sequences.
+        // it sees, so it needs the attributes only of the first record of
+        // each version: later ones carry the same fields with later
+        // sequences. The zooms come in order.
         let mut attrs_version = None;
-        let mut observed_zoom = None;
+        let mut zooms: Option<(AttrKey, u8, u8)> = None;
         let mut observed_version = None;
         let attrs = &mut self.attrs_scratch;
+        let metadata = &mut self.metadata;
+        let sorter = &mut self.sorter;
         render::emit_records(
             feature,
             self.target.region,
@@ -528,20 +530,24 @@ impl<P: Profile> Worker<'_, P> {
                 }
                 // A line that collapsed on the tile grid only takes part in
                 // merging; it is never written, so the layer summary skips it.
-                if observed_zoom != Some(record.zoom)
-                    && !matches!(&record.geometry, TileGeometry::Line { paths, .. } if paths.is_empty())
+                if !matches!(&record.geometry, TileGeometry::Line { paths, .. } if paths.is_empty())
                 {
-                    if observed_version == Some(version) {
-                        self.metadata.observe_zoom(record);
-                    } else {
-                        self.metadata.observe_encoded(record, seq, &attrs.keys);
+                    if observed_version != Some(version) {
+                        metadata.observe_encoded_fields(record, seq, &attrs.keys);
                         observed_version = Some(version);
                     }
-                    observed_zoom = Some(record.zoom);
+                    match &mut zooms {
+                        Some((_, _, last)) => *last = record.zoom,
+                        None => zooms = Some((record.layer.clone(), record.zoom, record.zoom)),
+                    }
                 }
-                self.sorter.add_record(record, seq, attrs)
+                sorter.add_record(record, seq, attrs)
             },
-        )
+        )?;
+        if let Some((layer, first, last)) = zooms {
+            metadata.observe_zooms(&layer, first, last);
+        }
+        Ok(())
     }
 }
 

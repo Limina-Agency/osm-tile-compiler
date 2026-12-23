@@ -32,9 +32,12 @@ impl Tags {
 
     /// Tags from pairs that are already sorted by key, each key once, as
     /// [`osm_pbf_ingest::Tags`] hands them out.
-    pub fn from_sorted<'a>(pairs: impl ExactSizeIterator<Item = (&'a str, &'a str)>) -> Self {
+    pub fn from_sorted<'a>(
+        pairs: impl ExactSizeIterator<Item = (&'a str, &'a str)> + Clone,
+    ) -> Self {
+        let bytes = pairs.clone().map(|(key, value)| key.len() + value.len());
         let mut tags = Self {
-            text: String::new(),
+            text: String::with_capacity(bytes.sum()),
             ends: Vec::with_capacity(pairs.len()),
             present: 0,
         };

@@ -293,8 +293,11 @@ fn zorder(source: &Source) -> i64 {
     if (-9999..=9999).contains(&z) { z } else { 0 }
 }
 fn structural(source: &Source, f: &mut Feature, brunnel_zoom: u8, layer_zoom: u8) {
-    set_str(f, "brunnel", brunnel(source));
-    f.attr_minzoom.insert("brunnel".into(), brunnel_zoom);
+    let brunnel = brunnel(source);
+    if !brunnel.is_empty() {
+        set_str(f, "brunnel", brunnel);
+        f.attr_minzoom.insert("brunnel".into(), brunnel_zoom);
+    }
     let l = layer(source);
     if l != 0 {
         f.attrs.insert("layer".into(), json!(l));
@@ -571,15 +574,30 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
             set_str(&mut f, "network", network);
         }
         structural(source, &mut f, 4, 9);
-        let length = world_length(source);
-        f.attr_minzoom
-            .insert("brunnel".into(), size_minzoom(length, 4.0, 4, 12));
-        f.attr_minzoom
-            .insert("layer".into(), size_minzoom(length, 4.0, 9, 12));
+        // The length takes projecting every point, so only for a road that has
+        // either attribute.
+        let (brunnel, layer) = (
+            f.attrs.contains_key("brunnel"),
+            f.attrs.contains_key("layer"),
+        );
+        if brunnel || layer {
+            let length = world_length(source);
+            if brunnel {
+                f.attr_minzoom
+                    .insert("brunnel".into(), size_minzoom(length, 4.0, 4, 12));
+            }
+            if layer {
+                f.attr_minzoom
+                    .insert("layer".into(), size_minzoom(length, 4.0, 9, 12));
+            }
+        }
         for key in ["bicycle", "foot", "horse", "mtb:scale"] {
             let dest = if key == "mtb:scale" { "mtb_scale" } else { key };
-            set_str(&mut f, dest, source.tag(key));
-            f.attr_minzoom.insert(dest.into(), 9);
+            let value = source.tag(key);
+            if !value.is_empty() {
+                set_str(&mut f, dest, value);
+                f.attr_minzoom.insert(dest.into(), 9);
+            }
         }
         if listed!(source.tag("access"), "private" | "no") {
             set_str(&mut f, "access", "no");
@@ -619,8 +637,11 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
             f.attrs.insert("oneway".into(), json!(oneway));
             f.attr_minzoom.insert("oneway".into(), 12);
         }
-        set_str(&mut f, "surface", surface(source));
-        f.attr_minzoom.insert("surface".into(), 12);
+        let surface = surface(source);
+        if !surface.is_empty() {
+            set_str(&mut f, "surface", surface);
+            f.attr_minzoom.insert("surface".into(), 12);
+        }
         if listed!(h, "footway" | "steps") {
             if let Some(value) = level(source) {
                 f.attrs.insert("level".into(), json!(value));
