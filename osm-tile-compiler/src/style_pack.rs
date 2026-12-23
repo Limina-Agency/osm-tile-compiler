@@ -429,7 +429,7 @@ pub fn write_style_pack(
     let result = match &request.archive_file {
         Some(file) => {
             on_event(StylePackEvent::ReadingArchive);
-            crate::archive::glyph_ranges_used(file, &label_keys(), &should_cancel)
+            crate::archive::glyph_ranges_used(file, &label_keys(request.sar), &should_cancel)
                 .map_err(|e| format!("Could not read {}: {e}", file.display()))
         }
         None => Ok(Default::default()),
@@ -705,22 +705,41 @@ fn local_path(source: &str) -> PathBuf {
     }
 }
 
-/// The tag keys whose values the style's labels show: the `{key}` tokens
-/// of its `text-field`s.
-fn label_keys() -> Vec<String> {
+/// The tag keys whose values the style's labels show, with the `sar`
+/// layers' when they are drawn: the `{key}` tokens of the `text-field`s, and
+/// the keys their expressions get.
+fn label_keys(sar: bool) -> Vec<String> {
     let style: serde_json::Value = serde_json::from_str(STYLE).expect("the style is JSON");
     let mut keys = BTreeSet::new();
-    for layer in style["layers"].as_array().into_iter().flatten() {
-        let Some(field) = layer["layout"]["text-field"].as_str() else {
-            continue;
-        };
-        for token in field.split('{').skip(1) {
-            if let Some((key, _)) = token.split_once('}') {
-                keys.insert(key.to_owned());
-            }
+    let mut add = |layers: &serde_json::Value| {
+        for layer in layers.as_array().into_iter().flatten() {
+            text_keys(&layer["layout"]["text-field"], &mut keys);
         }
+    };
+    add(&style["layers"]);
+    if sar {
+        add(&serde_json::from_str(SAR_STYLE).expect("the bundled SAR style is JSON"));
     }
     keys.into_iter().collect()
+}
+
+fn text_keys(field: &serde_json::Value, keys: &mut BTreeSet<String>) {
+    match field {
+        serde_json::Value::String(text) => {
+            for token in text.split('{').skip(1) {
+                if let Some((key, _)) = token.split_once('}') {
+                    keys.insert(key.to_owned());
+                }
+            }
+        }
+        serde_json::Value::Array(items) => match items.as_slice() {
+            [operator, serde_json::Value::String(key)] if operator == "get" => {
+                keys.insert(key.clone());
+            }
+            items => items.iter().for_each(|item| text_keys(item, keys)),
+        },
+        _ => {}
+    }
 }
 
 /// `<start>-<end>`, as MapLibre names the glyph range starting at `start`.
@@ -915,7 +934,18 @@ mod tests {
 
     #[test]
     fn labels_show_these_keys() {
-        assert_eq!(label_keys(), ["name:latin", "name:nonlatin", "ref"]);
+        assert_eq!(label_keys(false), ["name:latin", "name:nonlatin", "ref"]);
+        assert_eq!(
+            label_keys(true),
+            [
+                "name",
+                "name:latin",
+                "name:nonlatin",
+                "obstacle",
+                "ref",
+                "subclass"
+            ]
+        );
     }
 
     #[test]
