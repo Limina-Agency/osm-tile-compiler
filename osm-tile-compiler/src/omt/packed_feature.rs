@@ -6,6 +6,7 @@ use super::record_codec::{Reader, put_varint, put_zigzag};
 use super::types::Feature;
 use geo_types::{Coord, Geometry, LineString, MultiLineString, Point};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// A feature in as few bytes as its parts allow; [`Self::unpack`] gives back
@@ -71,6 +72,7 @@ fn pack(feature: &Feature, out: &mut Vec<u8>) -> Option<()> {
         min_size_source_geometry: None,
         tolerance,
         tolerance_at_max_zoom,
+        zoom_bands,
         sort_key,
         grid_size,
         grid_limit,
@@ -81,6 +83,10 @@ fn pack(feature: &Feature, out: &mut Vec<u8>) -> Option<()> {
     else {
         return None;
     };
+    // Only landcover has bands, and it never waits.
+    if !zoom_bands.is_empty() {
+        return None;
+    }
     put_varint(out, *id);
     put_str(out, layer);
     out.push(
@@ -197,6 +203,7 @@ fn unpack(from: &mut Reader) -> Result<Feature, String> {
         min_size_source_geometry: None,
         tolerance,
         tolerance_at_max_zoom,
+        zoom_bands: Cow::Borrowed(&[]),
         sort_key,
         grid_size,
         grid_limit,
@@ -317,6 +324,7 @@ fn coords_from(from: &mut Reader) -> Result<Vec<Coord<f64>>, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::types::ZoomBand;
     use super::*;
     use geo_types::polygon;
     use serde_json::json;
@@ -354,6 +362,7 @@ mod tests {
             min_size_source_geometry: None,
             tolerance: 0.1,
             tolerance_at_max_zoom: f64::INFINITY,
+            zoom_bands: Cow::Borrowed(&[]),
             sort_key: -7,
             grid_size: 64.0,
             grid_limit: 5,
@@ -415,6 +424,16 @@ mod tests {
         let mut sized = feature(Point::new(1.0, 2.0).into());
         sized.min_size_source_geometry = Some(square.into());
         assert_round_trips(sized, false);
+        let mut banded = feature(Point::new(1.0, 2.0).into());
+        banded.zoom_bands = vec![ZoomBand {
+            max_zoom: 9,
+            min_size: 1.0,
+            min_size_at_max_zoom: 0.5,
+            tolerance: 0.1,
+            tolerance_at_max_zoom: 0.0625,
+        }]
+        .into();
+        assert_round_trips(banded, false);
     }
 
     #[test]
