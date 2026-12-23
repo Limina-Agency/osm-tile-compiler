@@ -1,0 +1,144 @@
+name: Europe old against new
+
+# Measures the versions from before the December 14, 2026 performance work
+# against the main branches after it, on Geofabrik's Europe extract. Absolute
+# times differ from one GitHub-hosted runner to the next, so old and new run
+# on the same runner, on the same data, one after the other:
+#
+# - split: the splitter of osm-pbf-ingest, old and new twice each, and new
+#   once more giving the input's disk back as it goes (--consume-input).
+# - compile: both compilers on the same shards. Two jobs, one per order,
+#   because the first compile on a runner meets a different disk and cache.
+#
+# benchmarks/europe-ab/run.sh holds the steps. Only the reports are kept.
+# Runs on a push to this branch.
+
+on:
+  push:
+    branches: [ci/europe-old-vs-new]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: europe-old-vs-new
+  cancel-in-progress: false
+
+env:
+  # Compiler: v0.7.1, main until December 15, and main on December 20.
+  OLD_REF: d9ca72b
+  NEW_REF: 67ef389
+  # Ingest: v0.8.0, main until December 15, and main on December 17.
+  INGEST_OLD_REF: 4a29718
+  INGEST_NEW_REF: 98c5c01
+  # GWDG's mirror of download.geofabrik.de, which refuses or slows runners.
+  URL: https://ftp5.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de/europe-latest.osm.pbf
+  SHARDS: "64"
+  PGO_TRAIN: >-
+    https://download.openstreetmap.fr/extracts/europe/france/ile_de_france/paris-latest.osm.pbf
+    https://download.openstreetmap.fr/extracts/europe/poland/malopolskie-latest.osm.pbf
+  SRC: ${{ github.workspace }}
+  DATA: /data
+  LOGS: ${{ github.workspace }}/logs
+  CARGO_TERM_COLOR: never
+
+# Actions are pinned by commit; the comment names the tag.
+jobs:
+  measure:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: split
+            order: ""
+          - name: compile-old-first
+            order: old new
+          - name: compile-new-first
+            order: new old
+    env:
+      ORDER: ${{ matrix.order }}
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/powershell \
+            /usr/local/share/chromium /usr/local/lib/node_modules /opt/microsoft /opt/google \
+            /usr/lib/jvm /opt/az /usr/share/miniconda || true
+          sudo docker image prune --all --force > /dev/null || true
+          df -h
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tools
+      # Whole histories, so that the short commit ids above resolve.
+      - name: Check out both versions of both repositories
+        run: |
+          git clone -q https://github.com/Limina-Agency/osm-tile-compiler.git new
+          git -C new worktree add -q --detach ../old "$OLD_REF"
+          git -C new checkout -q --detach "$NEW_REF"
+          git clone -q https://github.com/Limina-Agency/osm-pbf-ingest.git ingest-new
+          git -C ingest-new worktree add -q --detach ../ingest-old "$INGEST_OLD_REF"
+          git -C ingest-new checkout -q --detach "$INGEST_NEW_REF"
+          mkdir -p "$LOGS"
+          for dir in old new ingest-old ingest-new tools; do
+            echo "$dir $(git -C "$dir" rev-parse HEAD)"
+          done | tee "$LOGS/revisions.txt"
+          (cd new && rustup toolchain install && rustup component add llvm-tools)
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y -q osmium-tool time > /dev/null
+          lscpu | tee "$LOGS/cpu.txt"
+
+      - name: Pool the free disk space into one volume
+        run: |
+          set -x
+          gib=$((1024 * 1024 * 1024))
+          root_free=$(df --output=avail -B1 / | tail -1)
+          images=(/pool-root.img)
+          # Leaves room on / for the checkouts' builds, the logs and the system.
+          sudo fallocate -l $((root_free - 6 * gib)) /pool-root.img
+          if [ -n "$(findmnt -n -o SOURCE /mnt)" ] && [ "$(findmnt -n -o SOURCE /mnt)" != "$(findmnt -n -o SOURCE /)" ]; then
+            mnt_free=$(df --output=avail -B1 /mnt | tail -1)
+            sudo fallocate -l $((mnt_free - gib)) /mnt/pool-mnt.img
+            images+=(/mnt/pool-mnt.img)
+          fi
+          devices=()
+          for image in "${images[@]}"; do
+            devices+=("$(sudo losetup --find --show "$image")")
+          done
+          sudo pvcreate -f "${devices[@]}"
+          sudo vgcreate pool "${devices[@]}"
+          sudo lvcreate -l 100%FREE -n data pool
+          # nodiscard keeps the images' blocks allocated, so every run
+          # writes to the same disk space rather than the first claiming it.
+          sudo mkfs.ext4 -q -m 0 -E nodiscard /dev/pool/data
+          sudo mkdir -p "$DATA"
+          sudo mount -o noatime /dev/pool/data "$DATA"
+          sudo chown "$(id -u):$(id -g)" "$DATA"
+          df -h
+
+      - name: Build the splitters
+        run: tools/benchmarks/europe-ab/run.sh build-splitters
+      - name: Build the compilers
+        if: matrix.name != 'split'
+        run: tools/benchmarks/europe-ab/run.sh build-compilers
+      - name: Download and index the extract
+        run: tools/benchmarks/europe-ab/run.sh download
+      - name: Split with both versions
+        if: matrix.name == 'split'
+        run: tools/benchmarks/europe-ab/run.sh split-ab
+      - name: Split
+        if: matrix.name != 'split'
+        run: tools/benchmarks/europe-ab/run.sh split
+      - name: Compile with both versions
+        if: matrix.name != 'split'
+        run: tools/benchmarks/europe-ab/run.sh compile-ab
+
+      - name: Keep the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reports-${{ matrix.name }}
+          path: logs
