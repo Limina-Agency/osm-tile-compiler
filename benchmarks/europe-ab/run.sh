@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The steps of the old-against-new comparison (.github/workflows/europe-old-vs-new.yml):
+# The steps of a comparison of two versions (.github/workflows/europe-perf-merge.yml):
 #
 #   run.sh build-splitters | build-compilers | download | split-ab | split | compile-ab
 #
@@ -13,8 +13,9 @@
 #   URL      the extract; URL.md5 holds its checksum
 #   SHARDS   node-balanced shards
 #   ORDER    compile-ab: which version compiles first, "old new" or "new old"
-#   PGO_TRAIN  build-compilers: URLs of the extracts the new compiler's
-#              profile-guided build trains on; empty builds it with --release
+#   BUILD_OLD, BUILD_NEW  build-compilers: pgo (the dist profile with
+#              profile-guided optimization) or release
+#   PGO_TRAIN  build-compilers: URLs of the extracts the pgo builds train on
 #   OMIT_SOURCES  supplemental datasets to leave out, or none
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -49,43 +50,47 @@ build_splitters() {
   cp "$SRC/ingest-new/target/release/examples/index_pbf" "$bin/"
 }
 
-# Each compiler is built as its own release workflow builds it: the old one
-# with --release, the new one with the dist profile and PGO.
-build_compilers() {
-  export CARGO_TARGET_DIR=$DATA/target
-  local host train=() url file raw box start
+training_extracts() {
+  local url file raw box
+  mkdir -p "$DATA/pgo-train"
+  for url in $PGO_TRAIN; do
+    file=$DATA/pgo-train/$(basename "$url")
+    raw=$DATA/pgo-train/raw-$(basename "$url")
+    curl -fsSL --retry 10 --retry-connrefused --retry-delay 30 -o "$raw" "$url"
+    # openstreetmap.fr's extracts carry no box in their header, which a
+    # compile without --bounds needs: osmium writes the data's.
+    box=$(osmium fileinfo -e -g data.bbox "$raw" | tr -d '()')
+    osmium extract -b "$box" -s simple --set-bounds -o "$file" "$raw"
+    rm "$raw"
+  done
+}
+
+build_compiler() { # VERSION release|pgo
+  local version=$1 build=$2 host start
   host=$(rustc -vV | sed -n 's/^host: //p')
-  mkdir -p "$DATA/sources"
   start=$(date +%s)
-  (cd "$SRC/old" && cargo build --release --locked -p osm-tile-compiler)
-  cp "$CARGO_TARGET_DIR/release/osm-tile-compiler" "$bin/compile-old"
-  rm -rf "$CARGO_TARGET_DIR"
-  echo "build_old_seconds=$(($(date +%s) - start))" | tee -a "$LOGS/timings.txt"
-  start=$(date +%s)
-  if [ -n "${PGO_TRAIN:-}" ]; then
-    mkdir -p "$DATA/pgo-train"
-    for url in $PGO_TRAIN; do
-      file=$DATA/pgo-train/$(basename "$url")
-      raw=$DATA/pgo-train/raw-$(basename "$url")
-      curl -fsSL --retry 10 --retry-connrefused --retry-delay 30 -o "$raw" "$url"
-      # openstreetmap.fr's extracts carry no box in their header, which a
-      # compile without --bounds needs: osmium writes the data's.
-      box=$(osmium fileinfo -e -g data.bbox "$raw" | tr -d '()')
-      osmium extract -b "$box" -s simple --set-bounds -o "$file" "$raw"
-      rm "$raw"
-      train+=("$file")
-    done
-    (cd "$SRC/new" && TARGET=$host PGO_DIR=$DATA/pgo PGO_SOURCES=$DATA/sources scripts/pgo.sh "${train[@]}")
-    cp "$CARGO_TARGET_DIR/$host/dist/osm-tile-compiler" "$bin/compile-new"
-    rm -rf "$DATA/pgo" "$DATA/pgo-train"
+  cd "$SRC/$version"
+  if [ "$build" = pgo ]; then
+    TARGET=$host PGO_DIR=$DATA/pgo PGO_SOURCES=$DATA/sources scripts/pgo.sh "$DATA"/pgo-train/*.osm.pbf
+    cp "$CARGO_TARGET_DIR/$host/dist/osm-tile-compiler" "$bin/compile-$version"
+    rm -rf "$DATA/pgo"
   else
-    (cd "$SRC/new" && cargo build --release --locked -p osm-tile-compiler)
-    cp "$CARGO_TARGET_DIR/release/osm-tile-compiler" "$bin/compile-new"
+    cargo build --release --locked -p osm-tile-compiler
+    cp "$CARGO_TARGET_DIR/release/osm-tile-compiler" "$bin/compile-$version"
   fi
   rm -rf "$CARGO_TARGET_DIR"
-  echo "build_new_seconds=$(($(date +%s) - start))" | tee -a "$LOGS/timings.txt"
-  "$bin/compile-old" --version
-  "$bin/compile-new" --version
+  echo "build_${version}_seconds=$(($(date +%s) - start)) ($build)" | tee -a "$LOGS/timings.txt"
+  "$bin/compile-$version" --version
+}
+
+# Both profile-guided builds train on the same extracts.
+build_compilers() {
+  export CARGO_TARGET_DIR=$DATA/target
+  mkdir -p "$DATA/sources"
+  case "$BUILD_OLD $BUILD_NEW" in *pgo*) training_extracts ;; esac
+  (build_compiler old "$BUILD_OLD")
+  (build_compiler new "$BUILD_NEW")
+  rm -rf "$DATA/pgo-train"
 }
 
 # index_pbf writes the extract and its index as the bytes arrive. A pipe
@@ -147,7 +152,7 @@ print(*(f'{v:.5f}' for v in json.load(sys.stdin)['bounds']))" | tee "$LOGS/bound
 }
 
 # The first compile keeps the shards for the second, which deletes each once
-# read if it can (the old compiler cannot).
+# read if it can (v0.7.1 and older cannot).
 compile_ab() {
   local version omit=() first=${ORDER%% *}
   [ "${OMIT_SOURCES:-none}" != none ] && omit=(--omit-sources "$OMIT_SOURCES")
@@ -182,5 +187,5 @@ case "${1:-}" in
   split-ab) split_ab ;;
   split) split_once ;;
   compile-ab) compile_ab ;;
-  *) sed -n '2,21p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,22p' "$0" >&2; exit 2 ;;
 esac

@@ -1,35 +1,36 @@
-name: Europe old against new
+name: Europe performance branches against main
 
-# Measures the versions from before the December 14, 2026 performance work
-# against the main branches after it, on Geofabrik's Europe extract. Absolute
-# times differ from one GitHub-hosted runner to the next, so old and new run
-# on the same runner, on the same data, one after the other:
-#
-# - split: the splitter of osm-pbf-ingest, old and new twice each, and new
-#   once more giving the input's disk back as it goes (--consume-input).
-# - compile: both compilers on the same shards. Two jobs, one per order,
-#   because the first compile on a runner meets a different disk and cache.
+# Measures main against three performance branches merged together
+# (experiment/europe-perf-merge: perf/compiler-peak-memory,
+# perf/building-merge and perf/landcover-render), on Geofabrik's Europe
+# extract. Absolute times differ from one GitHub-hosted runner to the next, so
+# both compile the same shards on the same runner, one after the other. Two
+# jobs, one per order, because the first compile on a runner meets a different
+# disk and cache.
 #
 # benchmarks/europe-ab/run.sh holds the steps. Only the reports are kept.
 # Runs on a push to this branch.
 
 on:
   push:
-    branches: [ci/europe-old-vs-new]
+    branches: [ci/europe-perf-merge]
 
 permissions:
   contents: read
 
 concurrency:
-  group: europe-old-vs-new
+  group: europe-perf-merge
   cancel-in-progress: false
 
 env:
-  # Compiler: v0.7.1, main until December 15, and main on December 20.
-  OLD_REF: d9ca72b
-  NEW_REF: 67ef389
-  # Ingest: v0.8.0, main until December 15, and main on December 17.
-  INGEST_OLD_REF: 4a29718
+  # Main, and the three branches merged on it.
+  OLD_REF: 67ef389
+  NEW_REF: 4b58a9e
+  # Both built as release.yml builds them.
+  BUILD_OLD: pgo
+  BUILD_NEW: pgo
+  # The splitter is main's for both.
+  INGEST_OLD_REF: 98c5c01
   INGEST_NEW_REF: 98c5c01
   # GWDG's mirror of download.geofabrik.de, which refuses or slows runners.
   URL: https://ftp5.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de/europe-latest.osm.pbf
@@ -52,11 +53,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: split
-            order: ""
-          - name: compile-old-first
+          - name: compile-main-first
             order: old new
-          - name: compile-new-first
+          - name: compile-branches-first
             order: new old
     env:
       ORDER: ${{ matrix.order }}
@@ -122,18 +121,12 @@ jobs:
       - name: Build the splitters
         run: tools/benchmarks/europe-ab/run.sh build-splitters
       - name: Build the compilers
-        if: matrix.name != 'split'
         run: tools/benchmarks/europe-ab/run.sh build-compilers
       - name: Download and index the extract
         run: tools/benchmarks/europe-ab/run.sh download
-      - name: Split with both versions
-        if: matrix.name == 'split'
-        run: tools/benchmarks/europe-ab/run.sh split-ab
       - name: Split
-        if: matrix.name != 'split'
         run: tools/benchmarks/europe-ab/run.sh split
       - name: Compile with both versions
-        if: matrix.name != 'split'
         run: tools/benchmarks/europe-ab/run.sh compile-ab
 
       - name: Keep the reports
