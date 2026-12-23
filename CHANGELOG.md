@@ -13,6 +13,12 @@
 - Deltas are format version 3 (`DELTA_VERSION`): a patch can rebuild a tile
   gzipped by libdeflate, as this build stores tiles. Version 1 and 2 deltas
   still apply; older builds refuse version 3 deltas.
+- Large compiles hold much less memory. The tile sort's buffers, nearly all
+  of a large compile's peak, are about a third the size: the final merge
+  takes more, smaller runs, and a buffered record's sort entry is 12 bytes
+  instead of 32. River members and transit stops wait for the end of the
+  read stage packed. Archives are byte-identical. The command line raises
+  its open file limit to 1024 where it is lower, for the merge.
 
 ### Fixed
 
