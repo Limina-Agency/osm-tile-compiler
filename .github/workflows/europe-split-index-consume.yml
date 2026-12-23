@@ -9,6 +9,10 @@ name: Europe split, index with consume-input
 # - main and branch with --index;
 # - branch with --index and --consume-input, last, as it destroys the input.
 #
+# That comparison was run 51385273723. Absolute times differ from one runner's
+# processor to the next, so this now times only the last of them, the branch
+# with both options, on three runners.
+#
 # benchmarks/europe-ab/run.sh holds the steps. Only the reports are kept.
 # Runs on a push to this branch.
 
@@ -40,6 +44,10 @@ jobs:
   split:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2, 3]
     steps:
       - name: Free disk space
         run: |
@@ -100,12 +108,12 @@ jobs:
         run: tools/benchmarks/europe-ab/run.sh build
       - name: Download and index the extract
         run: tools/benchmarks/europe-ab/run.sh download
-      - name: Split with each version
-        run: tools/benchmarks/europe-ab/run.sh split
+      - name: Split with both options
+        run: tools/benchmarks/europe-ab/run.sh time
 
       - name: Keep the reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: reports-split
+          name: reports-split-${{ matrix.runner }}
           path: logs

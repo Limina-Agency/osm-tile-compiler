@@ -2,7 +2,9 @@
 # The steps of the Europe split comparison
 # (.github/workflows/europe-split-index-consume.yml):
 #
-#   run.sh build | download | split
+#   run.sh build | download | split | time
+#
+# split compares the versions; time only runs the branch with both options.
 #
 # Every version runs on the same machine and the same input, one after the
 # other, each starting with an empty page cache. measure.py records every run.
@@ -98,9 +100,15 @@ split() {
   done | tee "$LOGS/split-identity.txt" | tee -a "$LOGS/report.md" "${GITHUB_STEP_SUMMARY:-/dev/null}"
 }
 
+time_split() {
+  split_and_hash branch-consume branch --consume-input
+  report "Split" branch-consume
+}
+
 case "${1:-}" in
   build) build ;;
   download) download ;;
   split) split ;;
-  *) sed -n '2,18p' "$0" >&2; exit 2 ;;
+  time) time_split ;;
+  *) sed -n '2,20p' "$0" >&2; exit 2 ;;
 esac
