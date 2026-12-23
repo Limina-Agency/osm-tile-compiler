@@ -223,6 +223,17 @@ fn java_atan(x: f64) -> f64 {
 /// JDK 21's `FdLibm.Hypot`, bit for bit. The platform `hypot` rounds some
 /// results differently in the last bit.
 pub(crate) fn java_hypot(x: f64, y: f64) -> f64 {
+    // Integers this small leave no low words below: every operation up to
+    // the square root is exact, whichever branch is taken.
+    let small_integer = |v: f64| f64::from(v as i32) == v && v.abs() < 1_048_576.0;
+    if small_integer(x) && small_integer(y) {
+        return (x * x + y * y).sqrt();
+    }
+    any_hypot(x, y)
+}
+
+/// [`java_hypot`] by the steps of `FdLibm.Hypot`.
+fn any_hypot(x: f64, y: f64) -> f64 {
     let (mut a, mut b) = (x.abs(), y.abs());
     if !a.is_finite() || !b.is_finite() {
         return if a == f64::INFINITY || b == f64::INFINITY {
@@ -336,5 +347,37 @@ mod tests {
             let (s, c) = super::java_sin_cos(f64::from_bits(angle));
             assert_eq!((s.to_bits(), c.to_bits()), (sin, cos));
         }
+    }
+
+    #[test]
+    fn hypot_of_small_integers_matches_the_general_steps() {
+        let check = |x: i32, y: i32| {
+            let (x, y) = (f64::from(x), f64::from(y));
+            assert_eq!(
+                super::java_hypot(x, y).to_bits(),
+                super::any_hypot(x, y).to_bits(),
+                "{x} {y}"
+            );
+        };
+        for x in -300..=300 {
+            for y in -300..=300 {
+                check(x, y);
+            }
+        }
+        let mut state = 1u64;
+        for _ in 0..500_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            // Of every size up to the limit.
+            let of = |bits: u64, size: u64| (bits & ((1 << (size % 20 + 1)) - 1)) as i32;
+            let (x, y) = (
+                of(state >> 40, state >> 30),
+                of(state >> 20 & 0xF_FFFF, state >> 35),
+            );
+            check(x, -y);
+        }
+        check(1_048_575, 1_048_575);
+        check(1_048_575, 0);
     }
 }

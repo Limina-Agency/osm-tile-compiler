@@ -1,5 +1,6 @@
 //! Bounded external tile-record sort and OpenMapTiles MVT archive publication.
 use super::merge_cache::{self, LayerEntry, MergeCache, OldTile, TileEntry};
+use super::nearby::{DIRECT_SCAN_PAIRS, Members};
 #[cfg(test)]
 use super::record_codec::encode_split;
 use super::record_codec::{
@@ -18,9 +19,9 @@ use crate::{
 };
 use fast_mvt::{MvtLayerBuilder, MvtValueRef};
 use geo::algorithm::buffer::{BufferStyle, LineJoin};
-use geo::coordinate_position::{CoordPos, coord_pos_relative_to_ring};
+use geo::coordinate_position::CoordPos;
 use geo::dimensions::Dimensions;
-use geo::{Area, BoundingRect, Buffer, Intersects, Relate, unary_union};
+use geo::{Area, BoundingRect, Buffer, Relate, unary_union};
 #[cfg(test)]
 use geo::{Distance, Euclidean};
 use geo_types::{Coord, LineString, MultiPolygon, Polygon, Rect};
@@ -2859,20 +2860,17 @@ fn merge_geometries_controlled(
         match &mut first.geometry {
             TileGeometry::Polygon(groups) => {
                 let policy = polygon_merge_policy(&first.layer, first.zoom, top);
-                // Combine retains the original integer rings; floating-point
-                // polygon conversion would be allocated and then discarded.
+                // Combine puts all rings in one list; a dissolve needs to know
+                // whose they are.
                 let dissolve = matches!(policy, PolygonMerge::Dissolve { .. });
-                let mut geometries = Vec::new();
                 let mut originals = Vec::new();
                 let mut original_groups = std::mem::take(groups);
                 if dissolve {
-                    geometries.push(to_polygons(&original_groups));
                     originals.push(std::mem::take(&mut original_groups));
                 }
                 for other in group {
                     if let TileGeometry::Polygon(g) = other.geometry {
                         if dissolve {
-                            geometries.push(to_polygons(&g));
                             originals.push(g);
                         } else {
                             original_groups.extend(g);
@@ -2894,55 +2892,7 @@ fn merge_geometries_controlled(
                             distance,
                             &originals,
                         );
-                        let mut result = Vec::new();
-                        let mut cluster_ids = Vec::new();
-                        // Experiment: clusters whose output the area filter
-                        // below is certain to drop skip union and unbuffer.
-                        if std::env::var_os("OTC_NO_DROP_BOUND").is_none() {
-                            DROP_BELOW.with(|d| d.set(min_area * 256.));
-                        }
-                        let clusters = merge_nearby(geometries, distance * 16.);
-                        DROP_BELOW.with(|d| d.set(0.));
-                        for (cluster_id, (members, merged, jts)) in clusters.into_iter().enumerate()
-                        {
-                            let rings = if members.len() == 1 {
-                                // Pinned FeatureMerge leaves singleton clusters
-                                // encoded as-is, without another precision repair.
-                                std::mem::take(&mut originals[members[0]])
-                            } else if distance > 0. || jts {
-                                // A merged cluster whose envelope is below the
-                                // minimum area is dropped, the rest snapped as
-                                // GeoUtils.snapAndFixPolygon does.
-                                let envelope = merged
-                                    .bounding_rect()
-                                    .map_or(0., |r| r.width() * r.height());
-                                if envelope < min_area * 256. {
-                                    vec![]
-                                } else {
-                                    super::jts_buffer::snap_and_fix(&merged)
-                                        .map(from_grid_polygons)
-                                        .unwrap_or_else(|| from_polygons(merged))
-                                }
-                            } else {
-                                // Its snap/fix and area extraction are scoped to
-                                // each proximity cluster, not the entire tile.
-                                from_polygons(merged)
-                            };
-                            let filtered = filter_tile_polygon_areas(
-                                rings,
-                                min_area * 256.,
-                                min_hole_area * 256.,
-                            );
-                            if distance > 0. {
-                                cluster_ids.extend(std::iter::repeat_n(cluster_id, filtered.len()));
-                            }
-                            result.extend(filtered);
-                        }
-                        if distance > 0. {
-                            repair_cross_cluster_contacts(result, &cluster_ids)
-                        } else {
-                            result
-                        }
+                        dissolve_members(originals, distance, min_area, min_hole_area)
                     }
                 };
             }
@@ -3244,398 +3194,138 @@ fn fill_square(area: f64, ring: &[TilePoint]) -> Option<Vec<TilePoint>> {
     ])
 }
 
-thread_local! {
-    /// The exterior area at or below which a merged cluster's polygons are
-    /// dropped by the caller; 0 disables the early-out.
-    static DROP_BELOW: std::cell::Cell<f64> = const { std::cell::Cell::new(0.) };
-}
-
-fn merge_nearby(
-    geometries: Vec<MultiPolygon<f64>>,
+/// `FeatureMerge.mergeNearbyPolygons` over a group's members, in tile units:
+/// members within `distance` pixels of each other become one, and polygons and
+/// holes below the areas, in square pixels, are dropped.
+fn dissolve_members(
+    mut members: Vec<Vec<TileRingGroup>>,
     distance: f64,
-) -> Vec<(Vec<usize>, MultiPolygon<f64>, bool)> {
-    #[cfg(test)]
-    {
-        merge_nearby_impl::<true>(geometries, distance, &mut 0)
-    }
-    #[cfg(not(test))]
-    {
-        merge_nearby_impl::<true>(geometries, distance)
-    }
-}
-
-// The reference mode is exercised by tests against exactly the same buffer and
-// union pipeline. Count only actual distance evaluations, not envelope checks.
-fn merge_nearby_impl<const SKIP_CONNECTED: bool>(
-    geometries: Vec<MultiPolygon<f64>>,
-    distance: f64,
-    #[cfg(test)] distance_tests: &mut usize,
-) -> Vec<(Vec<usize>, MultiPolygon<f64>, bool)> {
-    fn find(parent: &mut [usize], mut n: usize) -> usize {
-        while parent[n] != n {
-            parent[n] = parent[parent[n]];
-            n = parent[n];
-        }
-        n
-    }
-    let mut parent = (0..geometries.len()).collect::<Vec<_>>();
-    // The box of every member polygon's exterior, `starts[i]..starts[i + 1]`
-    // for member `i`, and the members that have a box, by its left edge.
-    struct Boxed {
-        min_x: f64,
-        max_x: f64,
-        min_y: f64,
-        max_y: f64,
-        index: usize,
-    }
-    let mut rects = Vec::new();
-    let mut starts = Vec::with_capacity(geometries.len() + 1);
-    let mut order = Vec::with_capacity(geometries.len());
-    for (index, g) in geometries.iter().enumerate() {
-        starts.push(rects.len());
-        if let Some(bounds) = push_exterior_rects(g, &mut rects) {
-            order.push(Boxed {
-                min_x: bounds.min().x,
-                max_x: bounds.max().x,
-                min_y: bounds.min().y,
-                max_y: bounds.max().y,
-                index,
-            });
-        }
-    }
-    starts.push(rects.len());
-    order.sort_by(|a, b| a.min_x.total_cmp(&b.min_x));
-    for (offset, a) in order.iter().enumerate() {
-        let i = a.index;
-        for b in &order[offset + 1..] {
-            let j = b.index;
-            if b.min_x > a.max_x + distance {
-                break;
-            }
-            if b.min_y > a.max_y + distance || b.max_y < a.min_y - distance {
-                continue;
-            }
-            let left = find(&mut parent, i);
-            let right = find(&mut parent, j);
-            // An edge within a connected component cannot change its members,
-            // root, or the deterministic order of the subsequent union inputs.
-            if SKIP_CONNECTED && left == right {
-                continue;
-            }
-            #[cfg(test)]
-            {
-                *distance_tests += 1;
-            }
-            let near = || {
-                within_distance_boxed(
-                    &geometries[i],
-                    &rects[starts[i]..starts[i + 1]],
-                    &geometries[j],
-                    &rects[starts[j]..starts[j + 1]],
-                    distance,
-                )
-            };
-            #[cfg(test)]
-            let near = if merge_replay::GEO_PROXIMITY.with(std::cell::Cell::get) {
-                Euclidean.distance(&geometries[i], &geometries[j]) <= distance
+    min_area: f64,
+    min_hole_area: f64,
+) -> Vec<TileRingGroup> {
+    let (min_area, min_hole_area) = (min_area * 256., min_hole_area * 256.);
+    // Clusters whose output the area filter below is certain to drop skip
+    // union and unbuffer.
+    let drop_below = if std::env::var_os("OTC_NO_DROP_BOUND").is_none() {
+        min_area
+    } else {
+        0.
+    };
+    let clusters = Members::from_groups(&members).clusters(distance * 16.);
+    let mut result = Vec::new();
+    let mut cluster_ids = Vec::new();
+    for (cluster_id, cluster) in clusters.iter().enumerate() {
+        let rings = if let [single] = *cluster {
+            // Pinned FeatureMerge leaves singleton clusters encoded as-is,
+            // without another precision repair.
+            std::mem::take(&mut members[single as usize])
+        } else {
+            let cluster = cluster
+                .iter()
+                .map(|&member| to_polygons(&members[member as usize]))
+                .collect::<Vec<_>>();
+            let (merged, jts) = merge_cluster(&cluster, distance * 16., drop_below);
+            if distance > 0. || jts {
+                snapped_rings(merged, min_area)
             } else {
-                near()
-            };
-            #[cfg(not(test))]
-            let near = near();
-            if near {
-                parent[right] = left;
-            }
-        }
-    }
-    let mut clusters: BTreeMap<usize, Vec<(usize, MultiPolygon<f64>)>> = BTreeMap::new();
-    for (i, g) in geometries.into_iter().enumerate() {
-        clusters
-            .entry(find(&mut parent, i))
-            .or_default()
-            .push((i, g));
-    }
-    let buffer = |g: &MultiPolygon<f64>, amount: f64| {
-        g.buffer_with_style(
-            BufferStyle::new(amount).line_join(LineJoin::Miter(2. * (1_f64 / 5.).asin())),
-        )
-    };
-    let mut result = Vec::with_capacity(clusters.len());
-    for indexed in clusters.into_values() {
-        let (members, cluster): (Vec<_>, Vec<_>) = indexed.into_iter().unzip();
-        if cluster.len() == 1 {
-            result.push((members, cluster.into_iter().next().unwrap(), false));
-            continue;
-        }
-        #[cfg(test)]
-        if merge_replay::COLLECT_ONLY.with(std::cell::Cell::get) {
-            result.push((members, MultiPolygon(vec![]), false));
-            continue;
-        }
-        let merged = if distance > 0. {
-            // FeatureMerge.bufferUnionUnbuffer, through the port of the
-            // pinned JTS buffer and union; the integer overlay remains for
-            // inputs outside the port's bounds.
-            super::jts_buffer::buffer_union_unbuffer(
-                &cluster,
-                distance,
-                DROP_BELOW.with(std::cell::Cell::get),
-            )
-            .unwrap_or_else(|| overlay_buffer_union_unbuffer(&cluster, distance, buffer))
-        } else {
-            // Pinned mergeOverlappingPolygons uses minDist=buffer=0: a zero
-            // buffer of each connected cluster's collection, through the
-            // port of the pinned JTS buffer. Outside the port's bounds, the
-            // integer overlay's union with restored source vertices.
-            let collection =
-                MultiPolygon(cluster.iter().flat_map(|g| g.0.iter().cloned()).collect());
-            match super::jts_buffer::buffer(&collection, 0.) {
-                Some(merged) => merged,
-                None => {
-                    let merged = super::float_repair::union_with_provenance(&cluster)
-                        .unwrap_or_else(|| unary_union(&cluster));
-                    result.push((members, merged, false));
-                    continue;
-                }
+                // Its snap/fix and area extraction are scoped to each
+                // proximity cluster, not the entire tile.
+                from_polygons(merged)
             }
         };
-        result.push((members, merged, true));
+        let filtered = filter_tile_polygon_areas(rings, min_area, min_hole_area);
+        if distance > 0. {
+            cluster_ids.extend(std::iter::repeat_n(cluster_id, filtered.len()));
+        }
+        result.extend(filtered);
     }
-    result.sort_by_key(|(members, ..)| members[0]);
-    result
+    if distance > 0. {
+        repair_cross_cluster_contacts(result, &cluster_ids)
+    } else {
+        result
+    }
 }
 
-/// Products of vertex counts up to which the proximity test compares every
-/// vertex with every segment; above it, it sweeps over vertices sorted by x.
-const DIRECT_SCAN_PAIRS: usize = 64 * 64;
+/// A merged cluster on the tile grid: nothing where its envelope is below the
+/// minimum area, else snapped as `GeoUtils.snapAndFixPolygon` does.
+fn snapped_rings(merged: MultiPolygon<f64>, min_area: f64) -> Vec<TileRingGroup> {
+    let envelope = merged
+        .bounding_rect()
+        .map_or(0., |r| r.width() * r.height());
+    if envelope < min_area {
+        return vec![];
+    }
+    super::jts_buffer::snap_and_fix(&merged)
+        .map(from_grid_polygons)
+        .unwrap_or_else(|| from_polygons(merged))
+}
 
-/// Whether `Euclidean.distance(a, b) <= distance`, as `merge_nearby` asks it,
-/// with an early exit at the first vertex and segment within the distance.
-/// geo's distance is the minimum of the same `line_segment_distance` values
-/// over the same rings (through R-trees of segments that it builds for every
-/// pair, or a sorted projection), so the answers could differ only where two
-/// segments tie for a vertex's nearest within rounding of `distance`.
+/// The polygons of a cluster of two or more members, and whether they came
+/// through a buffer. Empty where every exterior is certain to cover
+/// `drop_below` or less.
+fn merge_cluster(
+    cluster: &[MultiPolygon<f64>],
+    distance: f64,
+    drop_below: f64,
+) -> (MultiPolygon<f64>, bool) {
+    if distance > 0. {
+        // FeatureMerge.bufferUnionUnbuffer, through the port of the pinned
+        // JTS buffer and union; the integer overlay remains for inputs
+        // outside the port's bounds.
+        let merged = super::jts_buffer::buffer_union_unbuffer(cluster, distance, drop_below)
+            .unwrap_or_else(|| overlay_buffer_union_unbuffer(cluster, distance, mitre_buffer));
+        return (merged, true);
+    }
+    // Pinned mergeOverlappingPolygons uses minDist=buffer=0: a zero buffer of
+    // each connected cluster's collection, through the port of the pinned JTS
+    // buffer. Outside the port's bounds, the integer overlay's union with
+    // restored source vertices.
+    let collection = MultiPolygon(cluster.iter().flat_map(|g| g.0.iter().cloned()).collect());
+    match super::jts_buffer::buffer(&collection, 0.) {
+        Some(merged) => (merged, true),
+        None => (
+            super::float_repair::union_with_provenance(cluster)
+                .unwrap_or_else(|| unary_union(cluster)),
+            false,
+        ),
+    }
+}
+
+fn mitre_buffer(g: &MultiPolygon<f64>, amount: f64) -> MultiPolygon<f64> {
+    g.buffer_with_style(
+        BufferStyle::new(amount).line_join(LineJoin::Miter(2. * (1_f64 / 5.).asin())),
+    )
+}
+
+/// Every cluster of `geometries` with its members, merged where it has more
+/// than one, and whether through a buffer.
 #[cfg(test)]
-fn within_distance(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>, distance: f64) -> bool {
-    let (mut ra, mut rb) = (Vec::new(), Vec::new());
-    push_exterior_rects(a, &mut ra);
-    push_exterior_rects(b, &mut rb);
-    within_distance_boxed(a, &ra, b, &rb, distance)
-}
-
-/// `within_distance` given the boxes of each polygon's exterior, as
-/// `push_exterior_rects` lists them.
-fn within_distance_boxed(
-    a: &MultiPolygon<f64>,
-    ra: &[Rect<f64>],
-    b: &MultiPolygon<f64>,
-    rb: &[Rect<f64>],
+fn merge_nearby(
+    geometries: &[MultiPolygon<f64>],
     distance: f64,
-) -> bool {
-    // geo folds the minimum over every pair of member polygons.
-    a.0.iter().zip(ra).any(|(p, &rp)| {
-        b.0.iter()
-            .zip(rb)
-            .any(|(q, &rq)| polygons_within(p, rp, q, rq, distance))
-    })
-}
-
-/// Appends the box of each polygon's exterior (a placeholder for an empty
-/// one, which no caller reads) and returns the box around them all, which is
-/// the multipolygon's `bounding_rect`.
-fn push_exterior_rects(g: &MultiPolygon<f64>, rects: &mut Vec<Rect<f64>>) -> Option<Rect<f64>> {
-    let mut bounds: Option<Rect<f64>> = None;
-    for p in &g.0 {
-        let ring = p.exterior();
-        if ring.0.is_empty() {
-            rects.push(Rect::new(Coord::zero(), Coord::zero()));
-            continue;
-        }
-        let rect = ring_rect(ring);
-        bounds = Some(bounds.map_or(rect, |b| {
-            Rect::new(
-                Coord {
-                    x: b.min().x.min(rect.min().x),
-                    y: b.min().y.min(rect.min().y),
-                },
-                Coord {
-                    x: b.max().x.max(rect.max().x),
-                    y: b.max().y.max(rect.max().y),
-                },
-            )
-        }));
-        rects.push(rect);
-    }
-    bounds
-}
-
-fn polygons_within(
-    p: &Polygon<f64>,
-    rp: Rect<f64>,
-    q: &Polygon<f64>,
-    rq: Rect<f64>,
-    distance: f64,
-) -> bool {
-    let (pe, qe) = (p.exterior(), q.exterior());
-    if pe.0.is_empty() || qe.0.is_empty() {
-        // geo answers 0 for an empty polygon.
-        return true;
-    }
-    let x_separated = rp.max().x < rq.min().x || rq.max().x < rp.min().x;
-    let y_separated = rp.max().y < rq.min().y || rq.max().y < rp.min().y;
-    if (x_separated || y_separated) && pe.0.len() >= 4 && qe.0.len() >= 4 {
-        // Disjoint boxes cannot intersect; geo measures between the exteriors.
-        return rings_within(pe, qe, distance);
-    }
-    if !p.interiors().is_empty() || !q.interiors().is_empty() {
-        // geo: 0 if they intersect; else, where one exterior starts strictly
-        // inside the other polygon's, between it and that polygon's holes;
-        // else between the exteriors.
-        let starts_inside = |ring: &LineString<f64>, other: &LineString<f64>| {
-            coord_pos_relative_to_ring(other.0[0], ring) == CoordPos::Inside
-        };
-        let near = if !p.interiors().is_empty() && starts_inside(pe, qe) {
-            p.interiors()
+) -> Vec<(Vec<usize>, MultiPolygon<f64>, bool)> {
+    nearby_members(geometries, distance)
+        .into_iter()
+        .map(|members| {
+            if let [single] = *members {
+                return (members, geometries[single].clone(), false);
+            }
+            let cluster = members
                 .iter()
-                .any(|hole| rings_within(qe, hole, distance))
-        } else if !q.interiors().is_empty() && starts_inside(qe, pe) {
-            q.interiors()
-                .iter()
-                .any(|hole| rings_within(pe, hole, distance))
-        } else {
-            rings_within(pe, qe, distance)
-        };
-        return near || p.intersects(q);
-    }
-    // geo: 0 if they intersect, else the distance between the exteriors.
-    rings_within(pe, qe, distance) || exteriors_intersect(p, q)
+                .map(|&member| geometries[member].clone())
+                .collect::<Vec<_>>();
+            let (merged, buffered) = merge_cluster(&cluster, distance, 0.);
+            (members, merged, buffered)
+        })
+        .collect()
 }
 
-fn ring_rect(ring: &LineString<f64>) -> Rect<f64> {
-    let first = ring.0[0];
-    let (mut min, mut max) = (first, first);
-    for c in &ring.0[1..] {
-        min.x = min.x.min(c.x);
-        min.y = min.y.min(c.y);
-        max.x = max.x.max(c.x);
-        max.y = max.y.max(c.y);
-    }
-    Rect::new(min, max)
-}
-
-/// Whether some vertex of either ring lies within `distance` of a segment of
-/// the other, by geo's `line_segment_distance`.
-fn rings_within(a: &LineString<f64>, b: &LineString<f64>, distance: f64) -> bool {
-    vertices_within(&a.0, &b.0, distance) || vertices_within(&b.0, &a.0, distance)
-}
-
-fn vertices_within(points: &[Coord<f64>], ring: &[Coord<f64>], distance: f64) -> bool {
-    // A vertex farther than this from a segment's box along one axis cannot
-    // be within `distance` of it; the margin covers line_segment_distance's
-    // rounding.
-    let reach = distance + 1e-6 * (1. + distance);
-    let reach_box = |start: Coord<f64>, end: Coord<f64>| {
-        (
-            start.x.min(end.x) - reach,
-            start.x.max(end.x) + reach,
-            start.y.min(end.y) - reach,
-            start.y.max(end.y) + reach,
-        )
-    };
-    if points.len() * ring.len() <= DIRECT_SCAN_PAIRS {
-        for segment in ring.windows(2) {
-            let (start, end) = (segment[0], segment[1]);
-            let (min_x, max_x, min_y, max_y) = reach_box(start, end);
-            for &point in points {
-                if point.x < min_x || point.x > max_x || point.y < min_y || point.y > max_y {
-                    continue;
-                }
-                if line_segment_distance(point, start, end) <= distance {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-    let mut sorted = points.to_vec();
-    sorted.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
-    for segment in ring.windows(2) {
-        let (start, end) = (segment[0], segment[1]);
-        let (min_x, max_x, min_y, max_y) = reach_box(start, end);
-        let first = sorted.partition_point(|p| p.x < min_x);
-        for &point in &sorted[first..] {
-            if point.x > max_x {
-                break;
-            }
-            if point.y < min_y || point.y > max_y {
-                continue;
-            }
-            if line_segment_distance(point, start, end) <= distance {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// geo's `Polygon::intersects` for polygons without holes whose boxes
-/// overlap: a vertex of either inside or on the other, or crossing exterior
-/// segments, by the same robust predicates; large rings are swept by x
-/// instead of compared pair by pair.
-fn exteriors_intersect(p: &Polygon<f64>, q: &Polygon<f64>) -> bool {
-    let (pe, qe) = (&p.exterior().0, &q.exterior().0);
-    if q.intersects(&pe[0]) || p.intersects(&qe[0]) {
-        return true;
-    }
-    let boxes_meet = |a: &[Coord<f64>], b: &[Coord<f64>]| {
-        a[0].x.min(a[1].x) <= b[0].x.max(b[1].x)
-            && b[0].x.min(b[1].x) <= a[0].x.max(a[1].x)
-            && a[0].y.min(a[1].y) <= b[0].y.max(b[1].y)
-            && b[0].y.min(b[1].y) <= a[0].y.max(a[1].y)
-    };
-    let cross = |a: &[Coord<f64>], b: &[Coord<f64>]| {
-        boxes_meet(a, b) && geo::Line::new(a[0], a[1]).intersects(&geo::Line::new(b[0], b[1]))
-    };
-    if pe.len() * qe.len() <= DIRECT_SCAN_PAIRS {
-        return pe.windows(2).any(|a| qe.windows(2).any(|b| cross(a, b)));
-    }
-    let mut segments: Vec<&[Coord<f64>]> = qe.windows(2).collect();
-    segments.sort_unstable_by(|a, b| a[0].x.min(a[1].x).total_cmp(&b[0].x.min(b[1].x)));
-    let widest = segments
-        .iter()
-        .map(|s| (s[0].x - s[1].x).abs())
-        .fold(0_f64, f64::max);
-    pe.windows(2).any(|a| {
-        let (low, high) = (a[0].x.min(a[1].x), a[0].x.max(a[1].x));
-        // Segments starting further left than this end before `low`; the
-        // margin covers rounding of the subtraction.
-        let from = low - widest - (1. + 1e-9 * low.abs());
-        let first = segments.partition_point(|s| s[0].x.min(s[1].x) < from);
-        segments[first..]
-            .iter()
-            .take_while(|s| s[0].x.min(s[1].x) <= high)
-            .any(|b| cross(a, b))
-    })
-}
-
-/// geo-types' `private_utils::line_segment_distance` for f64, with the same
-/// floating-point operations.
-fn line_segment_distance(point: Coord<f64>, start: Coord<f64>, end: Coord<f64>) -> f64 {
-    if start == end {
-        return (start.x - point.x).hypot(start.y - point.y);
-    }
-    let dx = end.x - start.x;
-    let dy = end.y - start.y;
-    let d_squared = dx * dx + dy * dy;
-    let r = ((point.x - start.x) * dx + (point.y - start.y) * dy) / d_squared;
-    if r <= 0. {
-        return (start.x - point.x).hypot(start.y - point.y);
-    }
-    if r >= 1. {
-        return (end.x - point.x).hypot(end.y - point.y);
-    }
-    let s = ((start.y - point.y) * dx - (start.x - point.x) * dy) / d_squared;
-    s.abs() * dx.hypot(dy)
+/// The members of each cluster of `geometries`.
+#[cfg(test)]
+fn nearby_members(geometries: &[MultiPolygon<f64>], distance: f64) -> Vec<Vec<usize>> {
+    let clusters = Members::from_polygons(geometries).clusters(distance);
+    let indices = |cluster: &[u32]| cluster.iter().map(|&member| member as usize).collect();
+    clusters.iter().map(indices).collect()
 }
 
 fn overlay_buffer_union_unbuffer(
@@ -4819,7 +4509,7 @@ mod tests {
         // Pinned mergeOverlappingPolygons uses minDist=0; touching polygons
         // must be connected, while distant ones remain singleton clusters.
         let clusters = merge_nearby(
-            vec![
+            &[
                 to_polygons(&[TileRingGroup {
                     exterior: ring(0),
                     holes: vec![],
@@ -4848,13 +4538,13 @@ mod tests {
         .unwrap();
         assert_eq!(records.len(), 257);
         let clusters = merge_nearby(
-            records
+            &records
                 .iter()
                 .map(|record| match &record.geometry {
                     TileGeometry::Polygon(groups) => to_polygons(groups),
                     _ => panic!("captured input must be polygon"),
                 })
-                .collect(),
+                .collect::<Vec<_>>(),
             1.6,
         );
         // Pinned FeatureMerge.groupPolygonsByProximity gives 213 clusters,
@@ -5170,57 +4860,6 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn nearby_connected_skip_matches_reference_geometry_and_reduces_distance_tests() {
-        let square = |x: f64, y: f64| {
-            MultiPolygon(vec![Polygon::new(
-                LineString::from(vec![
-                    (x, y),
-                    (x + 10., y),
-                    (x + 10., y + 10.),
-                    (x, y + 10.),
-                    (x, y),
-                ]),
-                vec![],
-            )])
-        };
-        let cases = vec![
-            vec![
-                square(0., 0.),
-                square(1., 1.),
-                square(2., 2.),
-                square(3., 3.),
-            ],
-            vec![
-                square(0., 0.),
-                square(10.5, 0.),
-                square(21., 0.),
-                square(31.5, 0.),
-            ],
-            vec![
-                square(0., 0.),
-                square(1., 1.),
-                square(100., 100.),
-                square(101., 101.),
-            ],
-            vec![MultiPolygon(vec![]), square(0., 0.)],
-        ];
-        let mut reduced = false;
-        for geometries in cases {
-            let mut old_count = 0;
-            let mut new_count = 0;
-            let old = merge_nearby_impl::<false>(geometries.clone(), 1., &mut old_count);
-            let new = merge_nearby_impl::<true>(geometries, 1., &mut new_count);
-            assert_eq!(new, old);
-            assert!(new_count <= old_count);
-            reduced |= new_count < old_count;
-        }
-        assert!(
-            reduced,
-            "clique must avoid already-connected polygon distances"
-        );
-    }
-
     #[test]
     fn minimum_length_zero_and_positive_match_previous_filter() {
         let paths = vec![
@@ -6609,7 +6248,7 @@ mod tests {
         let expanded = geometries.iter().map(|g| buffer(g, 8.)).collect::<Vec<_>>();
         let unioned = unary_union(&expanded);
         let contracted = buffer(&unioned, -8.);
-        let merged = merge_nearby(geometries, 8.);
+        let merged = merge_nearby(&geometries, 8.);
         assert_eq!(merged.len(), 1);
         let (_, merged, _) = &merged[0];
         let buffered_zero = buffer(merged, 0.);
@@ -6825,7 +6464,7 @@ mod merge_replay {
     }
 
     /// Every pair of members whose boxes come within the distance gets the
-    /// same answer from `within_distance` as from geo's distance.
+    /// same answer from `Members::within` as from geo's distance.
     #[test]
     #[ignore]
     fn merge_replay_proximity_matches_geo() {
@@ -6833,6 +6472,7 @@ mod merge_replay {
         let (mut pairs, mut differ) = (0usize, 0usize);
         let (mut geo_secs, mut ours_secs) = (0., 0.);
         for (distance, geoms) in &groups {
+            let members = Members::from_polygons(geoms);
             let bounds: Vec<_> = geoms.iter().map(|g| g.bounding_rect()).collect();
             for i in 0..geoms.len() {
                 for j in i + 1..geoms.len() {
@@ -6851,7 +6491,7 @@ mod merge_replay {
                     let reference = Euclidean.distance(&geoms[i], &geoms[j]) <= *distance;
                     geo_secs += started.elapsed().as_secs_f64();
                     let started = Instant::now();
-                    let ours = within_distance(&geoms[i], &geoms[j], *distance);
+                    let ours = members.within(i, j, *distance);
                     ours_secs += started.elapsed().as_secs_f64();
                     if ours != reference {
                         differ += 1;
@@ -6862,44 +6502,17 @@ mod merge_replay {
                 }
             }
         }
-        println!(
-            "pairs {pairs}, differing {differ}, geo {geo_secs:.2}s, within_distance {ours_secs:.2}s"
-        );
+        println!("pairs {pairs}, differing {differ}, geo {geo_secs:.2}s, ours {ours_secs:.2}s");
         assert_eq!(differ, 0);
     }
 
-    thread_local! {
-        /// Makes `merge_nearby` ask geo's distance, as before `within_distance`.
-        pub(super) static GEO_PROXIMITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
     /// Times the full dissolve (proximity, buffer, union, unbuffer, snap)
-    /// over the dumped groups on one thread, with each proximity test.
+    /// over the dumped groups on one thread.
     #[test]
     #[ignore]
     fn merge_replay_timing() {
-        let Some(groups) = groups() else { return };
-        let variants: &[bool] = if std::env::var_os("OTC_BENCH_GEO").is_some() {
-            &[true, false]
-        } else {
-            &[false]
-        };
-        for &geo in variants {
-            GEO_PROXIMITY.with(|g| g.set(geo));
-            replay_dissolve(
-                &groups,
-                if geo {
-                    "geo proximity"
-                } else {
-                    "within_distance"
-                },
-            );
-        }
-        GEO_PROXIMITY.with(|g| g.set(false));
-    }
-
-    fn replay_dissolve(groups: &[(f64, Vec<MultiPolygon<f64>>)], label: &str) {
         use std::hash::{Hash, Hasher};
+        let Some(groups) = groups() else { return };
         // A digest of every merged cluster's coordinates, in order, so that two
         // builds can be compared bit for bit.
         let mut digest = std::collections::hash_map::DefaultHasher::new();
@@ -6920,7 +6533,7 @@ mod merge_replay {
             let geoms = if only_small {
                 // Clusters of at most five members, each run on its own.
                 let mut out = Vec::new();
-                for (members, ..) in merge_nearby_collect(&geoms, distance) {
+                for members in nearby_members(&geoms, distance) {
                     if (2..=5).contains(&members.len()) {
                         out.push(members.iter().map(|&i| geoms[i].clone()).collect());
                     }
@@ -6931,7 +6544,7 @@ mod merge_replay {
             };
             for geoms in geoms {
                 let started = Instant::now();
-                let clusters = merge_nearby(geoms, distance);
+                let clusters = merge_nearby(&geoms, distance);
                 let mut snapped = Vec::new();
                 for (members, merged, jts) in &clusters {
                     if members.len() > 1 && *jts {
@@ -6950,7 +6563,7 @@ mod merge_replay {
             }
         }
         println!(
-            "{label}: dissolve total {total:.2}s, digest {:016x}",
+            "dissolve total {total:.2}s, digest {:016x}",
             digest.finish()
         );
     }
@@ -6998,9 +6611,9 @@ mod merge_replay {
                 continue;
             }
             let started = Instant::now();
-            let clusters = merge_nearby_collect(geoms, *distance);
+            let clusters = nearby_members(geoms, *distance);
             proximity += started.elapsed().as_secs_f64();
-            for (members, ..) in clusters {
+            for members in clusters {
                 if members.len() == 1 {
                     singles += 1;
                     let a = geoms[members[0]]
@@ -7314,10 +6927,9 @@ mod merge_replay {
         );
     }
 
-    /// Checks the early-out bounds on every merged cluster of the dumped
-    /// groups: no polygon the full dissolve keeps may have an exterior above
-    /// either bound, and reports how many clusters each bound skips and the
-    /// single-thread time the dissolve spends on them.
+    /// Checks the early-out on every merged cluster of the dumped groups: no
+    /// polygon the full dissolve keeps may have an exterior above any of the
+    /// bounds, and no skipped cluster may keep a polygon.
     #[test]
     #[ignore]
     fn merge_replay_drop_bounds() {
@@ -7327,22 +6939,14 @@ mod merge_replay {
             .ok()
             .map_or(4., |v| v.parse().unwrap())
             * 256.;
-        let overlay_buffer = |g: &MultiPolygon<f64>, amount: f64| {
-            g.buffer_with_style(
-                BufferStyle::new(amount).line_join(LineJoin::Miter(2. * (1_f64 / 5.).asin())),
-            )
-        };
-        let (mut merged_clusters, mut fallbacks) = (0usize, 0usize);
-        let (mut before_skips, mut after_skips) = (0usize, 0usize);
-        let (mut before_secs, mut after_secs, mut total_secs) = (0., 0., 0.);
-        let (mut bound_secs, mut buffer_secs_skipped) = (0., 0.);
-        let (mut above_before, mut above_after, mut wrong) = (0usize, 0usize, 0usize);
-        let (mut worst_before, mut worst_after) = (0_f64, 0_f64);
+        let (mut merged_clusters, mut skipped, mut kept_clusters) = (0usize, 0usize, 0usize);
+        let (mut skipped_secs, mut check_secs, mut total_secs) = (0., 0., 0.);
+        let (mut wrong, mut above, mut worst) = (0usize, [0usize; 3], [0_f64; 3]);
         for (distance, geoms) in &groups {
             if *distance <= 1. {
                 continue;
             }
-            for (members, ..) in merge_nearby_collect(geoms, *distance) {
+            for members in nearby_members(geoms, *distance) {
                 if members.len() == 1 {
                     continue;
                 }
@@ -7350,79 +6954,43 @@ mod merge_replay {
                 let cluster: Vec<MultiPolygon<f64>> =
                     members.iter().map(|&i| geoms[i].clone()).collect();
                 let t0 = Instant::now();
-                let before = jts::pre_buffer_bound(&cluster, *distance);
+                let skip = jts::certainly_below(&cluster, *distance, min_area);
                 let t1 = Instant::now();
-                let after = jts::post_buffer_bound(&cluster, *distance);
-                for g in &cluster {
-                    let _ = jts::buffer(g, *distance);
-                }
-                let t2 = Instant::now();
-                let merged = match jts::buffer_union_unbuffer(&cluster, *distance, 0.) {
-                    Some(m) => m,
-                    None => {
-                        fallbacks += 1;
-                        overlay_buffer_union_unbuffer(&cluster, *distance, overlay_buffer)
-                    }
-                };
-                let envelope = merged
-                    .bounding_rect()
-                    .map_or(0., |r| r.width() * r.height());
-                let rings = if envelope < min_area {
-                    vec![]
-                } else {
-                    jts::snap_and_fix(&merged)
-                        .map(from_grid_polygons)
-                        .unwrap_or_else(|| from_polygons(merged.clone()))
-                };
-                let t3 = Instant::now();
+                let (merged, _) = merge_cluster(&cluster, *distance, 0.);
+                let rings = snapped_rings(merged, min_area);
+                let secs = t1.elapsed().as_secs_f64();
+                check_secs += (t1 - t0).as_secs_f64();
+                total_secs += secs;
                 let kept = filter_tile_polygon_areas(rings, min_area, min_area);
-                let out_max = to_polygons(&kept)
+                kept_clusters += usize::from(!kept.is_empty());
+                if skip {
+                    skipped += 1;
+                    skipped_secs += secs;
+                    wrong += usize::from(!kept.is_empty());
+                }
+                let largest = to_polygons(&kept)
                     .0
                     .iter()
                     .map(|p| Polygon::new(p.exterior().clone(), vec![]).unsigned_area())
                     .fold(0., f64::max);
-                let secs = (t3 - t2).as_secs_f64() + (t2 - t1).as_secs_f64();
-                total_secs += secs;
-                bound_secs += (t1 - t0).as_secs_f64();
-                let after = after.unwrap_or(f64::INFINITY);
-                if out_max > before + 1e-9 {
-                    above_before += 1;
-                }
-                if out_max > after + 1e-9 {
-                    above_after += 1;
-                }
-                if out_max > 0. {
-                    worst_before = worst_before.max(out_max / before);
-                    worst_after = worst_after.max(out_max / after);
-                }
-                if before <= min_area {
-                    before_skips += 1;
-                    before_secs += secs;
-                    buffer_secs_skipped += (t2 - t1).as_secs_f64();
-                    if !kept.is_empty() {
-                        wrong += 1;
-                    }
-                } else if after <= min_area {
-                    after_skips += 1;
-                    after_secs += secs - (t2 - t1).as_secs_f64();
-                    if !kept.is_empty() {
-                        wrong += 1;
+                if largest > 0. {
+                    for (k, bound) in jts::area_bounds(&cluster, *distance).iter().enumerate() {
+                        above[k] += usize::from(largest > bound + 1e-9);
+                        worst[k] = worst[k].max(largest / bound);
                     }
                 }
             }
         }
         println!(
-            "{merged_clusters} merged clusters, {fallbacks} through the overlay fallback, {total_secs:.2}s buffer to snap"
+            "{merged_clusters} merged clusters, {kept_clusters} kept, {skipped} skipped, {wrong} of them wrongly"
         );
         println!(
-            "before buffering: {before_skips} skipped, {before_secs:.2}s saved, of which buffer {buffer_secs_skipped:.2}s"
+            "buffer to snap {total_secs:.2}s, {skipped_secs:.2}s of it skipped by checks of {check_secs:.2}s"
         );
-        println!("after buffering only: {after_skips} more skipped, {after_secs:.2}s saved");
-        println!("bound before buffering costs {bound_secs:.2}s");
         println!(
-            "outputs above the bound before buffering {above_before}, after {above_after}; wrongly skipped {wrong}; worst output/bound {worst_before:.4} and {worst_after:.4}"
+            "by hull, rows along x, rows along y: outputs above the bound {above:?}, largest output/bound {worst:.4?}"
         );
-        assert_eq!((above_before, above_after, wrong), (0, 0, 0));
+        assert_eq!((wrong, above), (0, [0; 3]));
     }
 
     /// The production dissolve per layer and zoom on one thread: proximity
@@ -7459,9 +7027,7 @@ mod merge_replay {
             groups: usize,
             members: usize,
             clusters: usize,
-            kept: usize,
             proximity: f64,
-            repair: f64,
             total: f64,
         }
         let mut rows: BTreeMap<(String, u8), Row> = BTreeMap::new();
@@ -7480,15 +7046,10 @@ mod merge_replay {
                 continue;
             };
             assert_eq!(distance, g.distance);
-            let geoms: Vec<MultiPolygon<f64>> = g.geoms.iter().map(|m| to_geo(m)).collect();
             let row = rows.entry((g.layer.clone(), g.zoom)).or_default();
             row.groups += 1;
-            row.members += geoms.len();
-            let started = Instant::now();
-            let collected = merge_nearby_collect(&geoms, distance * 16.);
-            row.proximity += started.elapsed().as_secs_f64();
-            drop(collected);
-            let mut originals: Vec<Vec<TileRingGroup>> = g
+            row.members += g.geoms.len();
+            let originals: Vec<Vec<TileRingGroup>> = g
                 .geoms
                 .iter()
                 .map(|member| {
@@ -7505,46 +7066,11 @@ mod merge_replay {
                 })
                 .collect();
             let started = Instant::now();
-            DROP_BELOW.with(|d| d.set(min_area * 256.));
-            let clusters = merge_nearby(geoms, distance * 16.);
-            DROP_BELOW.with(|d| d.set(0.));
-            let mut result = Vec::new();
-            let mut cluster_ids = Vec::new();
-            for (cluster_id, (members, merged, jts)) in clusters.into_iter().enumerate() {
-                let rings = if members.len() == 1 {
-                    std::mem::take(&mut originals[members[0]])
-                } else if distance > 0. || jts {
-                    row.clusters += 1;
-                    let envelope = merged
-                        .bounding_rect()
-                        .map_or(0., |r| r.width() * r.height());
-                    if envelope < min_area * 256. {
-                        vec![]
-                    } else {
-                        super::super::jts_buffer::snap_and_fix(&merged)
-                            .map(from_grid_polygons)
-                            .unwrap_or_else(|| from_polygons(merged))
-                    }
-                } else {
-                    row.clusters += 1;
-                    from_polygons(merged)
-                };
-                let merged_cluster = members.len() > 1;
-                let filtered =
-                    filter_tile_polygon_areas(rings, min_area * 256., min_hole_area * 256.);
-                if merged_cluster && !filtered.is_empty() {
-                    row.kept += 1;
-                }
-                if distance > 0. {
-                    cluster_ids.extend(std::iter::repeat_n(cluster_id, filtered.len()));
-                }
-                result.extend(filtered);
-            }
-            let repair_started = Instant::now();
-            if distance > 0. {
-                result = repair_cross_cluster_contacts(result, &cluster_ids);
-            }
-            row.repair += repair_started.elapsed().as_secs_f64();
+            let clusters = Members::from_groups(&originals).clusters(distance * 16.);
+            row.proximity += started.elapsed().as_secs_f64();
+            row.clusters += clusters.iter().filter(|c| c.len() > 1).count();
+            let started = Instant::now();
+            let result = dissolve_members(originals, distance, min_area, min_hole_area);
             row.total += started.elapsed().as_secs_f64();
             for group in &result {
                 for ring in std::iter::once(&group.exterior).chain(&group.holes) {
@@ -7555,19 +7081,18 @@ mod merge_replay {
                 }
             }
         }
-        println!("layer zoom groups members merged_clusters kept proximity_s repair_s total_s");
-        let (mut proximity, mut repair, mut total) = (0., 0., 0.);
+        println!("layer zoom groups members merged_clusters proximity_s total_s");
+        let (mut proximity, mut total) = (0., 0.);
         for ((layer, zoom), r) in &rows {
             println!(
-                "{layer} z{zoom} {} {} {} {} {:.2} {:.2} {:.2}",
-                r.groups, r.members, r.clusters, r.kept, r.proximity, r.repair, r.total
+                "{layer} z{zoom} {} {} {} {:.2} {:.2}",
+                r.groups, r.members, r.clusters, r.proximity, r.total
             );
             proximity += r.proximity;
-            repair += r.repair;
             total += r.total;
         }
         println!(
-            "all: proximity {proximity:.2}s, repair {repair:.2}s, total {total:.2}s, digest {:016x}",
+            "all: proximity {proximity:.2}s, total {total:.2}s, digest {:016x}",
             digest.finish()
         );
         println!(
@@ -7623,7 +7148,7 @@ mod merge_replay {
                 continue;
             }
             let geoms: Vec<MultiPolygon<f64>> = g.geoms.iter().map(|m| to_geo(m)).collect();
-            for (members, ..) in merge_nearby_collect(&geoms, distance * 16.) {
+            for members in nearby_members(&geoms, distance * 16.) {
                 if members.len() == 1 {
                     continue;
                 }
@@ -7690,21 +7215,5 @@ mod merge_replay {
                 snap
             );
         }
-    }
-
-    /// The proximity clusters' members, without merging them.
-    fn merge_nearby_collect(
-        geoms: &[MultiPolygon<f64>],
-        distance: f64,
-    ) -> Vec<(Vec<usize>, MultiPolygon<f64>, bool)> {
-        COLLECT_ONLY.with(|c| c.set(true));
-        let result = merge_nearby(geoms.to_vec(), distance);
-        COLLECT_ONLY.with(|c| c.set(false));
-        result
-    }
-
-    thread_local! {
-        /// Makes `merge_nearby` return each cluster's members unmerged.
-        pub(super) static COLLECT_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 }
