@@ -109,7 +109,7 @@ fn tile_point(p: WorldPoint, x: i32, y: i32, scale_exp: u8) -> TilePoint {
         floor_i32((p.y - y as f64) * extent + 0.5),
     )
 }
-fn ring_area(r: &[WorldPoint]) -> f64 {
+pub(super) fn ring_area(r: &[WorldPoint]) -> f64 {
     let Some(origin) = r.first() else { return 0.0 };
     r.windows(2)
         .map(|p| {
@@ -1054,6 +1054,7 @@ pub(super) fn emit_records(
     sink: &mut impl FnMut(&Record, u32) -> Result<(), String>,
 ) -> Result<(), String> {
     let unit_geometry = std::cell::OnceCell::new();
+    let simplified = std::cell::OnceCell::new();
     let unit_source = std::cell::OnceCell::new();
     let all_attrs = std::cell::OnceCell::new();
     // Only consulted with a min-size source geometry, so the attribute is
@@ -1068,17 +1069,9 @@ pub(super) fn emit_records(
     // with it builds every zoom's map anew.
     let mut previous_attrs: Option<(usize, AttrMap)> = None;
     let mut attrs_version = 0u32;
-    for z in feature.min_zoom.max(minzoom)..=feature.max_zoom.min(maxzoom) {
-        let size = if z == maxzoom {
-            feature.min_size_at_max_zoom
-        } else {
-            feature.min_size
-        };
-        let tolerance = if z == maxzoom {
-            feature.tolerance_at_max_zoom
-        } else {
-            feature.tolerance
-        };
+    let zooms = feature.min_zoom.max(minzoom)..=feature.max_zoom.min(maxzoom);
+    for z in zooms.clone() {
+        let (size, tolerance) = feature.thresholds(z, maxzoom);
         let policy = GeometryPolicy {
             simplification_tolerance: tolerance * 16.0,
             min_line_length: size * 16.0,
@@ -1128,47 +1121,49 @@ pub(super) fn emit_records(
             min_hole_area_world: 0.0,
             ..policy
         };
-        let mut world = match unit {
-            // Scaled and simplified a ring at a time in reused buffers.
-            WorldGeometry::Polygon(groups) => WorldGeometry::Polygon(
-                super::simplify::scaled_polygons(groups, f64::from(1u32 << z), tolerance / 256.),
-            ),
+        let (mut world, num_points) = match unit {
+            WorldGeometry::Polygon(groups) => {
+                // One pass over the rings serves every zoom.
+                let simplified = simplified.get_or_init(|| {
+                    let zooms = zooms.clone().map(|z| {
+                        let (_, tolerance) = feature.thresholds(z, maxzoom);
+                        (f64::from(1u32 << z), tolerance / 256.)
+                    });
+                    super::simplify::SimplifiedPolygons::new(groups, zooms)
+                });
+                // The upstream group extractor filters each simplified shell,
+                // not the sum of several disconnected islands.
+                let (mut groups, num_points) = simplified.at(
+                    f64::from(1u32 << z),
+                    tolerance / 256.,
+                    (size / 256.0).powi(2),
+                );
+                orient_like_planetiler(&mut groups);
+                (WorldGeometry::Polygon(groups), num_points)
+            }
             other => {
-                let Some(world) =
+                let Some(mut world) =
                     generalize_world_geometry_with_policy(simplify_policy, scale_world(other, z))
                         .geometry
                 else {
                     continue;
                 };
-                world
+                let num_points = match &world {
+                    WorldGeometry::Point(p) => p.len(),
+                    WorldGeometry::Line(lines) => lines.iter().map(Vec::len).sum(),
+                    WorldGeometry::Polygon(_) => 0,
+                };
+                if let WorldGeometry::Line(lines) = &mut world {
+                    lines.retain(|line| {
+                        line.windows(2)
+                            .map(|p| (p[0].x - p[1].x).hypot(p[0].y - p[1].y))
+                            .sum::<f64>()
+                            >= size / 256.0
+                    });
+                }
+                (world, num_points)
             }
         };
-        let num_points = match &world {
-            WorldGeometry::Point(p) => p.len(),
-            WorldGeometry::Line(lines) => lines.iter().map(Vec::len).sum(),
-            WorldGeometry::Polygon(groups) => groups
-                .iter()
-                .map(|g| g.exterior.len() + g.holes.iter().map(Vec::len).sum::<usize>())
-                .sum(),
-        };
-        // The upstream group extractor filters each simplified shell, not the
-        // sum of several disconnected islands.
-        if let WorldGeometry::Polygon(groups) = &mut world {
-            groups.retain(|g| ring_area(&g.exterior) >= (size / 256.0).powi(2));
-            for group in groups.iter_mut() {
-                group
-                    .holes
-                    .retain(|h| ring_area(h) >= (size / 256.0).powi(2));
-            }
-            orient_like_planetiler(groups);
-        } else if let WorldGeometry::Line(lines) = &mut world {
-            lines.retain(|line| {
-                line.windows(2)
-                    .map(|p| (p[0].x - p[1].x).hypot(p[0].y - p[1].y))
-                    .sum::<f64>()
-                    >= size / 256.0
-            });
-        }
         let label_point = match &world {
             WorldGeometry::Point(points) if points.len() == 1 => Some(points[0]),
             _ => None,
@@ -3185,7 +3180,7 @@ mod tests {
         super::super::land::process(&source, &mut features);
         let feature = features
             .into_iter()
-            .find(|f| f.layer == "landcover" && f.min_zoom == 14)
+            .find(|f| f.layer == "landcover" && f.min_zoom <= 14 && f.max_zoom >= 14)
             .unwrap();
         assert!(feature.osm_outline_projection);
         let tile = TileId::from(TileCoord::new(14, 9097, 5552).unwrap()).value();
@@ -3299,7 +3294,7 @@ mod tests {
         super::super::land::process(&source, &mut features);
         let feature = features
             .into_iter()
-            .find(|f| f.layer == "landcover" && f.min_zoom == 14)
+            .find(|f| f.layer == "landcover" && f.min_zoom <= 14 && f.max_zoom >= 14)
             .unwrap();
         assert!(feature.osm_outline_projection);
         assert_eq!(feature.tolerance_at_max_zoom, 0.0625);
@@ -3407,9 +3402,9 @@ mod tests {
         super::super::land::process(&source, &mut features);
         let feature = features
             .into_iter()
-            .find(|f| f.layer == "landcover" && f.min_zoom == 10)
+            .find(|f| f.layer == "landcover" && f.min_zoom <= 10 && f.max_zoom >= 10)
             .unwrap();
-        assert_eq!(feature.tolerance, 0.25);
+        assert_eq!(feature.thresholds(10, 14), (4.0, 0.25));
         let mut records = Vec::new();
         emit_with_record_sink(
             feature,
@@ -3608,7 +3603,7 @@ mod tests {
         super::super::land::process(&source, &mut features);
         let feature = features
             .into_iter()
-            .find(|f| f.layer == "landcover" && f.min_zoom == 10)
+            .find(|f| f.layer == "landcover" && f.min_zoom <= 10 && f.max_zoom >= 10)
             .unwrap();
         let tile = TileId::from(TileCoord::new(10, 572, 349).unwrap()).value();
         let mut found = false;
