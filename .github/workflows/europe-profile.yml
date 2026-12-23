@@ -1,9 +1,10 @@
 name: Europe compile, function by function
 
-# Where a Europe compile's time goes: the three merged performance branches
-# (experiment/europe-perf-merge) under perf, by stage, thread and function.
-# Two jobs, because compiles that keep the shards on disk have met millions of
-# major page faults that most compiles that delete them have not.
+# Where a Europe compile's time goes: both rounds of performance branches merged
+# (experiment/europe-perf-merge-2) under perf, by stage, thread and function.
+# Run 51427938018 measured the first round alone (4b58a9e), deleting the shards
+# and keeping them; keeping them only added the node store's page faults, which
+# europe-perf-merge-2.yml covers, so this deletes them.
 #
 # benchmarks/europe-ab/run.sh holds the steps. Only the reports are kept.
 # Runs on a push to this branch.
@@ -20,9 +21,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Main (only checked out), and the three branches merged on it.
+  # Main (only checked out), and both rounds merged on it.
   OLD_REF: 67ef389
-  NEW_REF: 4b58a9e
+  NEW_REF: 6ea77c8
   BUILD_OLD: none
   BUILD_NEW: pgo
   # The splitter is main's for both.
@@ -51,8 +52,6 @@ jobs:
         include:
           - name: shards-deleted
             keep: false
-          - name: shards-kept
-            keep: true
     env:
       KEEP_SHARDS: ${{ matrix.keep }}
     steps:
