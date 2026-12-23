@@ -263,7 +263,7 @@ impl State {
     }
 
     fn supplement(&mut self, source: &Source, output: &mut Vec<Feature>) {
-        match source.source_layer.as_str() {
+        match &*source.source_layer {
             "lake_centerlines" => {
                 if let Some(id) = source
                     .tag("OSM_ID")
@@ -285,7 +285,7 @@ impl State {
             "ne_50m_ocean" => output.push(make_water(source, "ocean", 2, 4)),
             "ne_10m_ocean" => output.push(make_water(source, "ocean", 5, 5)),
             "ne_110m_lakes" | "ne_50m_lakes" | "ne_10m_lakes" => {
-                let (min_zoom, max_zoom) = match source.source_layer.as_str() {
+                let (min_zoom, max_zoom) = match &*source.source_layer {
                     "ne_110m_lakes" => (0, 1),
                     "ne_50m_lakes" => (2, 3),
                     _ => (4, 5),

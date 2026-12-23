@@ -836,7 +836,7 @@ fn road_name(
         }
         for key in ["network", "ref", "name", "colour"] {
             if let Some(v) = r.get(key).filter(|v| !v.is_empty()) {
-                set_str(&mut f, &format!("route_{}_{}", seen_routes.len(), key), v);
+                set_str(&mut f, format!("route_{}_{}", seen_routes.len(), key), v);
             }
         }
     }
@@ -895,7 +895,7 @@ fn edit_name(name: &str) -> String {
 }
 fn boundary(source: &Source, out: &mut Vec<Feature>, contribution: &mut Contribution) {
     if source.source_layer.starts_with("ne_") {
-        let info = match source.source_layer.as_str() {
+        let info = match &*source.source_layer {
             "ne_110m_admin_0_boundary_lines_land" => Some((2, 0, 0)),
             "ne_50m_admin_0_boundary_lines_land" => Some((2, 1, 3)),
             "ne_10m_admin_0_boundary_lines_land" if source.tag("featurecla") != "Lease limit" => {
@@ -1699,7 +1699,7 @@ mod tests {
             id: 1_392_250_432,
             osm_id: 139_225_043,
             kind: SourceKind::Way,
-            source_layer: String::new(),
+            source_layer: "".into(),
             tags: BTreeMap::new().into(),
             geometry: geo_types::LineString::from(vec![(19., 50.), (20., 50.)]).into(),
             relations: vec![relation("2", Some("POL")).into()],
@@ -1748,7 +1748,7 @@ mod tests {
                 id: 12,
                 osm_id: 1,
                 kind: SourceKind::Way,
-                source_layer: String::new(),
+                source_layer: "".into(),
                 tags: BTreeMap::new().into(),
                 geometry: geo_types::LineString::from(vec![(19., 50.), (20., 50.)]).into(),
                 relations: vec![relation(raw).into()],
@@ -1897,7 +1897,7 @@ mod tests {
             id: 11,
             osm_id: 1,
             kind: SourceKind::Way,
-            source_layer: String::new(),
+            source_layer: "".into(),
             tags: BTreeMap::from([
                 ("highway".into(), "primary".into()),
                 ("name".into(), "Main".into()),

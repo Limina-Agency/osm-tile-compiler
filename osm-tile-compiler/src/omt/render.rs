@@ -1,7 +1,7 @@
 //! Schema-neutral rendering for the OpenMapTiles profile.
 use super::{
     store::{AttrKey, AttrMap, AttrValue},
-    types::Feature,
+    types::{Feature, Name},
 };
 use crate::{
     compile_area::Region,
@@ -39,8 +39,8 @@ pub(super) struct Record {
 /// the zoom it starts at; `attrs` picks those of one zoom. Takes the
 /// feature's attributes, so their strings move rather than copy.
 fn feature_attrs(
-    attrs: std::collections::BTreeMap<String, serde_json::Value>,
-    attr_minzoom: &std::collections::BTreeMap<String, u8>,
+    attrs: std::collections::BTreeMap<Name, serde_json::Value>,
+    attr_minzoom: &std::collections::BTreeMap<Name, u8>,
 ) -> Vec<(u8, AttrKey, AttrValue)> {
     attrs
         .into_iter()
@@ -65,9 +65,12 @@ fn feature_attrs(
                 attr_minzoom.get(&k).copied().unwrap_or(0)
             };
             // A known name is shared rather than copied for every record.
-            let key = match super::record_codec::attr_key_index(&k) {
-                Some(index) => Cow::Borrowed(super::record_codec::ATTR_KEYS[index]),
-                None => Cow::Owned(k),
+            let key = match k {
+                Cow::Borrowed(_) => k,
+                Cow::Owned(_) => match super::record_codec::attr_key_index(&k) {
+                    Some(index) => Cow::Borrowed(super::record_codec::ATTR_KEYS[index]),
+                    None => k,
+                },
             };
             Some((min_zoom, key, value))
         })
@@ -171,7 +174,9 @@ fn simple_ring_valid(points: &[WorldPoint]) -> bool {
 
 /// `simple_ring_valid` of the snapped points as floats.
 fn snapped_ring_valid(points: &[TilePoint]) -> bool {
-    points.len() >= 4 && closed_shell_valid(points.iter().map(|p| (p.x as f64, p.y as f64)))
+    points.len() >= 4
+        && super::polygon_validity::grid_ring_valid(points)
+            .unwrap_or_else(|| closed_shell_valid(points.iter().map(|p| (p.x as f64, p.y as f64))))
 }
 
 /// `polygon_valid` of the polygon `Polygon::new` builds from this exterior,
@@ -1276,7 +1281,7 @@ pub(super) fn emit_records(
             id: feature.id,
             layer: match super::record_codec::layer_id(&feature.layer) {
                 Some(id) => Cow::Borrowed(super::record_codec::LAYER_NAMES[usize::from(id)]),
-                None => Cow::Owned(feature.layer.clone()),
+                None => feature.layer.clone(),
             },
             geometry: TileGeometry::Point(Vec::new()),
             attrs: attributes,
@@ -2799,7 +2804,7 @@ mod tests {
             id: 4237118102,
             osm_id: 423711810,
             kind: super::super::types::SourceKind::Way,
-            source_layer: String::new(),
+            source_layer: "".into(),
             tags: BTreeMap::new().into(),
             geometry: geometry.clone(),
             relations: vec![],
@@ -3074,7 +3079,7 @@ mod tests {
                 id,
                 osm_id: (id / 10) as i64,
                 kind: super::super::types::SourceKind::Node,
-                source_layer: String::new(),
+                source_layer: "".into(),
                 tags: BTreeMap::new().into(),
                 geometry: geometry.clone(),
                 relations: vec![],
@@ -3937,7 +3942,7 @@ mod tests {
                 id: way * 10 + 2,
                 osm_id: way as i64,
                 kind: SourceKind::Way,
-                source_layer: String::new(),
+                source_layer: "".into(),
                 tags: [("addr:housenumber", "1")].into(),
                 geometry: Geometry::Polygon(Polygon::new(LineString::from(ring), vec![])),
                 relations: vec![],

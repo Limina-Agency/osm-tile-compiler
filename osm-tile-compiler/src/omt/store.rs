@@ -298,7 +298,14 @@ pub(super) struct Seq {
 pub(super) struct MetadataSummary {
     fields: BTreeMap<AttrKey, BTreeMap<AttrKey, FieldSummary>>,
     zooms: BTreeMap<AttrKey, (u8, u8)>,
+    /// The attribute names and types, as records store them, that `fields`
+    /// has seen, with the first sequence they came with: by twice the
+    /// layer's number, plus one for ranked records.
+    known: Vec<rustc_hash::FxHashMap<Box<[u8]>, Seq>>,
 }
+/// How many sets of attribute names a `MetadataSummary` remembers for each
+/// layer. Names in many languages combine in more ways than are worth it.
+const MAX_KNOWN_FIELDS: usize = 1 << 12;
 #[derive(Default)]
 struct FieldSummary {
     default_at: Option<Seq>,
@@ -325,6 +332,29 @@ impl MetadataSummary {
             self.zooms
                 .insert(record.layer.clone(), (record.zoom, record.zoom));
         }
+    }
+
+    /// `observe`, given the record's encoded attribute names and types.
+    /// Most records have those of an earlier one, which already showed its
+    /// layer all there is to see but the zoom.
+    pub(super) fn observe_encoded(&mut self, record: &Record, seq: Seq, keys: &[u8]) {
+        if let Some(layer) = layer_id(&record.layer) {
+            let slot = usize::from(layer) * 2 + usize::from(record.rank);
+            if self.known.len() <= slot {
+                self.known.resize_with(slot + 1, Default::default);
+            }
+            let known = &mut self.known[slot];
+            let room = known.len() < MAX_KNOWN_FIELDS;
+            match known.get_mut(keys) {
+                Some(first) if *first <= seq => return self.observe_zoom(record),
+                Some(first) => *first = seq,
+                None if room => {
+                    known.insert(keys.into(), seq);
+                }
+                None => {}
+            }
+        }
+        self.observe(record, seq);
     }
 
     pub(super) fn observe(&mut self, record: &Record, seq: Seq) {

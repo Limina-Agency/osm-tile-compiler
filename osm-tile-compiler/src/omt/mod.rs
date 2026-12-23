@@ -1332,14 +1332,23 @@ fn read_data_layer(
             id: feature.id,
             osm_id: feature.id as i64,
             kind: types::SourceKind::Supplement,
-            source_layer: layer.into(),
+            source_layer: layer.to_string().into(),
             tags: Default::default(),
             geometry: geo_types::Geometry::Point(geo_types::Point::new(0.0, 0.0)),
             relations: Vec::new(),
         };
-        let mut tile_feature =
-            types::Feature::new(&source, layer, feature.geometry, min_zoom, max_zoom);
-        tile_feature.attrs = data.tile_attributes(feature.properties);
+        let mut tile_feature = types::Feature::new(
+            &source,
+            layer.to_string(),
+            feature.geometry,
+            min_zoom,
+            max_zoom,
+        );
+        tile_feature.attrs = data
+            .tile_attributes(feature.properties)
+            .into_iter()
+            .map(|(key, value)| (key.into(), value))
+            .collect();
         batch.push(tile_feature);
         if batch.len() >= DATA_BATCH {
             push(&mut batch)?;

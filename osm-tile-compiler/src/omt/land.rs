@@ -145,7 +145,7 @@ pub fn process(source: &Source, out: &mut Vec<Feature>) {
     if !source.is_polygon() {
         return;
     }
-    match source.source_layer.as_str() {
+    match &*source.source_layer {
         "ne_50m_urban_areas" => {
             let min = if parse_number(source.tag("scalerank")).is_some_and(|v| v <= 2.0) {
                 4
@@ -393,7 +393,7 @@ mod tests {
             id: 11,
             osm_id: 1,
             kind: super::super::types::SourceKind::Way,
-            source_layer: String::new(),
+            source_layer: "".into(),
             tags: std::collections::BTreeMap::from([
                 ("building".into(), "yes".into()),
                 ("building:levels".into(), "3".into()),
@@ -436,7 +436,7 @@ mod tests {
             id: 12,
             osm_id: 1,
             kind: super::super::types::SourceKind::Way,
-            source_layer: String::new(),
+            source_layer: "".into(),
             tags: std::collections::BTreeMap::from([("natural".into(), "wood".into())]).into(),
             geometry: geo_types::Geometry::Polygon(geo_types::Polygon::new(
                 geo_types::LineString::from(vec![(0., 0.), (1., 0.), (1., 1.), (0., 0.)]),
@@ -486,7 +486,7 @@ mod tests {
                 id: 11,
                 osm_id: 1,
                 kind: super::super::types::SourceKind::Way,
-                source_layer: String::new(),
+                source_layer: "".into(),
                 tags: tags.into(),
                 geometry: geo_types::Geometry::Polygon(geo_types::Polygon::new(
                     geo_types::LineString::from(vec![

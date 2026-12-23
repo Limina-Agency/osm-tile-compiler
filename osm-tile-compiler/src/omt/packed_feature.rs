@@ -149,7 +149,7 @@ fn pack(feature: &Feature, out: &mut Vec<u8>) -> Option<()> {
 
 fn unpack(from: &mut Reader) -> Result<Feature, String> {
     let id = from.varint()?;
-    let layer = from.str()?.to_string();
+    let layer = from.str()?.to_string().into();
     let flags = from.u8()?;
     let world_point = match flags & 4 {
         0 => None,
@@ -171,10 +171,10 @@ fn unpack(from: &mut Reader) -> Result<Feature, String> {
         .map(|_| Ok((from.u8()?, from.varint()? as usize)))
         .collect::<Result<_, String>>()?;
     let attrs = (0..from.varint()?)
-        .map(|_| Ok((from.str()?.to_string(), value_from(from)?)))
+        .map(|_| Ok((from.str()?.to_string().into(), value_from(from)?)))
         .collect::<Result<BTreeMap<_, _>, String>>()?;
     let attr_minzoom = (0..from.varint()?)
-        .map(|_| Ok((from.str()?.to_string(), from.u8()?)))
+        .map(|_| Ok((from.str()?.to_string().into(), from.u8()?)))
         .collect::<Result<BTreeMap<_, _>, String>>()?;
     let geometry = match from.u8()? {
         POINT => Geometry::Point(Point(
@@ -351,9 +351,9 @@ mod tests {
                 ("no", json!(false)),
                 ("null", json!(null)),
             ]
-            .map(|(key, value)| (key.to_string(), value))
+            .map(|(key, value)| (key.into(), value))
             .into(),
-            attr_minzoom: [("name".to_string(), 12)].into(),
+            attr_minzoom: [("name".into(), 12)].into(),
             min_zoom: 6,
             max_zoom: 16,
             buffer_pixels: 256.0,

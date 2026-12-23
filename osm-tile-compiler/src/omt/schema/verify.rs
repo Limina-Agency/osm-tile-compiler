@@ -281,7 +281,7 @@ impl Schema {
             id: 10,
             osm_id: 1,
             kind,
-            source_layer: source_layer.into(),
+            source_layer: source_layer.to_string().into(),
             tags: example.tags.iter().cloned().collect(),
             geometry: example.geometry.clone(),
             relations: vec![],
@@ -321,17 +321,18 @@ fn geometry_type(feature: &Feature) -> &'static str {
 }
 
 /// The feature's attributes at `zoom`.
-fn attrs_at(feature: &Feature, zoom: u8) -> Vec<(&String, &serde_json::Value)> {
+fn attrs_at(feature: &Feature, zoom: u8) -> Vec<(&str, &serde_json::Value)> {
     feature
         .attrs
         .iter()
         .filter(|(k, _)| feature.attr_minzoom.get(*k).is_none_or(|z| zoom >= *z))
+        .map(|(k, v)| (&**k, v))
         .collect()
 }
 
 fn proximity(expected: &ExpectedFeature, feature: &Feature) -> usize {
     let mut score = 0;
-    if expected.layer.as_deref() == Some(feature.layer.as_str()) {
+    if expected.layer.as_deref() == Some(&*feature.layer) {
         score += 2;
     }
     if expected.geometry.as_deref() == Some(geometry_type(feature)) {
@@ -375,7 +376,7 @@ fn compare(prefix: &str, expected: &ExpectedFeature, feature: &Feature, issues: 
             ));
         }
     };
-    check("layer", expected.layer.clone(), feature.layer.clone());
+    check("layer", expected.layer.clone(), feature.layer.to_string());
     check(
         "minzoom",
         expected.min_zoom.map(|z| z.to_string()),
@@ -402,7 +403,7 @@ fn compare(prefix: &str, expected: &ExpectedFeature, feature: &Feature, issues: 
         geometry_type(feature).to_string(),
     );
     let attrs = attrs_at(feature, expected.at_zoom);
-    let mut extra = attrs.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>();
+    let mut extra = attrs.iter().map(|(k, _)| *k).collect::<Vec<_>>();
     for (key, value) in &expected.tags {
         extra.retain(|k| *k != key);
         let actual = attrs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);

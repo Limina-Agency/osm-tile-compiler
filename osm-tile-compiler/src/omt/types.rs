@@ -328,6 +328,10 @@ impl<'a> IntoIterator for &'a Tags {
         self.iter()
     }
 }
+/// The name of a layer or an attribute: almost always one the profile spells
+/// out, which is then shared rather than copied for every feature.
+pub type Name = Cow<'static, str>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceKind {
     Node,
@@ -340,7 +344,7 @@ pub struct Source {
     pub id: u64,
     pub osm_id: i64,
     pub kind: SourceKind,
-    pub source_layer: String,
+    pub source_layer: Name,
     pub tags: Tags,
     pub geometry: Geometry<f64>,
     pub relations: Vec<Tags>,
@@ -410,7 +414,7 @@ pub fn tag_bool(value: &str) -> bool {
 }
 
 /// Sets the string attribute `key` to `value` unless `value` is empty.
-pub fn set_str(f: &mut Feature, key: &str, value: &str) {
+pub fn set_str(f: &mut Feature, key: impl Into<Name>, value: &str) {
     if !value.is_empty() {
         f.attrs.insert(key.into(), serde_json::json!(value));
     }
@@ -432,15 +436,15 @@ pub struct ZoomBand {
 #[derive(Debug, Clone)]
 pub struct Feature {
     pub id: u64,
-    pub layer: String,
+    pub layer: Name,
     pub geometry: Geometry<f64>,
     /// Original OSM outline coordinates require reference node-store quantization.
     pub osm_outline_projection: bool,
     /// A generated OSM label is already in normalized world coordinates.
     /// Keep it there through rendering so half-grid ties survive projection.
     pub world_point: Option<Coord<f64>>,
-    pub attrs: BTreeMap<String, Value>,
-    pub attr_minzoom: BTreeMap<String, u8>,
+    pub attrs: BTreeMap<Name, Value>,
+    pub attr_minzoom: BTreeMap<Name, u8>,
     pub min_zoom: u8,
     pub max_zoom: u8,
     /// Screen pixels on a 256-pixel tile, not MVT extent units.
@@ -507,7 +511,7 @@ impl Feature {
 
     pub fn new_world_point(
         source: &Source,
-        layer: &str,
+        layer: impl Into<Name>,
         world: Coord<f64>,
         min_zoom: u8,
         max_zoom: u8,
@@ -522,7 +526,7 @@ impl Feature {
     /// Do not use for generated label points or supplemental lake centerlines.
     pub fn new_original_geometry(
         source: &Source,
-        layer: &str,
+        layer: impl Into<Name>,
         geometry: Geometry<f64>,
         min_zoom: u8,
         max_zoom: u8,
@@ -542,7 +546,7 @@ impl Feature {
 
     pub fn new(
         source: &Source,
-        layer: &str,
+        layer: impl Into<Name>,
         geometry: Geometry<f64>,
         min_zoom: u8,
         max_zoom: u8,

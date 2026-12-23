@@ -323,7 +323,7 @@ fn boolean(value: &str) -> Option<bool> {
     }
 }
 
-fn flag(f: &mut Feature, key: &str, value: &str) {
+fn flag(f: &mut Feature, key: &'static str, value: &str) {
     if let Some(value) = boolean(value) {
         f.attrs.insert(key.into(), json!(i64::from(value)));
     }

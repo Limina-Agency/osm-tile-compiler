@@ -521,6 +521,11 @@ impl<P: Profile> Worker<'_, P> {
                 index = index
                     .checked_add(1)
                     .ok_or("Feature emitted too many records")?;
+                if attrs_version != Some(version) {
+                    attrs.clear();
+                    super::record_codec::encode_split_attrs(&record.attrs, attrs);
+                    attrs_version = Some(version);
+                }
                 // A line that collapsed on the tile grid only takes part in
                 // merging; it is never written, so the layer summary skips it.
                 if observed_zoom != Some(record.zoom)
@@ -529,15 +534,10 @@ impl<P: Profile> Worker<'_, P> {
                     if observed_version == Some(version) {
                         self.metadata.observe_zoom(record);
                     } else {
-                        self.metadata.observe(record, seq);
+                        self.metadata.observe_encoded(record, seq, &attrs.keys);
                         observed_version = Some(version);
                     }
                     observed_zoom = Some(record.zoom);
-                }
-                if attrs_version != Some(version) {
-                    attrs.clear();
-                    super::record_codec::encode_split_attrs(&record.attrs, attrs);
-                    attrs_version = Some(version);
                 }
                 self.sorter.add_record(record, seq, attrs)
             },
@@ -573,7 +573,7 @@ fn export(
         .attrs
         .iter()
         .filter(|(key, _)| !key.starts_with("__"))
-        .filter_map(|(key, value)| Some((key.as_str(), crate::features::property(value)?)))
+        .filter_map(|(key, value)| Some((&**key, crate::features::property(value)?)))
         .collect::<Vec<_>>();
     for (min_zoom, max_zoom) in ranges {
         spill.add(
@@ -684,7 +684,7 @@ mod tests {
             geometry: geometry.clone(),
             relations: vec![],
         };
-        let mut feature = Feature::new(&source, layer, geometry.clone(), 2, 4);
+        let mut feature = Feature::new(&source, layer.to_string(), geometry.clone(), 2, 4);
         feature
             .attrs
             .insert("ordinal".into(), serde_json::json!(ordinal));
