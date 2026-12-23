@@ -228,7 +228,8 @@ fn clip_valid_groups(
 /// write. `None` when neither applies, for the caller's own fallbacks.
 /// Coordinates are MVT units.
 fn snap_tile_slice(float_groups: Vec<WorldRingGroup>) -> Option<Option<TileGeometry>> {
-    if let Some(snapped) = pointwise_snap(&float_groups) {
+    let rounded = pointwise_snap(&float_groups);
+    if let Rounded::Valid(snapped) = rounded {
         return Some(Some(snapped));
     }
     let line = |r: &[WorldPoint]| {
@@ -247,16 +248,30 @@ fn snap_tile_slice(float_groups: Vec<WorldRingGroup>) -> Option<Option<TileGeome
     );
     #[cfg(feature = "benchmark-profiling")]
     super::store::snap_dump::record("groups", &input);
-    if let Some(fixed) = super::jts_buffer::snap_and_fix(&input) {
+    let fixed = match rounded {
+        // `snap_and_fix` would start by checking the same rings again.
+        Rounded::Invalid => super::jts_buffer::fix_and_reduce(&input),
+        _ => super::jts_buffer::snap_and_fix(&input),
+    };
+    if let Some(fixed) = fixed {
         let groups = super::store::from_grid_polygons(fixed);
         return Some((!groups.is_empty()).then_some(TileGeometry::Polygon(groups)));
     }
     node_valid_float_groups(float_groups).map(Some)
 }
 
-/// The pointwise-rounded groups, when every ring survives and the whole set
-/// stays valid.
-fn pointwise_snap(float_groups: &[WorldRingGroup]) -> Option<TileGeometry> {
+/// What `pointwise_snap` makes of a slice.
+enum Rounded {
+    /// Every ring survives and the whole set is valid.
+    Valid(TileGeometry),
+    /// Every ring survives, but the set is not valid.
+    Invalid,
+    /// A ring has no area left.
+    Collapsed,
+}
+
+/// Rounds the groups point by point onto the MVT grid.
+fn pointwise_snap(float_groups: &[WorldRingGroup]) -> Rounded {
     let snap_mvt_ring = |ring: &[WorldPoint], outer| {
         let rounded = ring
             .iter()
@@ -297,10 +312,11 @@ fn pointwise_snap(float_groups: &[WorldRingGroup]) -> Option<TileGeometry> {
                 .collect(),
         );
         if super::polygon_validity::is_valid(&geometry) {
-            return Some(TileGeometry::Polygon(snapped));
+            return Rounded::Valid(TileGeometry::Polygon(snapped));
         }
+        return Rounded::Invalid;
     }
-    None
+    Rounded::Collapsed
 }
 
 /// Pinned pointwise-valid shortcut followed by topology-preserving grid
@@ -308,7 +324,10 @@ fn pointwise_snap(float_groups: &[WorldRingGroup]) -> Option<TileGeometry> {
 /// check that reduction. All input coordinates are in MVT units.
 #[cfg(test)]
 pub(super) fn snap_float_polygon_groups(float_groups: Vec<WorldRingGroup>) -> Option<TileGeometry> {
-    pointwise_snap(&float_groups).or_else(|| node_valid_float_groups(float_groups))
+    match pointwise_snap(&float_groups) {
+        Rounded::Valid(snapped) => Some(snapped),
+        _ => node_valid_float_groups(float_groups),
+    }
 }
 
 // Match the pinned TiledGeometry X-stripe then Y-stripe clipping. Unlike a

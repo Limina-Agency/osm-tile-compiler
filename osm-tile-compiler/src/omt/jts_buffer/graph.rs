@@ -9,6 +9,9 @@ use geo_types::{Coord, LineString, MultiPolygon, Polygon};
 use super::noding::{Noded, key};
 use super::{Envelope, Point, orientation, signed_area};
 
+/// The directed edges out of a node, mostly two or four.
+type Star = smallvec::SmallVec<[usize; 4]>;
+
 /// Which JTS polygon builder input order a result follows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -155,7 +158,7 @@ pub(super) fn build(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> 
     let mut nodes = HashMap::<(u64, u64), usize>::default();
     nodes.reserve(edges.len() * 2);
     let mut node_points = Vec::<Point>::new();
-    let mut star = Vec::<Vec<usize>>::new();
+    let mut star = Vec::<Star>::new();
     let mut node_index = Vec::with_capacity(edges.len() * 2);
     for d in 0..edges.len() * 2 {
         let k = start_of(d);
@@ -166,7 +169,7 @@ pub(super) fn build(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> 
             } else {
                 points[points.len() - 1]
             });
-            star.push(Vec::new());
+            star.push(Star::new());
             star.len() - 1
         });
         node_index.push(n);
@@ -761,7 +764,7 @@ fn depth_segment_cmp(a: [Point; 2], b: [Point; 2]) -> std::cmp::Ordering {
 fn rightmost_edge(
     list: &[usize],
     edges: &[(Vec<Point>, i64)],
-    star: &[Vec<usize>],
+    star: &[Star],
     node_of: &impl Fn(usize) -> usize,
     second_of: &impl Fn(usize) -> Point,
 ) -> Option<usize> {
@@ -846,7 +849,7 @@ fn edges_start(edges: &[(Vec<Point>, i64)], d: usize) -> Point {
 fn propagate_depths(
     start: usize,
     outside: i64,
-    star: &[Vec<usize>],
+    star: &[Star],
     node_of: &impl Fn(usize) -> usize,
     edge_delta: &impl Fn(usize) -> i64,
     depths: &mut [(Option<i64>, Option<i64>)],

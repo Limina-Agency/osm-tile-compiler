@@ -525,12 +525,13 @@ fn jts_valid(polygons: &MultiPolygon<f64>) -> bool {
             orientation(a, b, c) == Orientation::Collinear && u[0] * v[0] + u[1] * v[1] > 0.0
         })
     };
-    super::polygon_validity::is_valid(polygons)
-        && !polygons
-            .0
-            .iter()
-            .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
-            .any(doubles_back)
+    // Cheaper than the sweeps, and true of most slices that need a repair.
+    !polygons
+        .0
+        .iter()
+        .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
+        .any(doubles_back)
+        && super::polygon_validity::is_valid(polygons)
 }
 
 fn point(c: &Coord<f64>) -> Point {
