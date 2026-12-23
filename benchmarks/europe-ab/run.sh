@@ -2,16 +2,13 @@
 # The steps of the Europe split comparison
 # (.github/workflows/europe-split-index-consume.yml):
 #
-#   run.sh build | download | split | time
-#
-# split compares the versions; time only runs the branch with both options.
+#   run.sh build | download | split
 #
 # Every version runs on the same machine and the same input, one after the
 # other, each starting with an empty page cache. measure.py records every run.
 #
 # Environment:
-#   SRC      directory holding the checkouts ingest-before27, ingest-main and
-#            ingest-branch
+#   SRC      directory holding the checkouts ingest-before and ingest-after
 #   DATA     work directory, on the volume whose space is measured
 #   LOGS     where the measurements go
 #   URL      the extract; URL.md5 holds its checksum
@@ -41,13 +38,14 @@ report() { # TITLE NAME...
   python3 "$here/report.py" "$title" "${files[@]}" | tee -a "$LOGS/report.md" "${GITHUB_STEP_SUMMARY:-/dev/null}"
 }
 
+# Each as its Europe workflow would build it.
 build() {
-  local version
-  for version in before27 main branch; do
-    (cd "$SRC/ingest-$version" && cargo build --release --locked --example split_shards --example index_pbf)
-    cp "$SRC/ingest-$version/target/release/examples/split_shards" "$bin/split-$version"
-  done
-  cp "$SRC/ingest-main/target/release/examples/index_pbf" "$bin/"
+  (cd "$SRC/ingest-before" && cargo build --release --locked --example split_shards --example index_pbf)
+  (cd "$SRC/ingest-after" && cargo build --profile dist --locked --example split_shards --example index_pbf)
+  cp "$SRC/ingest-before/target/release/examples/split_shards" "$bin/split-before"
+  cp "$SRC/ingest-before/target/release/examples/index_pbf" "$bin/index-before"
+  cp "$SRC/ingest-after/target/dist/examples/split_shards" "$bin/split-after"
+  cp "$SRC/ingest-after/target/dist/examples/index_pbf" "$bin/index_pbf"
 }
 
 # index_pbf writes the extract and its index as the bytes arrive. A pipe
@@ -71,44 +69,31 @@ download() {
   ls -l "$DATA" | tee "$LOGS/extract.txt"
 }
 
-split_and_hash() { # NAME VERSION [OPTIONS...]
-  local name=$1 version=$2
-  shift 2
+split_and_hash() { # NAME VERSION INDEX [OPTIONS...]
+  local name=$1 version=$2 index=$3
+  shift 3
   rm -rf "$DATA/shards"
   mkdir -p "$DATA/shards"
-  measure "$name" "$bin/split-$version" "$pbf" "$DATA/shards" --balanced "$SHARDS" --zlib 1 --index "$pbf.idx" "$@"
+  measure "$name" "$bin/split-$version" "$pbf" "$DATA/shards" --balanced "$SHARDS" --zlib 1 --index "$index" "$@"
   (cd "$DATA/shards" && find . -name '*.osm.pbf' -print0 | xargs -0 -P 4 -n 1 sha256sum | sort -k 2) > "$LOGS/$name.sha256"
 }
 
 split() {
-  local name runs=(before27 main branch branch-consume)
-  split_and_hash before27 before27
-  mv "$DATA/shards/shard-21.osm.pbf" "$DATA/before27-21.osm.pbf"
-  split_and_hash main main
-  mv "$DATA/shards/shard-21.osm.pbf" "$DATA/main-21.osm.pbf"
-  # What pull request 27 changed in shard-21, object by object.
-  ls -l "$DATA"/*-21.osm.pbf | tee "$LOGS/shard-21.txt"
-  osmium diff --suppress-common --output-format opl --output "$LOGS/shard-21-diff.opl" \
-    "$DATA/before27-21.osm.pbf" "$DATA/main-21.osm.pbf" || true
-  cut -c1-2 "$LOGS/shard-21-diff.opl" | sort | uniq -c | tee -a "$LOGS/shard-21.txt"
-  rm "$DATA"/*-21.osm.pbf
-  split_and_hash branch branch
-  split_and_hash branch-consume branch --consume-input
+  local name runs=(before after after-consume)
+  # The older splitter reads only an index without node cells.
+  "$bin/index-before" "$pbf" --index "$pbf.old.idx" --stride 8
+  split_and_hash before before "$pbf.old.idx"
+  split_and_hash after after "$pbf.idx"
+  split_and_hash after-consume after "$pbf.idx" --consume-input
   report "Split" "${runs[@]}"
-  for name in before27 branch branch-consume; do
-    echo "$name: $(diff "$LOGS/main.sha256" "$LOGS/$name.sha256" | grep -c '^>' || true) of $(wc -l < "$LOGS/$name.sha256") files differ from main"
+  for name in after after-consume; do
+    echo "$name: $(diff "$LOGS/before.sha256" "$LOGS/$name.sha256" | grep -c '^>' || true) of $(wc -l < "$LOGS/$name.sha256") files differ from before"
   done | tee "$LOGS/split-identity.txt" | tee -a "$LOGS/report.md" "${GITHUB_STEP_SUMMARY:-/dev/null}"
-}
-
-time_split() {
-  split_and_hash branch-consume branch --consume-input
-  report "Split" branch-consume
 }
 
 case "${1:-}" in
   build) build ;;
   download) download ;;
   split) split ;;
-  time) time_split ;;
-  *) sed -n '2,20p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,17p' "$0" >&2; exit 2 ;;
 esac

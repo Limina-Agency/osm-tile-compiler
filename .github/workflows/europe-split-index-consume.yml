@@ -1,18 +1,14 @@
-name: Europe split, index with consume-input
+name: Europe split
 
-# Measures osm-pbf-ingest's perf/split-index-consume-input against its main on
-# Geofabrik's Europe extract, one after the other on the same runner, the
-# extract indexed while it downloads:
+# Measures osm-pbf-ingest's perf/split-less-io against the branch under it,
+# perf/split-index-consume-input, on Geofabrik's Europe extract, one after the
+# other on the same runner, the extract indexed while it downloads:
 #
-# - before27: main before pull request 27 (nested relations), whose shard-21
-#   is compared with main's object by object;
-# - main and branch with --index;
-# - branch with --index and --consume-input, last, as it destroys the input.
+# - before: with --index;
+# - after: with --index, then with --index and --consume-input, last, as it
+#   destroys the input.
 #
-# That comparison was run 51385273723. Absolute times differ from one runner's
-# processor to the next, so this now times only the last of them, the branch
-# with both options, on three runners.
-#
+# Two runners, as the processor differs from one to the next.
 # benchmarks/europe-ab/run.sh holds the steps. Only the reports are kept.
 # Runs on a push to this branch.
 
@@ -28,9 +24,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BEFORE27_REF: 1b1303a
-  MAIN_REF: 98c5c01
-  BRANCH_REF: perf/split-index-consume-input
+  BEFORE_REF: 250625c
+  AFTER_REF: perf/split-less-io
   # GWDG's mirror of download.geofabrik.de, which refuses or slows runners.
   URL: https://ftp5.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de/europe-latest.osm.pbf
   SHARDS: "64"
@@ -47,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [1, 2, 3]
+        runner: [1, 2]
     steps:
       - name: Free disk space
         run: |
@@ -63,15 +58,14 @@ jobs:
           path: tools
       - name: Check out the splitters
         run: |
-          git clone -q https://github.com/Limina-Agency/osm-pbf-ingest.git ingest-main
-          git -C ingest-main worktree add -q --detach ../ingest-before27 "$BEFORE27_REF"
-          git -C ingest-main worktree add -q --detach ../ingest-branch "origin/$BRANCH_REF"
-          git -C ingest-main checkout -q --detach "$MAIN_REF"
+          git clone -q https://github.com/Limina-Agency/osm-pbf-ingest.git ingest-before
+          git -C ingest-before worktree add -q --detach ../ingest-after "origin/$AFTER_REF"
+          git -C ingest-before checkout -q --detach "$BEFORE_REF"
           mkdir -p "$LOGS"
-          for dir in ingest-before27 ingest-main ingest-branch tools; do
+          for dir in ingest-before ingest-after tools; do
             echo "$dir $(git -C "$dir" rev-parse HEAD)"
           done | tee "$LOGS/revisions.txt"
-          (cd ingest-main && rustup toolchain install)
+          (cd ingest-before && rustup toolchain install)
           sudo apt-get update -q > /dev/null
           sudo apt-get install -y -q osmium-tool time > /dev/null
           { lscpu; uname -r; free -m; } | tee "$LOGS/machine.txt"
@@ -108,8 +102,8 @@ jobs:
         run: tools/benchmarks/europe-ab/run.sh build
       - name: Download and index the extract
         run: tools/benchmarks/europe-ab/run.sh download
-      - name: Split with both options
-        run: tools/benchmarks/europe-ab/run.sh time
+      - name: Split with each version
+        run: tools/benchmarks/europe-ab/run.sh split
 
       - name: Keep the reports
         if: always()
