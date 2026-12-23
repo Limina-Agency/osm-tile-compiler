@@ -880,7 +880,14 @@ pub(super) fn decode_payload(
     id: u64,
 ) -> Result<Record, String> {
     let mut reader = Reader::new(bytes);
-    let record = read_record(&mut JoinedSource(&mut reader), tile_id, layer, sort_key, id)?;
+    let record = read_record(
+        &mut JoinedSource(&mut reader),
+        tile_id,
+        layer,
+        sort_key,
+        id,
+        None,
+    )?;
     if !reader.is_empty() {
         return Err("Trailing bytes in OMT record".into());
     }
@@ -897,13 +904,26 @@ pub(super) fn decode_split(
     layer: AttrKey,
     sort_key: i64,
     id: u64,
+    attrs: Option<AttrMap>,
 ) -> Result<Record, String> {
     let mut readers = parts.map(Reader::new);
-    let record = read_record(&mut readers, tile_id, layer, sort_key, id)?;
+    if attrs.is_some() {
+        // Read before, from equal bytes.
+        readers[ATTR_KEYS_STREAM] = Reader::new(&[]);
+        readers[ATTR_VALUES] = Reader::new(&[]);
+    }
+    let record = read_record(&mut readers, tile_id, layer, sort_key, id, attrs)?;
     if !readers.iter().all(Reader::is_empty) {
         return Err("Trailing bytes in OMT record".into());
     }
     Ok(record)
+}
+
+/// Whether two payloads' attributes are the same bytes.
+pub(super) fn same_attrs(a: &[&[u8]; PAYLOAD_STREAMS], b: &[&[u8]; PAYLOAD_STREAMS]) -> bool {
+    [ATTR_KEYS_STREAM, ATTR_VALUES]
+        .iter()
+        .all(|&stream| a[stream] == b[stream])
 }
 
 fn read_record<'a, S: Source<'a>>(
@@ -912,6 +932,7 @@ fn read_record<'a, S: Source<'a>>(
     layer: AttrKey,
     sort_key: i64,
     id: u64,
+    attrs: Option<AttrMap>,
 ) -> Result<Record, String> {
     let reader = source.part(META);
     let zoom = reader.u8()?;
@@ -936,7 +957,10 @@ fn read_record<'a, S: Source<'a>>(
     };
     let grid_limit = usize::try_from(reader.varint()?).map_err(|e| e.to_string())?;
     let geometry = read_geometry(source)?;
-    let attrs = read_attrs(source)?;
+    let attrs = match attrs {
+        Some(attrs) => attrs,
+        None => read_attrs(source)?,
+    };
     Ok(Record {
         tile_id,
         zoom,
@@ -978,9 +1002,8 @@ fn read_path<'a, S: Source<'a>>(
     } else {
         (source.part(COUNTS).length()?, false)
     };
-    let coords = source.part(COORDS);
     let mut points = Vec::with_capacity(stored + usize::from(closed));
-    coords.points(stored, previous, &mut points)?;
+    source.part(COORDS).points(stored, previous, &mut points)?;
     if closed {
         let first = points[0];
         points.push(first);
@@ -1051,7 +1074,7 @@ fn read_attrs<'a, S: Source<'a>>(source: &mut S) -> Result<AttrMap, String> {
         let tag = keys.u8()?;
         let values = source.part(ATTR_VALUES);
         let value = match tag {
-            VALUE_STRING => AttrValue::String(values.str()?.to_owned()),
+            VALUE_STRING => AttrValue::String(values.str()?.into()),
             VALUE_REPEAT => {
                 let back = usize::from(values.u8()?);
                 let repeated = attrs
@@ -1675,7 +1698,7 @@ pub(super) mod tests {
         }
         fn value(&mut self) -> AttrValue {
             match self.below(5) {
-                0 => AttrValue::String(self.word()),
+                0 => AttrValue::String(self.word().into()),
                 1 => AttrValue::Int([i64::MIN, -1, 0, 7, i64::MAX][self.below(5) as usize]),
                 2 => AttrValue::UInt([0, 127, 128, u64::MAX][self.below(4) as usize]),
                 3 => AttrValue::Double(self.double()),
@@ -1895,6 +1918,7 @@ pub(super) mod tests {
                 record.layer.clone(),
                 record.sort_key,
                 record.id,
+                None,
             )
             .unwrap();
             assert_same(record, &decoded);
@@ -1904,7 +1928,7 @@ pub(super) mod tests {
             // A part cut short or overlong is refused.
             for stream in 0..PAYLOAD_STREAMS {
                 let decode =
-                    |parts| decode_split(parts, record.tile_id, record.layer.clone(), 0, 0);
+                    |parts| decode_split(parts, record.tile_id, record.layer.clone(), 0, 0, None);
                 let mut long = parts.map(<[u8]>::to_vec);
                 long[stream].push(0);
                 assert!(decode(long.each_ref().map(Vec::as_slice)).is_err());
@@ -1970,7 +1994,7 @@ pub(super) mod tests {
         record.attrs.insert("".into(), AttrValue::Bool(true));
         record
             .attrs
-            .insert("name".into(), AttrValue::String(String::new()));
+            .insert("name".into(), AttrValue::String("".into()));
         roundtrip(&record);
     }
 
@@ -2009,7 +2033,7 @@ pub(super) mod tests {
             .map(|i| {
                 (
                     format!("k{i:02}").into(),
-                    AttrValue::String(format!("value {}", i % 10)),
+                    AttrValue::String(format!("value {}", i % 10).into()),
                 )
             })
             .collect();
