@@ -1,6 +1,7 @@
 //! Profile data model: the source features a profile reads and the features it makes.
 use geo_types::{Coord, Geometry, MultiLineString};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// An element's tags by key, as a map of strings would hold them: each key
@@ -418,6 +419,16 @@ pub fn set_str(f: &mut Feature, key: &str, value: &str) {
 /// The equator's length in Web Mercator meters, 2π × 6 378 137.
 pub const EARTH_CIRCUMFERENCE: f64 = 40_075_016.685_578_49;
 
+/// The thresholds of a feature from the band before it up to `max_zoom`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoomBand {
+    pub max_zoom: u8,
+    pub min_size: f64,
+    pub min_size_at_max_zoom: f64,
+    pub tolerance: f64,
+    pub tolerance_at_max_zoom: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Feature {
     pub id: u64,
@@ -439,6 +450,11 @@ pub struct Feature {
     pub min_size_source_geometry: Option<Geometry<f64>>,
     pub tolerance: f64,
     pub tolerance_at_max_zoom: f64,
+    /// Sizes and tolerances that change with zoom, each up to its `max_zoom`,
+    /// in place of the four above; empty where those hold at every zoom. A
+    /// feature with bands stands for one feature per band that is otherwise
+    /// the same, but its geometry is prepared once.
+    pub zoom_bands: Cow<'static, [ZoomBand]>,
     pub sort_key: i64,
     pub grid_size: f64,
     pub grid_limit: usize,
@@ -447,6 +463,48 @@ pub struct Feature {
     pub rank: bool,
 }
 impl Feature {
+    /// The minimum size and the tolerance at zoom `z` of an archive that ends
+    /// at `top`.
+    pub fn thresholds(&self, z: u8, top: u8) -> (f64, f64) {
+        let (size, size_at_top, tolerance, tolerance_at_top) = self
+            .zoom_bands
+            .iter()
+            .find(|band| z <= band.max_zoom)
+            .map_or(
+                (
+                    self.min_size,
+                    self.min_size_at_max_zoom,
+                    self.tolerance,
+                    self.tolerance_at_max_zoom,
+                ),
+                |b| {
+                    (
+                        b.min_size,
+                        b.min_size_at_max_zoom,
+                        b.tolerance,
+                        b.tolerance_at_max_zoom,
+                    )
+                },
+            );
+        if z == top {
+            (size_at_top, tolerance_at_top)
+        } else {
+            (size, tolerance)
+        }
+    }
+
+    /// The zooms of each feature this one stands for: its bands', or its own.
+    pub fn zoom_ranges(&self) -> impl Iterator<Item = (u8, u8)> + '_ {
+        let mut from = self.min_zoom;
+        let bands = self.zoom_bands.iter().map(move |band| {
+            let range = (from, band.max_zoom.min(self.max_zoom));
+            from = band.max_zoom.saturating_add(1);
+            range
+        });
+        let whole = self.zoom_bands.is_empty();
+        bands.chain(whole.then_some((self.min_zoom, self.max_zoom)))
+    }
+
     pub fn new_world_point(
         source: &Source,
         layer: &str,
@@ -505,6 +563,7 @@ impl Feature {
             min_size_source_geometry: None,
             tolerance: 0.1,
             tolerance_at_max_zoom: 0.0625,
+            zoom_bands: Cow::Borrowed(&[]),
             sort_key: 0,
             grid_size: 0.0,
             grid_limit: 0,

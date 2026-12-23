@@ -5,12 +5,15 @@
 //! form, every `OTC_RENDER_DUMP_EVERY`th one (default 1), with the region and
 //! zooms they are rendered for. `render_replay` renders them again:
 //! `OTC_BENCH_FEATURES=<file> cargo test --release --features
-//! benchmark-profiling --lib render_replay -- --ignored --nocapture`. It prints
+//! benchmark-profiling --lib render_replay -- --ignored --nocapture`, all of
+//! them or one layer's with `OTC_BENCH_LAYER=<layer>`. It prints
 //! the time spent rendering and a hash of every record, which must not change
 //! when only the speed of rendering does.
 #![cfg(any(test, feature = "benchmark-profiling"))]
 
 use super::types::Feature;
+#[cfg(test)]
+use super::types::ZoomBand;
 use crate::CompileBounds;
 use geo_types::{Coord, Geometry, Polygon};
 #[cfg(test)]
@@ -196,6 +199,18 @@ pub(super) mod dump {
             put_u64(out, *limit as u64);
         }
         out.push(u8::from(f.rank));
+        put_u64(out, f.zoom_bands.len() as u64);
+        for b in f.zoom_bands.iter() {
+            out.push(b.max_zoom);
+            for v in [
+                b.min_size,
+                b.min_size_at_max_zoom,
+                b.tolerance,
+                b.tolerance_at_max_zoom,
+            ] {
+                put_f64(out, v);
+            }
+        }
     }
 }
 
@@ -309,6 +324,15 @@ impl Reader<'_> {
                 .map(|_| (self.u8(), self.u64() as usize))
                 .collect(),
             rank: self.u8() != 0,
+            zoom_bands: (0..self.u64())
+                .map(|_| ZoomBand {
+                    max_zoom: self.u8(),
+                    min_size: self.f64(),
+                    min_size_at_max_zoom: self.f64(),
+                    tolerance: self.f64(),
+                    tolerance_at_max_zoom: self.f64(),
+                })
+                .collect(),
         }
     }
 }
@@ -383,7 +407,10 @@ mod render_replay {
     #[ignore = "benchmark: needs OTC_BENCH_FEATURES=<render dump>"]
     fn render_replay() {
         let path = std::env::var("OTC_BENCH_FEATURES").expect("OTC_BENCH_FEATURES");
-        let dumped = super::read(&std::fs::read(path).expect("render dump"));
+        let mut dumped = super::read(&std::fs::read(path).expect("render dump"));
+        if let Ok(layer) = std::env::var("OTC_BENCH_LAYER") {
+            dumped.retain(|d| d.feature.layer == layer);
+        }
         let rounds: usize = std::env::var("OTC_BENCH_ROUNDS")
             .ok()
             .and_then(|v| v.parse().ok())

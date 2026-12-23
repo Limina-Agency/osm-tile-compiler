@@ -2,8 +2,21 @@
 //! differently.
 
 /// `Math.round` as a double.
+#[inline]
 pub(super) fn java_round(v: f64) -> f64 {
-    (v + 0.5).floor()
+    let v = v + 0.5;
+    // The floor, without calling it: the baseline x86-64 target has no
+    // instruction for it. From 2^52 on every value is whole.
+    if v.abs() < 4_503_599_627_370_496.0 {
+        let truncated = v as i64 as f64;
+        if truncated > v {
+            truncated - 1.0
+        } else {
+            truncated
+        }
+    } else {
+        v.floor()
+    }
 }
 
 /// Java's `Math.sin` and `Math.cos`, as nearly as can be had: HotSpot's
@@ -300,6 +313,36 @@ fn any_hypot(x: f64, y: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn java_round_matches_the_floor() {
+        for v in [
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            0.49999999999999994,
+            -0.3,
+            -0.7,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            4160.4999,
+            -64.5,
+            1e9 + 0.5,
+            4503599627370495.5,
+            4503599627370497.0,
+            -4503599627370497.0,
+            1e300,
+            -1e300,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let expected = (v + 0.5f64).floor();
+            assert_eq!(super::java_round(v).to_bits(), expected.to_bits(), "{v}");
+        }
+        assert!(super::java_round(f64::NAN).is_nan());
+    }
     #[test]
     fn math_matches_java_where_the_platform_rounds_differently() {
         // (x, y, Math.hypot) from JDK 21, where the platform hypot differs.
