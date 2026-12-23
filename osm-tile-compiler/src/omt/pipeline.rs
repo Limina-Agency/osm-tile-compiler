@@ -501,13 +501,15 @@ impl<P: Profile> Worker<'_, P> {
         // geometry (`emit_records`), and those of one attribute version
         // share their attributes, so these are encoded once per version.
         // The layer summary only keeps the earliest sequence number of what
-        // it sees, so it needs the first record of each zoom for the layer's
-        // zooms, and the attributes only of the first of each version: later
-        // records of the version carry the same fields with later sequences.
+        // it sees, so it needs the attributes only of the first record of
+        // each version: later ones carry the same fields with later
+        // sequences. The zooms come in order.
         let mut attrs_version = None;
         let mut observed_zoom = None;
         let mut observed_version = None;
         let attrs = &mut self.attrs_scratch;
+        let metadata = &mut self.metadata;
+        let sorter = &mut self.sorter;
         render::emit_records(
             feature,
             self.target.region,
@@ -532,14 +534,14 @@ impl<P: Profile> Worker<'_, P> {
                     && !matches!(&record.geometry, TileGeometry::Line { paths, .. } if paths.is_empty())
                 {
                     if observed_version == Some(version) {
-                        self.metadata.observe_zoom(record);
+                        metadata.observe_zoom(record);
                     } else {
-                        self.metadata.observe(record, seq, attrs);
+                        metadata.observe(record, seq, attrs);
                         observed_version = Some(version);
                     }
                     observed_zoom = Some(record.zoom);
                 }
-                self.sorter.add_record(record, seq, attrs)
+                sorter.add_record(record, seq, attrs)
             },
         )
     }
@@ -573,7 +575,7 @@ fn export(
         .attrs
         .iter()
         .filter(|(key, _)| !key.starts_with("__"))
-        .filter_map(|(key, value)| Some((key.as_str(), crate::features::property(value)?)))
+        .filter_map(|(key, value)| Some((&**key, crate::features::property(value)?)))
         .collect::<Vec<_>>();
     for (min_zoom, max_zoom) in ranges {
         spill.add(
@@ -684,7 +686,7 @@ mod tests {
             geometry: geometry.clone(),
             relations: vec![],
         };
-        let mut feature = Feature::new(&source, layer, geometry.clone(), 2, 4);
+        let mut feature = Feature::new(&source, layer.to_string(), geometry.clone(), 2, 4);
         feature
             .attrs
             .insert("ordinal".into(), serde_json::json!(ordinal));
