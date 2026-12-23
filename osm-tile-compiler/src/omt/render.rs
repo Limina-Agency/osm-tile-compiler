@@ -648,7 +648,14 @@ fn clip_valid_shell(ring: &ColumnRing, rect: WorldRect, y: i32) -> Option<Option
         )]);
         #[cfg(feature = "benchmark-profiling")]
         super::store::snap_dump::record("shell", &input);
-        if let Some(fixed) = super::jts_buffer::snap_and_fix(&input) {
+        // A rounded ring of four points or more that is not valid is the one
+        // `snap_and_fix` would start by checking again.
+        let fixed = if snapped.len() >= 4 && area != 0 {
+            super::jts_buffer::fix_and_reduce(&input)
+        } else {
+            super::jts_buffer::snap_and_fix(&input)
+        };
+        if let Some(fixed) = fixed {
             let groups = super::store::from_grid_polygons(fixed);
             return Some((!groups.is_empty()).then_some(TileGeometry::Polygon(groups)));
         }

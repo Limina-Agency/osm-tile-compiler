@@ -58,7 +58,7 @@ use bound::eroded_hull_area;
 use graph::{Mode, build};
 pub(super) use java_math::java_hypot;
 use java_math::java_round;
-use noding::{Curve, Noded, node_float, node_snap_round, noding_valid};
+use noding::{Curve, Noded, node_float, node_float_split, node_snap_round, noding_valid};
 use offset::add_polygon;
 use overlay::{area_curve, envelope_of, str_tree, union_tree};
 
@@ -239,13 +239,16 @@ fn build_curves(
     {
         return Some(result);
     }
-    let noded = match scale {
-        None => node_float(&curves)?,
-        Some(scale) => node_snap_round(&curves, scale, true)?,
+    let (noded, split) = match scale {
+        None => {
+            let (noded, split) = node_float_split(&curves)?;
+            (noded, Some(split))
+        }
+        Some(scale) => (node_snap_round(&curves, scale, true)?, None),
     };
     // BufferBuilder checks the noding of a zero-distance buffer with a
     // FastNodingValidator and throws where it is incomplete.
-    if distance == 0.0 && !noding_valid(&noded)? {
+    if distance == 0.0 && !noding_valid(&noded, split.as_deref())? {
         return None;
     }
     if let Some(result) = single_ring(&noded) {
@@ -489,6 +492,12 @@ pub(super) fn snap_and_fix(input: &MultiPolygon<f64>) -> Option<MultiPolygon<f64
     if jts_valid(&pointwise) {
         return Some(pointwise);
     }
+    fix_and_reduce(input)
+}
+
+/// [`snap_and_fix`] of an input whose pointwise rounding is known not to be
+/// valid.
+pub(super) fn fix_and_reduce(input: &MultiPolygon<f64>) -> Option<MultiPolygon<f64>> {
     // An invalid input is first repaired with GeoUtils.fixPolygon, a zero
     // buffer, so that, for example, a hole the erosion left outside its
     // shell does not reach the precision reducer.
@@ -544,10 +553,8 @@ fn build_noded(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> {
     let verify = traced.is_some() && TRACE_MODE.with(std::cell::Cell::get) == 2;
     #[cfg(not(test))]
     let verify = false;
-    if let Some(result) = &traced
-        && !verify
-    {
-        return Some(result.clone());
+    if traced.is_some() && !verify {
+        return traced;
     }
     let noded = curves
         .into_iter()

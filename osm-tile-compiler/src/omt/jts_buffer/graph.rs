@@ -49,8 +49,8 @@ pub(super) fn build(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> 
     // insertUniqueEdge
     let mut edges = Vec::<(Vec<Point>, i64)>::with_capacity(noded.len());
     // Each edge is looked up by its coordinates in whichever direction
-    // orders first, with the direction it was inserted in: by a hash of
-    // that sequence of keys, then comparing the sequences of the edges
+    // orders first, with the direction it was inserted in: by a hash of the
+    // start of that sequence of keys, then comparing the sequences of the edges
     // that share the hash (chained through `same_hash`).
     let mut lookup = HashMap::<u64, usize>::default();
     lookup.reserve(noded.len());
@@ -72,8 +72,10 @@ pub(super) fn build(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> 
         let hash = {
             use std::hash::{Hash, Hasher};
             let mut hasher = rustc_hash::FxHasher::default();
+            // The first few tell almost all edges apart, and the rest of
+            // those they do not is compared below.
             points.len().hash(&mut hasher);
-            for k in canonical(&points, reversed) {
+            for k in canonical(&points, reversed).take(4) {
                 k.hash(&mut hasher);
             }
             hasher.finish()
