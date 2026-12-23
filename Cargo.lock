@@ -370,6 +370,7 @@ dependencies = [
  "castaway",
  "cfg-if",
  "itoa",
+ "serde",
  "static_assertions",
  "zmij",
 ]
@@ -1993,6 +1994,7 @@ name = "osm-tile-compiler"
 version = "0.7.1"
 dependencies = [
  "bincode",
+ "compact_str",
  "crossbeam-channel",
  "csv",
  "ctrlc",

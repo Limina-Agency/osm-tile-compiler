@@ -17,6 +17,7 @@ use crate::{
     tile_geometry::{TileGeometry, TilePoint, TileRingGroup},
     tile_stats::{TILE_WARNING_BYTES, TileStats, TileStatsBuilder},
 };
+use compact_str::CompactString;
 use fast_mvt::{MvtLayerBuilder, MvtValueRef};
 use geo::algorithm::buffer::{BufferStyle, LineJoin};
 use geo::coordinate_position::CoordPos;
@@ -71,19 +72,60 @@ pub(super) type AttrKey = std::borrow::Cow<'static, str>;
 
 /// A record's attributes, sorted by name: a `BTreeMap`'s order and lookups
 /// over one vector, which a decoded record fills with a single allocation.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct AttrMap(Vec<(AttrKey, AttrValue)>);
+#[derive(Clone)]
+pub(super) struct AttrMap(Attrs);
+
+#[derive(Clone)]
+enum Attrs {
+    Own(Vec<(AttrKey, AttrValue)>),
+    /// Those of several records, copied by the first change to one of them.
+    Shared(Arc<Vec<(AttrKey, AttrValue)>>),
+}
 
 impl AttrMap {
     #[cfg(test)]
     pub(super) fn new() -> Self {
-        Self(Vec::new())
+        Self::default()
+    }
+    fn entries(&self) -> &[(AttrKey, AttrValue)] {
+        match &self.0 {
+            Attrs::Own(entries) => entries,
+            Attrs::Shared(entries) => entries,
+        }
+    }
+    fn entries_mut(&mut self) -> &mut Vec<(AttrKey, AttrValue)> {
+        if let Attrs::Shared(entries) = &mut self.0 {
+            self.0 = Attrs::Own(std::mem::take(Arc::make_mut(entries)));
+        }
+        match &mut self.0 {
+            Attrs::Own(entries) => entries,
+            Attrs::Shared(_) => unreachable!("made its own above"),
+        }
+    }
+    /// The same attributes for another record, without a copy.
+    pub(super) fn share(&mut self) -> Self {
+        if let Attrs::Own(entries) = &mut self.0 {
+            self.0 = Attrs::Shared(Arc::new(std::mem::take(entries)));
+        }
+        self.clone()
+    }
+    /// Another handle on the attributes, if they are shared.
+    fn shared(&self) -> Option<Self> {
+        matches!(self.0, Attrs::Shared(_)).then(|| self.clone())
+    }
+    /// Whether both are one map that `share` gave and neither has changed.
+    /// Maps for which this is false can be equal too.
+    fn is_shared_with(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Attrs::Shared(a), Attrs::Shared(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
     fn find(&self, key: &str) -> Result<usize, usize> {
-        self.0.binary_search_by(|(k, _)| (**k).cmp(key))
+        self.entries().binary_search_by(|(k, _)| (**k).cmp(key))
     }
     pub(super) fn get(&self, key: &str) -> Option<&AttrValue> {
-        self.find(key).ok().map(|i| &self.0[i].1)
+        self.find(key).ok().map(|i| &self.entries()[i].1)
     }
     pub(super) fn contains_key(&self, key: &str) -> bool {
         self.find(key).is_ok()
@@ -91,28 +133,46 @@ impl AttrMap {
     /// Sets `key` to `value` and returns the value it replaced.
     pub(super) fn insert(&mut self, key: AttrKey, value: AttrValue) -> Option<AttrValue> {
         match self.find(&key) {
-            Ok(i) => Some(std::mem::replace(&mut self.0[i].1, value)),
+            Ok(i) => Some(std::mem::replace(&mut self.entries_mut()[i].1, value)),
             Err(i) => {
-                self.0.insert(i, (key, value));
+                self.entries_mut().insert(i, (key, value));
                 None
             }
         }
     }
     pub(super) fn remove(&mut self, key: &str) -> Option<AttrValue> {
-        self.find(key).ok().map(|i| self.0.remove(i).1)
+        self.find(key).ok().map(|i| self.entries_mut().remove(i).1)
     }
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&AttrKey, &mut AttrValue) -> bool) {
-        self.0.retain_mut(|(k, v)| keep(k, v));
+        self.entries_mut().retain_mut(|(k, v)| keep(k, v));
     }
     pub(super) fn iter(&self) -> AttrIter<'_> {
-        self.0.iter().map(|(k, v)| (k, v))
+        self.entries().iter().map(|(k, v)| (k, v))
     }
     #[cfg(test)]
     pub(super) fn clear(&mut self) {
-        self.0.clear();
+        self.entries_mut().clear();
     }
     pub(super) fn len(&self) -> usize {
-        self.0.len()
+        self.entries().len()
+    }
+}
+
+impl Default for AttrMap {
+    fn default() -> Self {
+        Self(Attrs::Own(Vec::new()))
+    }
+}
+
+impl PartialEq for AttrMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries() == other.entries()
+    }
+}
+
+impl std::fmt::Debug for AttrMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
     }
 }
 
@@ -139,8 +199,8 @@ impl<'a> IntoIterator for &'a AttrMap {
 impl IntoIterator for AttrMap {
     type Item = (AttrKey, AttrValue);
     type IntoIter = std::vec::IntoIter<(AttrKey, AttrValue)>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+    fn into_iter(mut self) -> Self::IntoIter {
+        std::mem::take(self.entries_mut()).into_iter()
     }
 }
 
@@ -148,7 +208,7 @@ impl AttrMap {
     /// The map of `entries`, which are in strictly increasing key order.
     pub(super) fn from_sorted(entries: Vec<(AttrKey, AttrValue)>) -> Self {
         debug_assert!(entries.is_sorted_by(|a, b| a.0 < b.0));
-        Self(entries)
+        Self(Attrs::Own(entries))
     }
 }
 
@@ -168,7 +228,7 @@ impl FromIterator<(AttrKey, AttrValue)> for AttrMap {
             }
             entries = deduped;
         }
-        Self(entries)
+        Self(Attrs::Own(entries))
     }
 }
 
@@ -193,7 +253,8 @@ impl<'de> Deserialize<'de> for AttrMap {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) enum AttrValue {
-    String(String),
+    /// Most are a class or a number, short enough to need no allocation.
+    String(CompactString),
     Int(i64),
     UInt(u64),
     Double(f64),
@@ -510,18 +571,41 @@ impl EncodedRecord {
             payload: Payload::of_parts(parts.each_ref().map(Vec::as_slice)),
         })
     }
+    #[cfg(test)]
     pub(super) fn decode(self) -> Result<Record, String> {
+        self.decode_with(None)
+    }
+    /// The record, with `attrs` for its attributes if they are known.
+    fn decode_with(&self, attrs: Option<AttrMap>) -> Result<Record, String> {
         decode_split(
             self.payload.parts(),
             self.key.tile_id,
-            self.key.layer.into_name(),
+            self.key.layer.clone().into_name(),
             self.key.sort_key,
             self.key.id,
+            attrs,
         )
     }
     pub(super) fn frame_bytes(&self) -> usize {
         frame_bytes(&self.key, &self.payload.lens())
     }
+}
+/// Decodes a layer's records. Those with the attributes of the one before
+/// them share its map: most buildings of a tile have the same few.
+fn decode_layer(encoded: Vec<EncodedRecord>) -> Result<Vec<Record>, String> {
+    let mut records = Vec::<Record>::with_capacity(encoded.len());
+    let mut previous: Option<EncodedRecord> = None;
+    for record in encoded {
+        let attrs = match (&previous, records.last_mut()) {
+            (Some(previous), Some(last)) if previous.payload.same_attrs(&record.payload) => {
+                Some(last.attrs.share())
+            }
+            _ => None,
+        };
+        records.push(record.decode_with(attrs)?);
+        previous = Some(record);
+    }
+    Ok(records)
 }
 /// Refuses a record whose layer name is too long for a frame.
 #[cfg(test)]
@@ -2474,15 +2558,15 @@ fn encode_job(
         return Ok((tile, None));
     }
     // Records arrive sorted by layer, so each layer is one run of them.
+    let mut records = job.records;
+    if records.iter().any(|record| record.key.tile_id != id) {
+        return Err("OMT tile job contains a different tile".into());
+    }
     let mut groups: Vec<(Layer, Vec<EncodedRecord>)> = Vec::new();
-    for record in job.records {
-        if record.key.tile_id != id {
-            return Err("OMT tile job contains a different tile".into());
-        }
-        match groups.last_mut() {
-            Some((layer, records)) if *layer == record.key.layer => records.push(record),
-            _ => groups.push((record.key.layer.clone(), vec![record])),
-        }
+    while let Some(last) = records.last() {
+        let layer = last.key.layer.clone();
+        let others = records.iter().rposition(|record| record.key.layer != layer);
+        groups.push((layer, records.split_off(others.map_or(0, |i| i + 1))));
     }
     // Layers are encoded in name order, as a map by name would hold them.
     groups.sort_by(|a, b| a.0.name().cmp(b.0.name()));
@@ -2577,12 +2661,7 @@ fn encode_job(
             }
             _ => {
                 count(|c| &c.layers_encoded, 1);
-                let records = timings.decode.measure(|| {
-                    records
-                        .into_iter()
-                        .map(EncodedRecord::decode)
-                        .collect::<Result<Vec<_>, _>>()
-                })?;
+                let records = timings.decode.measure(|| decode_layer(records))?;
                 encode_layer_records(name, records, timings, tile_format, omt_rules, top, control)?
             }
         };
@@ -2843,7 +2922,11 @@ fn merge_geometries_controlled(
     // Groups by key in first-seen order; they are merged in key order, as a
     // map by key would hold them, and each keeps its records' order.
     let mut group_index: FxHashMap<Vec<u8>, usize> = FxHashMap::default();
-    let mut grouped: Vec<(Vec<u8>, Vec<Record>)> = Vec::new();
+    // Of all but its first record, a group needs only the geometry.
+    let mut grouped: Vec<(Vec<u8>, Record, Vec<TileGeometry>)> = Vec::new();
+    // The last record whose key is only its geometry type and attributes:
+    // those, and its group.
+    let mut last = None::<(u8, AttrMap, usize)>;
     let mut key_scratch = Vec::new();
     let mut output = Vec::with_capacity(records.len());
     for mut record in records {
@@ -2900,13 +2983,27 @@ fn merge_geometries_controlled(
             } else {
                 None
             };
+            // Shared attributes give the same key without writing it.
+            let geometry_type = record.geometry.geometry_type_id();
+            if unique.is_none()
+                && let Some((last_type, attrs, index)) = &last
+                && *last_type == geometry_type
+                && attrs.is_shared_with(&record.attrs)
+            {
+                grouped[*index].2.push(record.geometry);
+                continue;
+            }
             write_group_key(&mut key_scratch, &record, unique);
-            if let Some(&index) = group_index.get(key_scratch.as_slice()) {
-                grouped[index].1.push(record);
+            let attrs = unique.is_none().then(|| record.attrs.shared()).flatten();
+            let index = if let Some(&index) = group_index.get(key_scratch.as_slice()) {
+                grouped[index].2.push(record.geometry);
+                index
             } else {
                 group_index.insert(key_scratch.clone(), grouped.len());
-                grouped.push((std::mem::take(&mut key_scratch), vec![record]));
-            }
+                grouped.push((std::mem::take(&mut key_scratch), record, vec![]));
+                grouped.len() - 1
+            };
+            last = attrs.map(|attrs| (geometry_type, attrs, index));
         } else {
             output.push(record);
         }
@@ -2914,12 +3011,9 @@ fn merge_geometries_controlled(
     drop(group_index);
     // Keys are distinct, so an unstable sort orders them the same way.
     grouped.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    for (_, group) in grouped {
+    for (_, mut first, others) in grouped {
         control.check()?;
-        let merged_count = group.len();
-        let mut group = group.into_iter();
-        let mut first = group.next().expect("nonempty merge group");
-        if merged_count > 1 {
+        if !others.is_empty() {
             first.id = (first.id / 10) * 10;
         }
         match &mut first.geometry {
@@ -2933,8 +3027,8 @@ fn merge_geometries_controlled(
                 if dissolve {
                     originals.push(std::mem::take(&mut original_groups));
                 }
-                for other in group {
-                    if let TileGeometry::Polygon(g) = other.geometry {
+                for other in others {
+                    if let TileGeometry::Polygon(g) = other {
                         if dissolve {
                             originals.push(g);
                         } else {
@@ -2962,11 +3056,11 @@ fn merge_geometries_controlled(
                 };
             }
             TileGeometry::Line { paths, scale_exp } => {
-                for other in group {
+                for other in others {
                     if let TileGeometry::Line {
                         paths: other,
                         scale_exp: other_scale,
-                    } = other.geometry
+                    } = other
                     {
                         if other_scale != *scale_exp {
                             return Err("OMT line merge encountered inconsistent precision".into());
@@ -2979,8 +3073,8 @@ fn merge_geometries_controlled(
                 *scale_exp = 0;
             }
             TileGeometry::Point(points) => {
-                for other in group {
-                    if let TileGeometry::Point(p) = other.geometry {
+                for other in others {
+                    if let TileGeometry::Point(p) = other {
                         points.extend(p);
                     }
                 }
@@ -4762,6 +4856,70 @@ mod tests {
     }
 
     #[test]
+    fn records_that_repeat_attributes_share_them_without_a_difference() {
+        // Runs of equal attributes, some coming back later, in layers that
+        // merge by them, change them, or do neither.
+        for (layer, zoom) in [
+            ("building", 14),
+            ("building", 13),
+            ("landcover", 9),
+            ("transportation", 14),
+            ("poi", 14),
+        ] {
+            let encoded = (0..60_u64)
+                .map(|i| {
+                    let mut r = polygon_record(layer, zoom, i, i as i32 * 70);
+                    if layer == "transportation" {
+                        r.geometry = TileGeometry::Line {
+                            scale_exp: 0,
+                            paths: vec![vec![
+                                TilePoint::new(i as i32 * 9, 0),
+                                TilePoint::new(i as i32 * 9 + 5, 40),
+                            ]],
+                        };
+                        r.attrs
+                            .insert("oneway".into(), AttrValue::Int((i / 20) as i64));
+                    } else if layer == "poi" {
+                        r.geometry = record(i).geometry;
+                        r.rank = true;
+                    }
+                    r.attrs
+                        .insert("class".into(), AttrValue::String("a class".into()));
+                    r.attrs.insert(
+                        "subclass".into(),
+                        AttrValue::String(if i % 30 < 15 { "wood" } else { "grass" }.into()),
+                    );
+                    r.attrs.insert(
+                        "_numpoints".into(),
+                        AttrValue::Int((i / 5 % 3) as i64 * 200),
+                    );
+                    r
+                })
+                .map(|r| EncodedRecord::encode(&r, seq(r.id)).unwrap())
+                .collect::<Vec<_>>();
+            let json = |records: &[Record]| {
+                records
+                    .iter()
+                    .map(|r| serde_json::to_string(r).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let alone = encoded
+                .iter()
+                .map(|r| r.decode_with(None).unwrap())
+                .collect::<Vec<_>>();
+            let shared = decode_layer(encoded).unwrap();
+            let handles = shared
+                .windows(2)
+                .filter(|w| w[0].attrs.is_shared_with(&w[1].attrs))
+                .count();
+            assert_eq!(handles, 48, "{layer}");
+            assert_eq!(json(&shared), json(&alone), "{layer}");
+            let merged = |records| merge_geometries(point_density(records)).unwrap();
+            assert_eq!(json(&merged(shared)), json(&merged(alone)), "{layer}");
+        }
+    }
+
+    #[test]
     fn scratch_group_keys_match_original_serialization_after_reuse() {
         let mut scratch = vec![255; 4096];
         for unique in [None, Some(0), Some(u64::MAX)] {
@@ -4771,7 +4929,7 @@ mod tests {
                 if variant != 0 {
                     r.attrs.insert(
                         "text".into(),
-                        AttrValue::String("żółć".repeat(variant * 32)),
+                        AttrValue::String("żółć".repeat(variant * 32).into()),
                     );
                     r.attrs.insert("signed".into(), AttrValue::Int(i64::MIN));
                     r.attrs.insert("unsigned".into(), AttrValue::UInt(u64::MAX));
@@ -5375,7 +5533,7 @@ mod tests {
                 r.tile_id = (i * i * 7 + worker * 13) % 9000 / 30;
                 r.attrs.insert(
                     "padding".into(),
-                    AttrValue::String("x".repeat((i % 97) as usize * 3)),
+                    AttrValue::String("x".repeat((i % 97) as usize * 3).into()),
                 );
                 sorter
                     .add(EncodedRecord::encode(&r, seq(worker * 10_000 + i)).unwrap())
@@ -5778,8 +5936,10 @@ mod tests {
                     let mut r = record(id);
                     r.tile_id = tile;
                     r.grid_limit = 4;
-                    r.attrs
-                        .insert("name".into(), AttrValue::String(format!("name-{id}")));
+                    r.attrs.insert(
+                        "name".into(),
+                        AttrValue::String(format!("name-{id}").into()),
+                    );
                     records.push(r);
                 }
             }
