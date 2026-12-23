@@ -1,42 +1,35 @@
-name: Europe old against new
+name: Europe split, index with consume-input
 
-# Measures the versions from before the December 14, 2026 performance work
-# against the main branches after it, on Geofabrik's Europe extract. Absolute
-# times differ from one GitHub-hosted runner to the next, so old and new run
-# on the same runner, on the same data, one after the other:
+# Measures osm-pbf-ingest's perf/split-index-consume-input against its main on
+# Geofabrik's Europe extract, one after the other on the same runner, the
+# extract indexed while it downloads:
 #
-# - split: the splitter of osm-pbf-ingest, old and new twice each, and new
-#   once more giving the input's disk back as it goes (--consume-input).
-# - compile: both compilers on the same shards. Two jobs, one per order,
-#   because the first compile on a runner meets a different disk and cache.
+# - before27: main before pull request 27 (nested relations), whose shard-21
+#   is compared with main's object by object;
+# - main and branch with --index;
+# - branch with --index and --consume-input, last, as it destroys the input.
 #
 # benchmarks/europe-ab/run.sh holds the steps. Only the reports are kept.
 # Runs on a push to this branch.
 
 on:
   push:
-    branches: [ci/europe-old-vs-new]
+    branches: [ci/europe-split-index-consume]
 
 permissions:
   contents: read
 
 concurrency:
-  group: europe-old-vs-new
+  group: europe-split-index-consume
   cancel-in-progress: false
 
 env:
-  # Compiler: v0.7.1, main until December 15, and main on December 20.
-  OLD_REF: d9ca72b
-  NEW_REF: 67ef389
-  # Ingest: v0.8.0, main until December 15, and main on December 17.
-  INGEST_OLD_REF: 4a29718
-  INGEST_NEW_REF: 98c5c01
+  BEFORE27_REF: 1b1303a
+  MAIN_REF: 98c5c01
+  BRANCH_REF: perf/split-index-consume-input
   # GWDG's mirror of download.geofabrik.de, which refuses or slows runners.
   URL: https://ftp5.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de/europe-latest.osm.pbf
   SHARDS: "64"
-  PGO_TRAIN: >-
-    https://download.openstreetmap.fr/extracts/europe/france/ile_de_france/paris-latest.osm.pbf
-    https://download.openstreetmap.fr/extracts/europe/poland/malopolskie-latest.osm.pbf
   SRC: ${{ github.workspace }}
   DATA: /data
   LOGS: ${{ github.workspace }}/logs
@@ -44,22 +37,9 @@ env:
 
 # Actions are pinned by commit; the comment names the tag.
 jobs:
-  measure:
-    name: ${{ matrix.name }}
+  split:
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: split
-            order: ""
-          - name: compile-old-first
-            order: old new
-          - name: compile-new-first
-            order: new old
-    env:
-      ORDER: ${{ matrix.order }}
+    timeout-minutes: 180
     steps:
       - name: Free disk space
         run: |
@@ -73,23 +53,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: tools
-      # Whole histories, so that the short commit ids above resolve.
-      - name: Check out both versions of both repositories
+      - name: Check out the splitters
         run: |
-          git clone -q https://github.com/Limina-Agency/osm-tile-compiler.git new
-          git -C new worktree add -q --detach ../old "$OLD_REF"
-          git -C new checkout -q --detach "$NEW_REF"
-          git clone -q https://github.com/Limina-Agency/osm-pbf-ingest.git ingest-new
-          git -C ingest-new worktree add -q --detach ../ingest-old "$INGEST_OLD_REF"
-          git -C ingest-new checkout -q --detach "$INGEST_NEW_REF"
+          git clone -q https://github.com/Limina-Agency/osm-pbf-ingest.git ingest-main
+          git -C ingest-main worktree add -q --detach ../ingest-before27 "$BEFORE27_REF"
+          git -C ingest-main worktree add -q --detach ../ingest-branch "origin/$BRANCH_REF"
+          git -C ingest-main checkout -q --detach "$MAIN_REF"
           mkdir -p "$LOGS"
-          for dir in old new ingest-old ingest-new tools; do
+          for dir in ingest-before27 ingest-main ingest-branch tools; do
             echo "$dir $(git -C "$dir" rev-parse HEAD)"
           done | tee "$LOGS/revisions.txt"
-          (cd new && rustup toolchain install && rustup component add llvm-tools)
+          (cd ingest-main && rustup toolchain install)
           sudo apt-get update -q > /dev/null
           sudo apt-get install -y -q osmium-tool time > /dev/null
-          lscpu | tee "$LOGS/cpu.txt"
+          { lscpu; uname -r; free -m; } | tee "$LOGS/machine.txt"
 
       - name: Pool the free disk space into one volume
         run: |
@@ -120,25 +97,15 @@ jobs:
           df -h
 
       - name: Build the splitters
-        run: tools/benchmarks/europe-ab/run.sh build-splitters
-      - name: Build the compilers
-        if: matrix.name != 'split'
-        run: tools/benchmarks/europe-ab/run.sh build-compilers
+        run: tools/benchmarks/europe-ab/run.sh build
       - name: Download and index the extract
         run: tools/benchmarks/europe-ab/run.sh download
-      - name: Split with both versions
-        if: matrix.name == 'split'
-        run: tools/benchmarks/europe-ab/run.sh split-ab
-      - name: Split
-        if: matrix.name != 'split'
+      - name: Split with each version
         run: tools/benchmarks/europe-ab/run.sh split
-      - name: Compile with both versions
-        if: matrix.name != 'split'
-        run: tools/benchmarks/europe-ab/run.sh compile-ab
 
       - name: Keep the reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: reports-${{ matrix.name }}
+          name: reports-split
           path: logs
