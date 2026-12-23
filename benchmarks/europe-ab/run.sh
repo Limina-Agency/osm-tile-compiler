@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The steps of a comparison of two versions (.github/workflows/europe-perf-merge.yml):
+# The steps of a comparison of two versions (.github/workflows/europe-perf-merge-2.yml):
 #
 #   run.sh build-splitters | build-compilers | download | split-ab | split | compile-ab | profile
 #
@@ -152,14 +152,14 @@ print(*(f'{v:.5f}' for v in json.load(sys.stdin)['bounds']))" | tee "$LOGS/bound
 }
 
 # The first compile keeps the shards for the second, which deletes each once
-# read if it can (v0.7.1 and older cannot).
+# read if it can (v0.7.1 and older cannot), unless KEEP_SHARDS=true.
 compile_ab() {
   local version omit=() first=${ORDER%% *}
   [ "${OMIT_SOURCES:-none}" != none ] && omit=(--omit-sources "$OMIT_SOURCES")
   OTC_SHARDS=$(cat "$DATA/shards/shards.spec")
   export OTC_SHARDS OTC_GLOBAL_RELATIONS=$DATA/shards/relations.osm.pbf
   for version in $ORDER; do
-    if [ "$version" = "$first" ]; then unset OTC_SHARDS_DELETE; else export OTC_SHARDS_DELETE=1; fi
+    if [ "$version" = "$first" ] || [ "${KEEP_SHARDS:-false}" = true ]; then unset OTC_SHARDS_DELETE; else export OTC_SHARDS_DELETE=1; fi
     mkdir -p "$DATA/tmp"
     # shellcheck disable=SC2046 # four numbers, four arguments
     measure "compile-$version" "$bin/compile-$version" compile "$DATA/shards/shard-00.osm.pbf" \

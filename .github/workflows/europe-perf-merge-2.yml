@@ -1,29 +1,35 @@
-name: Europe compile, function by function
+name: Europe, both rounds of performance work against main
 
-# Where a Europe compile's time goes: the three merged performance branches
-# (experiment/europe-perf-merge) under perf, by stage, thread and function.
-# Two jobs, because compiles that keep the shards on disk have met millions of
-# major page faults that most compiles that delete them have not.
+# Measures main against both rounds of performance branches merged together
+# (experiment/europe-perf-merge-2), on Geofabrik's Europe extract. Absolute
+# times differ from one GitHub-hosted runner to the next, so both compile the
+# same shards on the same runner, one after the other. Two jobs, one per order.
+#
+# Compiles that keep the shards on disk have stalled on page faults, which
+# osm-pbf-ingest's perf/node-lookups should end. With main first, both compiles
+# keep the shards. With the branches first, only they keep them, and main gets
+# the mode it is fastest in.
 #
 # benchmarks/europe-ab/run.sh holds the steps. Only the reports are kept.
 # Runs on a push to this branch.
 
 on:
   push:
-    branches: [ci/europe-profile]
+    branches: [ci/europe-perf-merge-2]
 
 permissions:
   contents: read
 
 concurrency:
-  group: europe-profile
+  group: europe-perf-merge-2
   cancel-in-progress: false
 
 env:
-  # Main (only checked out), and the three branches merged on it.
+  # Main, and both rounds of branches merged on it.
   OLD_REF: 67ef389
-  NEW_REF: 4b58a9e
-  BUILD_OLD: none
+  NEW_REF: 6ea77c8
+  # Both built as release.yml builds them.
+  BUILD_OLD: pgo
   BUILD_NEW: pgo
   # The splitter is main's for both.
   INGEST_OLD_REF: 98c5c01
@@ -49,11 +55,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: shards-deleted
-            keep: false
-          - name: shards-kept
+          - name: compile-main-first
+            order: old new
             keep: true
+          - name: compile-branches-first
+            order: new old
+            keep: false
     env:
+      ORDER: ${{ matrix.order }}
       KEEP_SHARDS: ${{ matrix.keep }}
     steps:
       - name: Free disk space
@@ -83,7 +92,7 @@ jobs:
           done | tee "$LOGS/revisions.txt"
           (cd new && rustup toolchain install && rustup component add llvm-tools)
           sudo apt-get update -q > /dev/null
-          sudo apt-get install -y -q osmium-tool time linux-tools-generic > /dev/null
+          sudo apt-get install -y -q osmium-tool time > /dev/null
           lscpu | tee "$LOGS/cpu.txt"
 
       - name: Pool the free disk space into one volume
@@ -116,18 +125,14 @@ jobs:
 
       - name: Build the splitters
         run: tools/benchmarks/europe-ab/run.sh build-splitters
-      # As release.yml builds it, plus the frame pointers perf walks stacks by.
-      - name: Build the compiler
-        env:
-          RUSTFLAGS: -Cforce-frame-pointers=yes
-          CFLAGS: -fno-omit-frame-pointer
+      - name: Build the compilers
         run: tools/benchmarks/europe-ab/run.sh build-compilers
       - name: Download and index the extract
         run: tools/benchmarks/europe-ab/run.sh download
       - name: Split
         run: tools/benchmarks/europe-ab/run.sh split
-      - name: Compile under perf
-        run: tools/benchmarks/europe-ab/run.sh profile
+      - name: Compile with both versions
+        run: tools/benchmarks/europe-ab/run.sh compile-ab
 
       - name: Keep the reports
         if: always()
