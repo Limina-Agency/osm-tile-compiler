@@ -33,6 +33,31 @@ const fn landcover_band(max_zoom: u8, size: f64, tolerance: f64) -> ZoomBand {
     }
 }
 
+/// Landuse's thresholds. The class picks the first zoom.
+const LANDUSE_BANDS: [ZoomBand; 4] = [
+    landuse_band(6, 1.0, 0.1),
+    landuse_band(7, 2.0, 0.1),
+    landuse_band(13, 4.0, 0.1),
+    landuse_band(TOP, 1.0, 0.1),
+];
+
+const RESIDENTIAL_BANDS: [ZoomBand; 4] = [
+    landuse_band(6, 0.1, 0.25),
+    landuse_band(7, 0.1, 0.25),
+    landuse_band(13, 0.1, 0.25),
+    landuse_band(TOP, 0.1, 0.25),
+];
+
+const fn landuse_band(max_zoom: u8, min_size: f64, tolerance: f64) -> ZoomBand {
+    ZoomBand {
+        max_zoom,
+        min_size,
+        min_size_at_max_zoom: 0.0625,
+        tolerance,
+        tolerance_at_max_zoom: 0.0625,
+    }
+}
+
 /// Whether `value` is one of the listed words. Upstream lists them in one
 /// space-separated string; a `match` on the words answers the same (an empty
 /// value is never a word) without splitting the list on every call.
@@ -343,26 +368,19 @@ pub fn process(source: &Source, out: &mut Vec<Feature>) {
         } else {
             9
         };
-        for (lo, hi, size) in [(6, 6, 1.0), (7, 7, 2.0), (8, 13, 4.0), (14, TOP, 1.0)] {
-            if hi < min {
-                continue;
-            }
-            let mut f = Feature::new_original_geometry(
-                source,
-                "landuse",
-                source.geometry.clone(),
-                lo.max(min),
-                hi,
-            );
-            f.buffer_pixels = 4.0;
-            f.min_size = if class == "residential" { 0.1 } else { size };
-            f.min_size_at_max_zoom = 0.0625;
-            if class == "residential" {
-                f.tolerance = 0.25;
-            }
-            f.attrs.insert("class".into(), json!(class));
-            out.push(f);
-        }
+        let bands: &'static [ZoomBand] = if class == "residential" {
+            &RESIDENTIAL_BANDS
+        } else {
+            &LANDUSE_BANDS
+        };
+        // No feature below its first zoom, so no band that ends below it.
+        let first = bands.partition_point(|band| band.max_zoom < min);
+        let mut f =
+            Feature::new_original_geometry(source, "landuse", source.geometry.clone(), min, TOP);
+        f.buffer_pixels = 4.0;
+        f.zoom_bands = bands[first..].into();
+        f.attrs.insert("class".into(), json!(class));
+        out.push(f);
     }
 }
 

@@ -83,7 +83,7 @@ fn pack(feature: &Feature, out: &mut Vec<u8>) -> Option<()> {
     else {
         return None;
     };
-    // Only landcover has bands, and it never waits.
+    // Only landcover and landuse have bands, and they never wait.
     if !zoom_bands.is_empty() {
         return None;
     }
