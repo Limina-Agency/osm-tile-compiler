@@ -40,14 +40,26 @@ pub(super) const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TILE_BYTES: usize = 256 * 1024 * 1024;
 /// The most runs one merge reads at once: the final merge, or a group of an
 /// intermediate pass. Each run holds `BLOCKS_AHEAD` decoded blocks and the
-/// one being merged, about 0.2 MiB, so 256 runs take about 50 MiB. More
+/// one being merged, about 0.2 MiB, so 384 runs take about 75 MiB. More
 /// runs than this cost an intermediate pass on one thread per group, which
 /// rewrites the smallest runs first (37 s on Europe in 64 shards).
-pub(super) const MERGE_FAN_IN: usize = 256;
-/// The run count the sort buffers are sized for (`SortBudget`): half the
-/// merge's fan-in, so that a compile whose spill exceeds its estimate (a
-/// sharded compile sizes from one shard) still ends within one merge.
-const PLANNED_RUNS: usize = 128;
+pub(super) const MERGE_FAN_IN: usize = 384;
+
+/// `MERGE_FAN_IN`, or fewer where the process may not open that many files:
+/// macOS starts programs with 256 (the command line raises it; an app that
+/// links the library may not).
+fn merge_fan_in() -> usize {
+    let spare = crate::memory::open_file_limit().map_or(usize::MAX, |limit| {
+        usize::try_from(limit)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(OTHER_FILES)
+    });
+    spare.clamp(MIN_FAN_IN, MERGE_FAN_IN)
+}
+/// Files left to the rest of the process while the runs are open.
+const OTHER_FILES: usize = 64;
+const MIN_FAN_IN: usize = 16;
+
 /// Blocks of each run the final merge's decoders keep decoded ahead of the
 /// merge, counting one being decoded.
 const BLOCKS_AHEAD: usize = 2;
@@ -638,7 +650,7 @@ impl Header {
 /// run files by the owning thread; unfinished runs are deleted on drop.
 ///
 /// Records are kept as frames (the header length, the header, then the
-/// payload's parts), one after another in `frames`, with a 32-byte sort entry
+/// payload's parts), one after another in `frames`, with a 12-byte sort entry
 /// each: a record costs its frame and its entry. Records are encoded straight
 /// into their parts (`record_codec::encode_split_head`), which a spill copies
 /// into the run's streams as they are.
@@ -650,6 +662,9 @@ pub(super) struct Sorter {
     limits: Arc<SortBudget>,
     frames: Vec<u8>,
     entries: Vec<SortEntry>,
+    /// The most entries this buffer holds before it spills, once its budget
+    /// has grown: what is reserved for them, so that they never move.
+    max_entries: usize,
     /// Whether the buffered records arrived in sequence order, as a worker's
     /// usually do: then equal keys apart from the sequence sort by their
     /// place in `frames`, without reading the sequences back.
@@ -677,21 +692,24 @@ const MAX_FRAME_BUDGET: usize = 2 << 30;
 // buffers until they have spilled this many runs between them. Below it the
 // final merge takes every run in one pass, so larger buffers would only add
 // memory; above it the compile is headed for more runs than one merge takes.
-const GROW_AFTER_RUNS: usize = PLANNED_RUNS / 2;
-// With an estimate, the workers aim for this many runs in all, leaving the
-// rest of the final merge's fan-in for each worker's last, partial run and for
-// an estimate that falls short.
-const TARGET_RUNS: usize = PLANNED_RUNS * 3 / 4;
+const GROW_AFTER_RUNS: usize = 64;
+/// With an estimate, the workers aim for this many runs in all: three quarters
+/// of the final merge's fan-in, which leaves the rest for each worker's last,
+/// partial run and for an estimate that falls short. The buffers are most of
+/// what a large compile holds, and their size goes with its inverse.
+fn target_runs() -> usize {
+    merge_fan_in() * 3 / 4
+}
 // With an estimate, buffers keep the floor until this many runs, so that a
 // compile whose estimate is far too large (a small area of a large extract)
 // spills a few runs before any buffer grows.
-const PLAN_AFTER_RUNS: usize = PLANNED_RUNS / 8;
+const PLAN_AFTER_RUNS: usize = 16;
 
 /// How large the workers' sort buffers may grow.
 ///
 /// Every worker starts with `floor` frame bytes. Given an estimate of the
 /// frame bytes the whole compile spills, a buffer grows only as far as it
-/// must for the compile to end near `TARGET_RUNS` runs: the estimated bytes
+/// must for the compile to end near `target_runs` runs: the estimated bytes
 /// still to come, spread over the runs still to spill. Near and past the
 /// estimate, at least a quarter of what was spilled is taken to be still to
 /// come. So the buffers grow with the compile's
@@ -705,7 +723,7 @@ const PLAN_AFTER_RUNS: usize = PLANNED_RUNS / 8;
 ///
 /// Either way a buffer is never more than doubled at once, nor larger than
 /// its share of the sort memory. A small extract keeps the floor, its run
-/// count and its peak memory; a large one ends with about `TARGET_RUNS`
+/// count and its peak memory; a large one ends with about `target_runs`
 /// runs, or, when memory caps the buffers, more, and the merge combines the
 /// small early runs first (`Store::finish`), rather than every record twice
 /// or more.
@@ -717,6 +735,8 @@ pub(super) struct SortBudget {
     worker_memory: AtomicUsize,
     /// Frame bytes the whole compile is expected to spill.
     expected: Option<u64>,
+    /// The runs to end near, given an estimate.
+    target: usize,
     runs: AtomicUsize,
     /// Frame bytes all workers have spilled.
     spilled: AtomicU64,
@@ -733,6 +753,7 @@ impl SortBudget {
             floor: floor.max(1),
             worker_memory: AtomicUsize::new(worker_memory),
             expected: None,
+            target: target_runs(),
             runs: AtomicUsize::new(0),
             spilled: AtomicU64::new(0),
         }
@@ -776,9 +797,10 @@ impl SortBudget {
         if !growing || spilled_frames == 0 {
             return current;
         }
-        // A record costs its frame and its entry, and the entries' vector
-        // may hold as much spare capacity again once it has doubled.
-        let entry_bytes = 2 * spilled_records as u128 * size_of::<SortEntry>() as u128;
+        // A record costs its frame and its entry, with room for a quarter
+        // more entries than the records so far had for their frames.
+        let entry_bytes = max_entries(spilled_frames, spilled_frames, spilled_records) as u128
+            * size_of::<SortEntry>() as u128;
         let frames = spilled_frames as u128;
         let worker_memory = self.worker_memory.load(AtomicOrdering::Relaxed);
         let ceiling = worker_memory as u128 * frames / (frames + entry_bytes);
@@ -789,7 +811,7 @@ impl SortBudget {
         };
         // However far past the estimate, a quarter more is still to come.
         let expected = expected.max(total.saturating_add(total / 4));
-        let slots = TARGET_RUNS.saturating_sub(runs).max(1) as u64;
+        let slots = self.target.saturating_sub(runs).max(1) as u64;
         let needed = usize::try_from((expected - total).div_ceil(slots)).unwrap_or(usize::MAX);
         if needed <= current {
             return current;
@@ -798,22 +820,33 @@ impl SortBudget {
     }
 }
 
-/// A buffered record's sort key, less what the frame at `offset` holds: the
-/// name of a layer outside the table, and the sequence, which decides only
-/// between records equal in the rest.
+/// The sort entries to reserve beside `budget` frame bytes, for records like
+/// the `records` that took `frames` bytes: a quarter more than they need.
+/// Smaller records than that spill by their count, so that a buffer never
+/// takes more than its share.
+fn max_entries(budget: u64, frames: u64, records: u64) -> usize {
+    let entries = u128::from(budget) * u128::from(records) / u128::from(frames.max(1));
+    usize::try_from(entries + entries / 4 + 1).unwrap_or(usize::MAX)
+}
+
+/// Where a buffered record sorts: its tile and layer, and its frame, which
+/// holds the rest of the sort key. A spill orders the entries by tile and
+/// layer, then each layer of a tile by what its frames say, so the entries
+/// stay small: with the frames they are most of what a compile holds.
 #[derive(Clone, Copy)]
+#[repr(C, packed(4))]
 struct SortEntry {
-    tile_id: u64,
-    sort_key: i64,
-    id: u64,
+    /// The tile ID above the layer's table index, or above `LAYER_VERBATIM`
+    /// for a named layer.
+    tile_layer: u64,
     offset: u32,
-    /// The layer's table index, or `LAYER_VERBATIM` for a named layer.
-    layer: u8,
 }
 
 /// A buffered frame, read back.
 struct Frame<'a> {
     layer: Option<&'a str>,
+    sort_key: i64,
+    id: u64,
     seq: Seq,
     parts: [&'a [u8]; PAYLOAD_STREAMS],
 }
@@ -834,8 +867,8 @@ impl Frame<'_> {
                 LAYER_VERBATIM => Some(header.str()?),
                 _ => None,
             };
-            header.zigzag()?;
-            header.varint()?;
+            let sort_key = header.zigzag()?;
+            let id = header.varint()?;
             let seq = Seq {
                 source: header.varint()?,
                 feature: u32::try_from(header.varint()?).map_err(|e| e.to_string())?,
@@ -845,51 +878,66 @@ impl Frame<'_> {
             for (part, len) in parts.iter_mut().zip(lens) {
                 *part = reader.take(len)?;
             }
-            Ok(Frame { layer, seq, parts })
+            Ok(Frame {
+                layer,
+                sort_key,
+                id,
+                seq,
+                parts,
+            })
         };
         parse().expect("Sorter frames are written by Sorter::add")
     }
 }
 
 impl SortEntry {
-    /// The order of `SortKey`, on buffered frames. With `in_order`, records
-    /// were buffered in sequence order, so the sequence orders like the
-    /// frame offset.
-    fn cmp(&self, other: &Self, frames: &[u8], in_order: bool) -> Ordering {
-        let frame = |entry: &Self| Frame::at(&frames[entry.offset as usize..]);
-        self.tile_id
-            .cmp(&other.tile_id)
-            .then_with(|| {
-                if self.layer != LAYER_VERBATIM && other.layer != LAYER_VERBATIM {
-                    return self.layer.cmp(&other.layer);
-                }
-                let name = |entry: &Self| {
-                    frame(entry)
-                        .layer
-                        .unwrap_or_else(|| LAYER_NAMES[usize::from(entry.layer)])
-                };
-                name(self).cmp(name(other))
-            })
-            .then_with(|| self.sort_key.cmp(&other.sort_key))
-            .then_with(|| self.id.cmp(&other.id))
-            .then_with(|| {
-                if in_order {
-                    self.offset.cmp(&other.offset)
-                } else {
-                    frame(self).seq.cmp(&frame(other).seq)
-                }
-            })
+    /// The highest tile ID an entry holds, far above zoom 16's last.
+    const MAX_TILE_ID: u64 = u64::MAX >> 8;
+
+    fn new(key: &SortKey, offset: u32) -> Result<Self, String> {
+        if key.tile_id > Self::MAX_TILE_ID {
+            return Err(format!("OMT sort tile ID {} is out of range", key.tile_id));
+        }
+        let layer = match key.layer {
+            Layer::Known(id) => id,
+            Layer::Other(_) => LAYER_VERBATIM,
+        };
+        Ok(Self {
+            tile_layer: key.tile_id << 8 | u64::from(layer),
+            offset,
+        })
+    }
+    fn tile_id(self) -> u64 {
+        self.tile_layer >> 8
+    }
+    fn layer(self) -> u8 {
+        self.tile_layer as u8
+    }
+    fn frame(self, frames: &[u8]) -> Frame<'_> {
+        Frame::at(&frames[self.offset as usize..])
+    }
+    fn layer_name(self, frames: &[u8]) -> &str {
+        match self.layer() {
+            LAYER_VERBATIM => self.frame(frames).layer.unwrap_or_default(),
+            id => LAYER_NAMES[usize::from(id)],
+        }
+    }
+    /// Whether `other` is of the same tile and layer.
+    fn same_layer(self, other: Self, frames: &[u8]) -> bool {
+        self.tile_layer == other.tile_layer
+            && (self.layer() != LAYER_VERBATIM
+                || self.layer_name(frames) == other.layer_name(frames))
     }
 
-    /// The whole sort key, with the frame's layer name and sequence.
-    fn key(&self, frame: &Frame<'_>) -> SortKey {
+    /// The whole sort key, with what the frame holds of it.
+    fn key(self, frame: &Frame<'_>) -> SortKey {
         SortKey {
-            tile_id: self.tile_id,
+            tile_id: self.tile_id(),
             layer: frame
                 .layer
-                .map_or(Layer::Known(self.layer), |name| Layer::Other(name.into())),
-            sort_key: self.sort_key,
-            id: self.id,
+                .map_or(Layer::Known(self.layer()), |name| Layer::Other(name.into())),
+            sort_key: frame.sort_key,
+            id: frame.id,
             seq: frame.seq,
         }
     }
@@ -950,7 +998,9 @@ impl Sorter {
         let lens = parts.map(<[u8]>::len);
         let header = Header::of(key, &lens);
         let bytes = 2 + header.len + lens.iter().sum::<usize>();
-        if self.frames.len().saturating_add(bytes) > self.budget && !self.entries.is_empty() {
+        let full = self.frames.len().saturating_add(bytes) > self.budget
+            || self.entries.len() >= self.max_entries;
+        if full && !self.entries.is_empty() {
             self.spill()?;
         }
         if self.frames.capacity() == 0 {
@@ -961,6 +1011,7 @@ impl Sorter {
         }
         let offset = u32::try_from(self.frames.len())
             .map_err(|_| "OMT sort buffer exceeds 4 GiB".to_string())?;
+        let entry = SortEntry::new(key, offset)?;
         self.frames.push(header.len as u8);
         self.frames.extend_from_slice(&header.bytes[..header.len]);
         for part in parts {
@@ -969,16 +1020,7 @@ impl Sorter {
         self.verbatim |= matches!(key.layer, Layer::Other(_));
         self.in_order &= self.last_seq.is_none_or(|last| last < key.seq);
         self.last_seq = Some(key.seq);
-        self.entries.push(SortEntry {
-            tile_id: key.tile_id,
-            sort_key: key.sort_key,
-            id: key.id,
-            offset,
-            layer: match key.layer {
-                Layer::Known(id) => id,
-                Layer::Other(_) => LAYER_VERBATIM,
-            },
-        });
+        self.entries.push(entry);
         Ok(())
     }
     fn spill(&mut self) -> Result<(), String> {
@@ -987,27 +1029,19 @@ impl Sorter {
         }
         let _phase = crate::profiling::Phase::start("omt_spill_sort_write");
         let profiled = crate::stage_profile::enabled().then(std::time::Instant::now);
-        // Keys are unique (they end in the insertion sequence).
         let (frames, in_order) = (&self.frames, self.in_order);
         if self.verbatim {
-            self.entries
-                .sort_unstable_by(|a, b| a.cmp(b, frames, in_order));
-        } else if in_order {
-            // Every layer is in the table, and the frames are in sequence
-            // order: the key is integers alone, with the offset for the
-            // sequence, which `SortEntry::cmp` orders the same way.
-            self.entries
-                .sort_unstable_by_key(|e| (e.tile_id, e.layer, e.sort_key, e.id, e.offset));
-        } else {
             self.entries.sort_unstable_by(|a, b| {
-                (a.tile_id, a.layer, a.sort_key, a.id)
-                    .cmp(&(b.tile_id, b.layer, b.sort_key, b.id))
-                    .then_with(|| {
-                        let seq =
-                            |entry: &SortEntry| Frame::at(&frames[entry.offset as usize..]).seq;
-                        seq(a).cmp(&seq(b))
-                    })
+                a.tile_id().cmp(&b.tile_id()).then_with(|| {
+                    if a.layer() != LAYER_VERBATIM && b.layer() != LAYER_VERBATIM {
+                        return a.layer().cmp(&b.layer());
+                    }
+                    a.layer_name(frames).cmp(b.layer_name(frames))
+                })
             });
+        } else {
+            // Every layer is in the table, whose indexes order as its names.
+            self.entries.sort_unstable_by_key(|e| e.tile_layer);
         }
         let path = self.directory.join(format!(
             "run-w{:03}-{:06}.bin",
@@ -1016,9 +1050,34 @@ impl Sorter {
         ));
         let mut writer = RunWriter::create(&path)?;
         self.runs.push(path);
-        for entry in &self.entries {
-            let frame = Frame::at(&frames[entry.offset as usize..]);
-            writer.write_split(&entry.key(&frame), frame.parts)?;
+        // Then each layer of a tile by the rest of the key. Keys are unique
+        // (they end in the insertion sequence), and records buffered in
+        // sequence order have their sequences in the order of their frames.
+        let mut layer = Vec::new();
+        for entries in self.entries.chunk_by(|a, b| a.same_layer(*b, frames)) {
+            layer.clear();
+            layer.extend(entries.iter().map(|&entry| {
+                let frame = entry.frame(frames);
+                (frame.sort_key, frame.id, entry.offset)
+            }));
+            if in_order {
+                layer.sort_unstable();
+            } else {
+                let seq = |offset: u32| Frame::at(&frames[offset as usize..]).seq;
+                layer.sort_unstable_by(|a, b| {
+                    (a.0, a.1)
+                        .cmp(&(b.0, b.1))
+                        .then_with(|| seq(a.2).cmp(&seq(b.2)))
+                });
+            }
+            for &(_, _, offset) in &layer {
+                let entry = SortEntry {
+                    offset,
+                    ..entries[0]
+                };
+                let frame = entry.frame(frames);
+                writer.write_split(&entry.key(&frame), frame.parts)?;
+            }
         }
         let spilled = writer.finish()?;
         self.spilled.fetch_add(spilled, AtomicOrdering::Relaxed);
@@ -1048,7 +1107,11 @@ impl Sorter {
             // Free the old buffer before reserving the new one, so the two
             // are never held together.
             self.frames = Vec::new();
+            self.entries = Vec::new();
+            self.max_entries =
+                max_entries(budget as u64, self.spilled_frames, self.spilled_records);
             self.frames.reserve_exact(budget);
+            self.entries.reserve_exact(self.max_entries);
         }
         Ok(())
     }
@@ -1228,7 +1291,7 @@ impl Store {
     /// with the next group's output half written.
     #[cfg(test)]
     pub(super) fn interrupt_merge_pass(&mut self, groups_done: usize) {
-        let plan = merge_plan(&run_sizes(&self.runs).unwrap());
+        let plan = merge_plan(&run_sizes(&self.runs).unwrap(), merge_fan_in());
         let groups = plan
             .iter()
             .map(|group| group.iter().map(|&run| self.runs[run].clone()).collect())
@@ -1278,6 +1341,7 @@ impl Store {
             limits: limits.clone(),
             frames: vec![],
             entries: vec![],
+            max_entries: usize::MAX,
             in_order: true,
             verbatim: false,
             last_seq: None,
@@ -1345,9 +1409,10 @@ impl Store {
         let run_bytes = self.spilled.load(AtomicOrdering::Relaxed);
         let mut sizes = run_sizes(&self.runs)?;
         let file_bytes = sizes.iter().sum::<u64>();
+        let fan_in = merge_fan_in();
         let mut intermediate = 0u64;
-        while sizes.len() > MERGE_FAN_IN {
-            let plan = merge_plan(&sizes);
+        while sizes.len() > fan_in {
+            let plan = merge_plan(&sizes, fan_in);
             let merged = plan.iter().map(|group| group_bytes(&sizes, group));
             let merged = merged.collect::<Vec<_>>();
             intermediate += merged.iter().sum::<u64>();
@@ -1359,8 +1424,8 @@ impl Store {
         control.set_total(run_bytes.saturating_add(intermediate));
         let merge_phase = crate::profiling::Phase::start("omt_intermediate_merge");
         let merge_stage = crate::stage_profile::Stage::start("intermediate_merge");
-        while self.runs.len() > MERGE_FAN_IN {
-            let plan = merge_plan(&run_sizes(&self.runs)?);
+        while self.runs.len() > fan_in {
+            let plan = merge_plan(&run_sizes(&self.runs)?, fan_in);
             let groups = plan
                 .iter()
                 .map(|group| group.iter().map(|&run| self.runs[run].clone()).collect())
@@ -1568,12 +1633,12 @@ fn run_sizes(runs: &[PathBuf]) -> Result<Vec<u64>, String> {
 
 /// The runs, of these `sizes`, that the next intermediate pass merges, as
 /// groups of indexes: the fewest and smallest runs whose merging leaves at
-/// most `MERGE_FAN_IN` runs for the final merge, or all of them, in groups
-/// of at most `MERGE_FAN_IN`, when one pass can't get that far. Growing sort
+/// most `fan_in` runs for the final merge, or all of them, in groups
+/// of at most `fan_in`, when one pass can't get that far. Growing sort
 /// buffers (`SortBudget`) leave many small early runs and few large ones, so
 /// a pass usually rewrites a small part of the records rather than all.
-fn merge_plan(sizes: &[u64]) -> Vec<Vec<usize>> {
-    let (runs, fan_in) = (sizes.len(), MERGE_FAN_IN);
+fn merge_plan(sizes: &[u64], fan_in: usize) -> Vec<Vec<usize>> {
+    let runs = sizes.len();
     if runs <= fan_in {
         return vec![];
     }
@@ -5535,20 +5600,20 @@ mod tests {
     #[test]
     fn merge_plan_merges_only_the_smallest_runs_it_needs() {
         let f = MERGE_FAN_IN;
-        assert!(merge_plan(&vec![1; f]).is_empty());
+        assert!(merge_plan(&vec![1; f], f).is_empty());
         // One run too many: the two smallest become one.
         let mut sizes = (0..=f as u64).map(|run| 1000 - run).collect::<Vec<_>>();
-        assert_eq!(merge_plan(&sizes), vec![vec![f, f - 1]]);
+        assert_eq!(merge_plan(&sizes, f), vec![vec![f, f - 1]]);
         // Many small early runs and a few large ones: only small ones merge.
         sizes = [vec![8; 3 * f], vec![1 << 20; 40]].concat();
-        let plan = merge_plan(&sizes);
+        let plan = merge_plan(&sizes, f);
         assert!(plan.iter().flatten().all(|&run| sizes[run] == 8));
         let left = sizes.len() - plan.iter().map(Vec::len).sum::<usize>() + plan.len();
         assert_eq!(left, f);
         assert!(plan.iter().all(|group| (2..=f).contains(&group.len())));
         // More than one pass can reach: every run, in groups of at most f.
         sizes = vec![1; f * f + 1];
-        let plan = merge_plan(&sizes);
+        let plan = merge_plan(&sizes, f);
         assert_eq!(plan.len(), f + 1);
         assert_eq!(plan.iter().map(Vec::len).sum::<usize>(), sizes.len());
         assert!(plan.iter().all(|group| group.len() <= f));
@@ -5568,9 +5633,11 @@ mod tests {
         // Then a run is as large as the sorter's earlier ones together.
         assert_eq!(budget.after_spill(100, 100, 300, 3), 300);
         assert_eq!(budget.after_spill(300, 300, 600, 6), 600);
-        // Up to the worker's 10,000 bytes, less its entries and their spare
-        // capacity: records of 100 frame bytes leave 100 / (100 + 2 * 32).
-        let ceiling = (10_000 * 100 / (100 + 2 * entry)) as usize;
+        // Up to the worker's 10,000 bytes, less its entries, a quarter more
+        // of them than records of 100 frame bytes need.
+        let (frames, records) = (100u64 << 14, 1u64 << 14);
+        let entries = (records + records / 4 + 1) * entry;
+        let ceiling = (10_000 * frames / (frames + entries)) as usize;
         assert_eq!(budget.after_spill(600, 600, 100 << 14, 1 << 14), ceiling);
         // Never below the floor, however little memory there is.
         let starved = SortBudget::new(100, Some(10), 4);
@@ -5591,10 +5658,10 @@ mod tests {
         for run in 1..PLAN_AFTER_RUNS as u64 {
             assert_eq!(budget.after_spill(100, 100, 10_000, run), 100);
         }
-        // Then the bytes still expected, over the runs left to `TARGET_RUNS`:
-        // 98,400 bytes over 80 runs. Not what the sorter spilled (10,000).
+        // Then the bytes still expected, over the runs left to `target_runs`:
+        // 98,400 bytes over some 270 runs. Not what the sorter spilled (10,000).
         let total = PLAN_AFTER_RUNS as u64 * 100;
-        let slots = (TARGET_RUNS - PLAN_AFTER_RUNS) as u64;
+        let slots = (target_runs() - PLAN_AFTER_RUNS) as u64;
         let needed = (100_000 - total).div_ceil(slots) as usize;
         assert_eq!(budget.after_spill(100, 100, 10_000, 100), needed);
         // A buffer never shrinks, and grows no further while it is enough.
@@ -5612,14 +5679,14 @@ mod tests {
         let under = SortBudget::new(1, plenty, 4).expecting(Some(1_000));
         under.runs.store(PLAN_AFTER_RUNS, AtomicOrdering::Relaxed);
         under.spilled.store(1_600, AtomicOrdering::Relaxed);
-        let slots = (TARGET_RUNS - PLAN_AFTER_RUNS - 1) as u64;
+        let slots = (target_runs() - PLAN_AFTER_RUNS - 1) as u64;
         assert_eq!(
             under.after_spill(1, 100, 1 << 20, 100),
             425u64.div_ceil(slots) as usize
         );
-        // Past `TARGET_RUNS` the buffers double, up to the memory share.
+        // Past `target_runs` the buffers double, up to the memory share.
         let late = SortBudget::new(100, Some(4 * 10_000), 4).expecting(Some(1_000));
-        late.runs.store(TARGET_RUNS, AtomicOrdering::Relaxed);
+        late.runs.store(target_runs(), AtomicOrdering::Relaxed);
         assert_eq!(late.after_spill(100, 100, 300, 1), 300);
     }
 
