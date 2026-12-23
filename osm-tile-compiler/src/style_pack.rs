@@ -48,6 +48,8 @@ pub const STYLE_FONTSTACKS: [&str; 3] = ["Noto Sans Regular", "Noto Sans Bold", 
 const PACK_GLYPHS: &str = "fonts/{fontstack}/{range}.pbf";
 /// The sprite URL inside a pack's `style.json`, relative to the style.
 const PACK_SPRITE: &str = "sprite";
+/// What the ids of the sources [`with_relief`] adds start with.
+pub(crate) const RELIEF_SOURCES: &str = "relief-";
 /// The sprite's files; the first two are required.
 const SPRITE_FILES: [&str; 4] = [".json", ".png", "@2x.json", "@2x.png"];
 /// Downloads running at once.

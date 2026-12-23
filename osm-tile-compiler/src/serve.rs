@@ -1194,11 +1194,20 @@ fn style(state: &State, archive: &Archive, origin: &str) -> Value {
         style = serde_json::from_str(&crate::with_sar_layers(&style.to_string()))
             .expect("the style is JSON");
     }
-    let tilejson = format!("{origin}/tiles/{}.json", percent_encode(&archive.info.name));
+    let tilejson =
+        |archive: &Archive| format!("{origin}/tiles/{}.json", percent_encode(&archive.info.name));
     if let Some(sources) = style["sources"].as_object_mut() {
-        for source in sources.values_mut() {
-            if source["type"] == "vector" {
-                source["url"] = tilejson.clone().into();
+        for (id, source) in sources {
+            // A pack's relief comes from archives of its own.
+            let relief = id.starts_with(crate::style_pack::RELIEF_SOURCES);
+            if let Some(other) = source["url"]
+                .as_str()
+                .filter(|_| relief)
+                .and_then(|url| served_as(state, url))
+            {
+                source["url"] = tilejson(other).into();
+            } else if source["type"] == "vector" {
+                source["url"] = tilejson(archive).into();
                 // MapLibre decodes MapLibre Tiles only when told to.
                 if archive.extension == "mlt" {
                     source["encoding"] = "mlt".into();
@@ -1221,6 +1230,19 @@ fn style(state: &State, archive: &Archive, origin: &str) -> Value {
         style["zoom"] = json!(zoom);
     }
     style
+}
+
+/// The served archive with the file name `url` ends in.
+fn served_as<'a>(state: &'a State, url: &str) -> Option<&'a Archive> {
+    let file = url.rsplit('/').next()?;
+    let named = |archive: &&Archive| {
+        archive
+            .info
+            .path
+            .file_name()
+            .is_some_and(|name| name == file)
+    };
+    state.archives.iter().find(named)
 }
 
 /// The style of a raster archive: hillshade over 3D terrain for elevation
