@@ -23,6 +23,11 @@
   whose rings touch are checked without building geo's geometry graph; and a
   dissolve whose curves touch or overlap reuses the meeting points already
   found. Archives stay byte-identical.
+- Merging nearby landuse polygons takes 5-9% less CPU, and buildings about 3%
+  less. The segments that can meet are searched for by their bounding
+  boxes, four at a time, and the sines and cosines of rounded joins come from
+  a shorter series, with the full one kept for the few angles where that
+  could round differently. Archives stay byte-identical.
 - Deltas are format version 3 (`DELTA_VERSION`): a patch can rebuild a tile
   gzipped by libdeflate, as this build stores tiles. Version 1 and 2 deltas
   still apply; older builds refuse version 3 deltas.
