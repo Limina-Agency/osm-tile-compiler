@@ -8,7 +8,7 @@
 //! that keeping the index up to date is left to whoever edits the file.
 use super::{LayerSpec, Value, wkb};
 use geo_types::Geometry;
-use rusqlite::{Connection, params_from_iter, types::ToSqlOutput, types::ValueRef};
+use rusqlite::{Connection, params_from_iter, types::Assign, types::ValueRef};
 use std::path::Path;
 
 /// `GPKG` in ASCII, the `application_id` of a GeoPackage.
@@ -510,8 +510,8 @@ enum Param<'a> {
 }
 
 impl rusqlite::ToSql for Param<'_> {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Borrowed(match self {
+    fn to_sql(&self, to: Assign<'_>) -> rusqlite::Result<()> {
+        let value = match self {
             Param::Blob(bytes) => ValueRef::Blob(bytes),
             Param::Value(Value::Null) => ValueRef::Null,
             Param::Value(Value::Integer(v)) => ValueRef::Integer(*v),
@@ -519,7 +519,8 @@ impl rusqlite::ToSql for Param<'_> {
             Param::Value(Value::Text(v)) => ValueRef::Text(v.as_bytes()),
             Param::Value(Value::Boolean(v)) => ValueRef::Integer(i64::from(*v)),
             Param::Value(Value::Blob(v)) => ValueRef::Blob(v),
-        }))
+        };
+        value.to_sql(to)
     }
 }
 
