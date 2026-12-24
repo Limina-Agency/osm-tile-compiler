@@ -1,33 +1,33 @@
-name: Europe, both rounds of performance work against main
+name: Europe, the third round of performance work against the second
 
-# Measures main against both rounds of performance branches merged together
-# (experiment/europe-perf-merge-2), on Geofabrik's Europe extract. Absolute
+# Measures both rounds of performance branches (experiment/europe-perf-merge-2)
+# against the same with the third round merged on top
+# (experiment/europe-perf-merge-3), on Geofabrik's Europe extract. Absolute
 # times differ from one GitHub-hosted runner to the next, so both compile the
 # same shards on the same runner, one after the other. Two jobs, one per order.
 #
-# Compiles that keep the shards on disk have stalled on page faults, which
-# osm-pbf-ingest's perf/node-lookups should end. With main first, both compiles
-# keep the shards. With the branches first, only they keep them, and main gets
-# the mode it is fastest in.
+# The difference is expected to be a few percent, so every compile keeps the
+# shards on disk: whichever goes first has to, and the page cache then treats
+# both alike.
 #
 # benchmarks/europe-ab/run.sh holds the steps. Only the reports are kept.
 # Runs on a push to this branch.
 
 on:
   push:
-    branches: [ci/europe-perf-merge-2]
+    branches: [ci/europe-perf-merge-3]
 
 permissions:
   contents: read
 
 concurrency:
-  group: europe-perf-merge-2
+  group: europe-perf-merge-3
   cancel-in-progress: false
 
 env:
-  # Main, and both rounds of branches merged on it.
-  OLD_REF: 67ef389
-  NEW_REF: 6ea77c8
+  # Two rounds of branches merged on main, and all three.
+  OLD_REF: 6ea77c8
+  NEW_REF: 42e4180
   # Both built as release.yml builds them.
   BUILD_OLD: pgo
   BUILD_NEW: pgo
@@ -55,15 +55,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: compile-main-first
+          - name: compile-round-2-first
             order: old new
-            keep: true
-          - name: compile-branches-first
+          - name: compile-round-3-first
             order: new old
-            keep: false
     env:
       ORDER: ${{ matrix.order }}
-      KEEP_SHARDS: ${{ matrix.keep }}
+      KEEP_SHARDS: "true"
     steps:
       - name: Free disk space
         run: |
