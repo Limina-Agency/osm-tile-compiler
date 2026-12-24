@@ -32,13 +32,13 @@ use std::{
 // the records per run, the run count and the peak memory where they were.
 // Compiles that spill many runs grow it (`SortBudget`).
 const WORKER_SORT_BYTES: usize = 8 * 1024 * 1024;
-// Bytes the sort spills per byte of the input PBF, at zoom 14 with every layer:
-// 2.5 to 2.9 for Berlin, Pomorskie and Malopolskie (2026-11-18 extracts), and
-// 2.9 for the three merged into one. Erring high costs a little memory; erring
-// low, a short merge of the smallest runs. A smaller area, zoom range or layer
-// selection spills less than estimated; see `SortBudget` for how that is kept
-// from growing the buffers.
-const SPILL_PER_INPUT_BYTE: u64 = 3;
+// Frame bytes the sort spills per byte of the input PBF, at zoom 14 with every
+// layer: 1.7 to 1.9 for Berlin, Malopolskie and Poland (2026-11-18 to -23
+// extracts). Erring high costs a little memory; erring low, a short merge of
+// the smallest runs. A smaller area, zoom range or layer selection spills less
+// than estimated; see `SortBudget` for how that is kept from growing the
+// buffers.
+const SPILL_PER_INPUT_BYTE: u64 = 2;
 
 /// The tile sort's buffers for `threads` workers compiling an input PBF of
 /// `input_bytes`. Together they may hold `requested_memory`, or else half of
@@ -521,6 +521,11 @@ impl<P: Profile> Worker<'_, P> {
                 index = index
                     .checked_add(1)
                     .ok_or("Feature emitted too many records")?;
+                if attrs_version != Some(version) {
+                    attrs.clear();
+                    super::record_codec::encode_split_attrs(&record.attrs, attrs);
+                    attrs_version = Some(version);
+                }
                 // A line that collapsed on the tile grid only takes part in
                 // merging; it is never written, so the layer summary skips it.
                 if observed_zoom != Some(record.zoom)
@@ -529,15 +534,10 @@ impl<P: Profile> Worker<'_, P> {
                     if observed_version == Some(version) {
                         self.metadata.observe_zoom(record);
                     } else {
-                        self.metadata.observe(record, seq);
+                        self.metadata.observe(record, seq, attrs);
                         observed_version = Some(version);
                     }
                     observed_zoom = Some(record.zoom);
-                }
-                if attrs_version != Some(version) {
-                    attrs.clear();
-                    super::record_codec::encode_split_attrs(&record.attrs, attrs);
-                    attrs_version = Some(version);
                 }
                 self.sorter.add_record(record, seq, attrs)
             },

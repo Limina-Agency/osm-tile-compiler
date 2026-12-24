@@ -25,6 +25,11 @@
   instead of 32. River members and transit stops wait for the end of the
   read stage packed. Archives are byte-identical. The command line raises
   its open file limit to 1024 where it is lower, for the merge.
+- Compiles take about 13% less CPU (Poland: 588 to 513 s). What a feature's
+  records share is buffered and sorted once instead of once per tile, and the
+  final merge hands whole tiles to the encoder threads instead of merging
+  every record on one. The sort's temporary files are 9% smaller. Archives are
+  byte-identical. A sort directory kept from an older build is not resumed.
 
 ### Fixed
 

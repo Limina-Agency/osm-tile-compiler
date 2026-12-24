@@ -44,7 +44,7 @@ const LOCK_FILE: &str = "resume.lock";
 const FORMAT: &str = "osm-tile-compiler-checkpoint";
 /// Raised whenever what a checkpoint records, or the scratch files it names,
 /// change meaning.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// The merged extract's name in the scratch directory.
 pub(crate) const MERGED_EXTRACT: &str = "merged.osm.pbf";
 /// The tile sort's directory in the scratch directory (see `omt::store`).
