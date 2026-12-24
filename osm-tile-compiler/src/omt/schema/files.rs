@@ -241,7 +241,7 @@ pub(crate) fn source_of(layer: &str, feature: crate::SourceFeature) -> Source {
         id: feature.id,
         osm_id: feature.id as i64,
         kind: SourceKind::Supplement,
-        source_layer: layer.to_string(),
+        source_layer: layer.to_string().into(),
         tags: tags.into(),
         geometry: feature.geometry,
         relations: Vec::new(),

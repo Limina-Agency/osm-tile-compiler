@@ -5,10 +5,13 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use geo::Orientation;
 use geo_types::{Coord, LineString, MultiPolygon, Polygon};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 use super::noding::{Noded, key, point_order};
 use super::{Envelope, Point, orientation, signed_area};
+
+/// The directed edges out of a node, mostly two or four.
+type Star = SmallVec<[usize; 4]>;
 
 /// Which JTS polygon builder input order a result follows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -18,9 +21,6 @@ pub(super) enum Mode {
     /// `OverlayOp`: noded edges in input order.
     Overlay,
 }
-
-/// The directed edges out of a node, in order; most have two or four.
-type Star = SmallVec<[usize; 4]>;
 
 /// JTS `EdgeEnd` order around a node: by quadrant from north-east, then
 /// counter-clockwise.
@@ -170,7 +170,7 @@ pub(super) fn build(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> 
             } else {
                 points[points.len() - 1]
             });
-            star.push(smallvec![]);
+            star.push(Star::new());
             star.len() - 1
         });
         node_index.push(n);

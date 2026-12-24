@@ -12,6 +12,8 @@ use geo::{
 };
 use geo_types::{Coord, LineString, MultiPolygon, Polygon};
 
+use crate::tile_geometry::TilePoint;
+
 /// Same result as geo's `MultiPolygon::is_valid`.
 pub(super) fn is_valid(polygons: &MultiPolygon<f64>) -> bool {
     multi_polygon_valid(polygons)
@@ -163,6 +165,82 @@ pub(super) fn polygon_valid(polygon: &Polygon<f64>) -> bool {
 /// must already be closed as `Polygon::new` closes it.
 pub(super) fn shell_valid(ring: &[Coord<f64>]) -> bool {
     ring.is_empty() || ring_points_valid(ring) && !ring_points_self_intersect(ring)
+}
+
+/// [`shell_valid`] of a small ring on the tile grid, whose tests are exact in
+/// integers; most rings of a tile are a building of a few corners. `None` for
+/// one that is not closed, repeats a point in a row, has more than
+/// `SMALL_RING_SEGMENTS` or reaches past the coordinates that products of
+/// differences fit an `i64` for.
+pub(super) fn grid_ring_valid(ring: &[TilePoint]) -> Option<bool> {
+    const REACH: std::ops::Range<i32> = -(1 << 28)..1 << 28;
+    let n = ring.len().checked_sub(1)?;
+    if !(3..=SMALL_RING_SEGMENTS).contains(&n)
+        || ring[0] != ring[n]
+        || !ring
+            .iter()
+            .all(|p| REACH.contains(&p.x) && REACH.contains(&p.y))
+    {
+        return None;
+    }
+    let step = |a: TilePoint, b: TilePoint| (i64::from(b.x - a.x), i64::from(b.y - a.y));
+    let (mut left, mut right, mut rises) = (false, false, 0);
+    let mut before = step(ring[n - 1], ring[n]);
+    for pair in ring.windows(2) {
+        let after = step(pair[0], pair[1]);
+        if after == (0, 0) {
+            return None;
+        }
+        let turn = before.0 * after.1 - before.1 * after.0;
+        if turn == 0 && before.0 * after.0 + before.1 * after.1 < 0 {
+            // The ring turns back on itself.
+            return Some(false);
+        }
+        left |= turn > 0;
+        right |= turn < 0;
+        rises += usize::from(before.1 <= 0 && after.1 > 0);
+        before = after;
+    }
+    // A ring that never turns the other way and goes around once is convex.
+    if left != right && rises == 1 {
+        return Some(true);
+    }
+    // Neighbours meet only at the point they share, so what is left are the
+    // other pairs, which must not meet at all.
+    let mut boxes = [[0; 4]; SMALL_RING_SEGMENTS];
+    for (b, pair) in boxes.iter_mut().zip(ring.windows(2)) {
+        let (p, q) = (pair[0], pair[1]);
+        *b = [p.x.min(q.x), p.x.max(q.x), p.y.min(q.y), p.y.max(q.y)];
+    }
+    // Whether both ends of segment `j` are on one side of segment `i`.
+    let beside = |i: usize, j: usize| {
+        let along = step(ring[i], ring[i + 1]);
+        let side = |p: TilePoint| {
+            let to = step(ring[i], p);
+            (along.0 * to.1 - along.1 * to.0).signum()
+        };
+        side(ring[j]) * side(ring[j + 1]) > 0
+    };
+    for i in 0..n {
+        let [a_min_x, a_max_x, a_min_y, a_max_y] = boxes[i];
+        // The last segment is a neighbour of the first.
+        let others = boxes.get(i + 2..n - usize::from(i == 0));
+        for (j, other) in (i + 2..).zip(others.unwrap_or_default()) {
+            let [b_min_x, b_max_x, b_min_y, b_max_y] = *other;
+            // Segments whose boxes meet do too, unless one is beside the
+            // other's line.
+            if (b_min_x <= a_max_x)
+                & (a_min_x <= b_max_x)
+                & (b_min_y <= a_max_y)
+                & (a_min_y <= b_max_y)
+                && !beside(i, j)
+                && !beside(j, i)
+            {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// geo's per-ring checks other than self-intersection: at least four distinct
@@ -738,6 +816,54 @@ mod tests {
                 "{valid} valid, {invalid} invalid"
             );
         }
+    }
+    #[test]
+    fn grid_ring_valid_matches_shell_valid() {
+        let mut rng = Lcg(23);
+        let (mut valid, mut invalid, mut convex) = (0, 0, 0);
+        for round in 0..200_000 {
+            // Small grids make touching, collinear and folded rings; on the
+            // large ones short rings are mostly simple.
+            let grid = [3, 5, 9, 40, 5000][round % 5];
+            let count = 3 + rng.next([3, 6, 12, 32][round % 4]) as usize;
+            let mut ring = Vec::<TilePoint>::new();
+            for _ in 0..count {
+                let coordinate = |rng: &mut Lcg| rng.next(grid) as i32 - 64;
+                ring.push(TilePoint::new(coordinate(&mut rng), coordinate(&mut rng)));
+            }
+            if round % 3 == 0 {
+                // Around a centre: simple, and often convex.
+                let centre = f64::from(grid as i32) / 2.0 - 64.1;
+                ring.sort_by(|a, b| {
+                    let angle =
+                        |p: &TilePoint| (f64::from(p.y) - centre).atan2(f64::from(p.x) - centre);
+                    angle(a).total_cmp(&angle(b))
+                });
+            }
+            ring.dedup();
+            if ring.first() != ring.last() {
+                ring.push(ring[0]);
+            }
+            let Some(actual) = grid_ring_valid(&ring) else {
+                assert!(ring.len() < 4 || ring.len() > SMALL_RING_SEGMENTS + 1);
+                continue;
+            };
+            let floats = ring
+                .iter()
+                .map(|p| Coord {
+                    x: f64::from(p.x),
+                    y: f64::from(p.y),
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, shell_valid(&floats), "{ring:?}");
+            convex += usize::from(actual && ring.len() <= 5);
+            valid += usize::from(actual);
+            invalid += usize::from(!actual);
+        }
+        assert!(
+            valid > 10_000 && invalid > 10_000 && convex > 1_000,
+            "{valid} valid, {invalid} invalid, {convex} convex"
+        );
     }
     /// A random ring of 3..=`extra` + 2 points on a `grid` x `grid` lattice of
     /// spacing `scale`, inside the box `lo..hi`. Shapes: axis-aligned rectangle,
