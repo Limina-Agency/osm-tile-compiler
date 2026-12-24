@@ -380,8 +380,12 @@ struct FieldSummary {
 }
 impl FieldSummary {
     fn note(&mut self, kind: &'static str, seq: Seq) {
-        self.explicit = merge_kind(self.explicit, Some(kind));
-        self.explicit_at = earliest(self.explicit_at, Some(seq));
+        if self.explicit != Some(kind) {
+            self.explicit = merge_kind(self.explicit, Some(kind));
+        }
+        if self.explicit_at.is_none_or(|at| seq < at) {
+            self.explicit_at = Some(seq);
+        }
     }
     fn note_default(&mut self, seq: Seq) {
         self.default_at = earliest(self.default_at, Some(seq));
@@ -396,6 +400,12 @@ fn merge_kind(a: Option<&'static str>, b: Option<&'static str>) -> Option<&'stat
         (a, b) => a.or(b),
     }
 }
+impl LayerSummary {
+    fn note_zoom(&mut self, zoom: u8) {
+        let zooms = self.zooms.get_or_insert((zoom, zoom));
+        *zooms = (zooms.0.min(zoom), zooms.1.max(zoom));
+    }
+}
 impl MetadataSummary {
     fn known_layer(&mut self, layer: &str) -> Option<&mut LayerSummary> {
         let layer = layer_id(layer)?;
@@ -408,22 +418,24 @@ impl MetadataSummary {
     /// Notes the record's layer at its zoom, as `observe` does, but not its
     /// fields: for a record whose fields an earlier sequence already showed.
     pub(super) fn observe_zoom(&mut self, record: &Record) {
-        let zooms = match self.known_layer(&record.layer) {
-            Some(layer) => layer.zooms.get_or_insert((record.zoom, record.zoom)),
-            None => self
-                .zooms
-                .entry(record.layer.clone())
-                .or_insert((record.zoom, record.zoom)),
-        };
+        if let Some(layer) = self.known_layer(&record.layer) {
+            layer.note_zoom(record.zoom);
+            return;
+        }
+        let zooms = self
+            .zooms
+            .entry(record.layer.clone())
+            .or_insert((record.zoom, record.zoom));
         *zooms = (zooms.0.min(record.zoom), zooms.1.max(record.zoom));
     }
 
     /// Notes the record's layer, zoom and fields. `attrs` holds its
     /// attributes encoded, whose key stream says all this needs.
     pub(super) fn observe(&mut self, record: &Record, seq: Seq, attrs: &AttrParts) {
-        self.observe_zoom(record);
         let rank = record.rank.then_some("rank");
-        if let Some(LayerSummary { fields, .. }) = self.known_layer(&record.layer) {
+        if let Some(layer) = self.known_layer(&record.layer) {
+            layer.note_zoom(record.zoom);
+            let fields = &mut layer.fields;
             if fields.is_empty() {
                 fields.resize_with(ATTR_KEYS.len(), Default::default);
             }
@@ -440,6 +452,8 @@ impl MetadataSummary {
             if !others {
                 return;
             }
+        } else {
+            self.observe_zoom(record);
         }
         // A layer or attributes outside the tables, which only a schema of
         // the user's own has.
