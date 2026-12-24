@@ -1,6 +1,7 @@
 //! Native Rust port of the OpenMapTiles 3.16 profile pinned by Planetiler 0.10.2.
 //! This profile is experimental: see the parity ledger before treating output
 //! as interchangeable with Planetiler. No Java or external GIS process is used.
+mod box_sweep;
 mod float_repair;
 mod ingest;
 pub(crate) use ingest::{profile_relation_tags_eligible, profile_route_relation};
@@ -1332,14 +1333,23 @@ fn read_data_layer(
             id: feature.id,
             osm_id: feature.id as i64,
             kind: types::SourceKind::Supplement,
-            source_layer: layer.into(),
+            source_layer: layer.to_string().into(),
             tags: Default::default(),
             geometry: geo_types::Geometry::Point(geo_types::Point::new(0.0, 0.0)),
             relations: Vec::new(),
         };
-        let mut tile_feature =
-            types::Feature::new(&source, layer, feature.geometry, min_zoom, max_zoom);
-        tile_feature.attrs = data.tile_attributes(feature.properties);
+        let mut tile_feature = types::Feature::new(
+            &source,
+            layer.to_string(),
+            feature.geometry,
+            min_zoom,
+            max_zoom,
+        );
+        tile_feature.attrs = data
+            .tile_attributes(feature.properties)
+            .into_iter()
+            .map(|(key, value)| (key.into(), value))
+            .collect();
         batch.push(tile_feature);
         if batch.len() >= DATA_BATCH {
             push(&mut batch)?;

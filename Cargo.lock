@@ -370,6 +370,7 @@ dependencies = [
  "castaway",
  "cfg-if",
  "itoa",
+ "serde",
  "static_assertions",
  "zmij",
 ]
@@ -1942,14 +1943,13 @@ dependencies = [
 
 [[package]]
 name = "osm-pbf-ingest"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07eb4e08d710ca8d19b8843ad9193e5258845c74422705a7318f28767eea3850"
+version = "0.9.0"
+source = "git+https://github.com/Limina-Agency/osm-pbf-ingest?rev=dc757d84c656e5160f9bee041e90058ad884f5dc#dc757d84c656e5160f9bee041e90058ad884f5dc"
 dependencies = [
  "buffa",
- "compact_str",
  "crossbeam-channel",
  "flate2",
+ "libc",
  "libdeflater",
  "memmap2",
  "quick-xml",
@@ -1994,6 +1994,7 @@ name = "osm-tile-compiler"
 version = "0.8.0"
 dependencies = [
  "bincode",
+ "compact_str",
  "crossbeam-channel",
  "csv",
  "ctrlc",

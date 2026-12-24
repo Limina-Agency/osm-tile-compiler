@@ -1,10 +1,54 @@
 # Changelog
 
-## 0.8.0 (2026-12-23)
+## 0.8.0 (2026-12-25)
 
 The library's API takes no breaking change. It is a new minor version
 because older builds cannot apply the deltas it writes, and because every
 archive's stored bytes change.
+
+### Performance
+
+Large compiles hold less than half the memory and take about a quarter less
+CPU than with the code just before these changes. Europe on a 4-core, 16 GB
+GitHub runner peaks at 2.9 to 3.2 GiB instead of 6.1 to 6.7, and compiled in
+56 minutes instead of 72 on the same machine; the last of them, with
+osm-pbf-ingest 0.9.0, took another 4 to 5% off in a separate comparison. None
+of them alters a tile: before and after, the archives are byte-identical, on
+Europe as on single regions. The percentages below were measured change by
+change and do not add up.
+
+- The tile sort's buffers, nearly all of a large compile's peak memory, are a
+  third to 60% of their size: the final merge takes more, smaller runs, and a
+  buffered record's sort entry is 12 bytes instead of 32. River members and
+  transit stops wait for the end of the read stage packed. The command line
+  raises its open file limit to 1024 where it is lower, for the merge (#118).
+- What a feature's records share is buffered and sorted once instead of once
+  per tile, and the final merge hands whole tiles to the encoder threads
+  instead of merging every record on one: Poland takes 513 s of CPU instead
+  of 588, and the sort's temporary files are 9% smaller. A sort directory
+  kept from an older build is not resumed.
+- Merging nearby buildings at zoom 13 takes 17-31% less CPU on Berlin and
+  Małopolskie. Clusters that end up below the minimum area are recognized
+  from closer bounds, before their members are buffered; members far from any
+  other are no longer converted; and comparing, noding and uniting what is
+  left does less work (#118).
+- Encoding tiles takes 12-14% less CPU on Berlin and 6-9% less on
+  Małopolskie. Records that repeat the attributes of the one before them, as
+  almost all buildings do, share them; polygons whose rings touch are checked
+  without building geo's geometry graph; and a dissolve whose curves touch or
+  overlap reuses the meeting points already found.
+- Landcover and landuse shapes are projected and simplified once for all
+  their zooms, and lines are simplified once. Rings inside a tile are not
+  clipped, and checking and repairing invalid slices does less work (#118).
+- Merging nearby landuse polygons takes 5-9% less CPU. The segments that can
+  meet are searched for by their bounding boxes, four at a time, and the
+  sines and cosines of rounded joins come from a shorter series, with the
+  full one kept for the few angles where that could round differently.
+- An object's tags pass from the reader to the profile without a string for
+  every key and value, and encoding a tile allocates less: about 3% less CPU.
+- With osm-pbf-ingest 0.9.0, a node store that fits in memory stays in the
+  page cache on Linux. Other files read during the compile used to push it
+  out, and lookups then waited for the disk.
 
 ### Changed
 
@@ -25,8 +69,8 @@ archive's stored bytes change.
   of gzip, sharded compiles took 10% less time on Poland and 15% less on
   Germany than a plain release build of 0.7.1's code, for the same archives.
   `scripts/pgo.sh` makes the same build from source (#103).
-- Sharded compiles (`OTC_SHARDS`, still an experiment) take less than half the disk:
-  `OTC_SHARDS_DELETE=1` deletes each shard but the input once it is read, and
+- Sharded compiles (`OTC_SHARDS`, still an experiment) take less than half
+  the disk: `OTC_SHARDS_DELETE=1` deletes each shard but the input once it is read, and
   on Linux the final merge gives the temporary tile data back to the file
   system as it reads it. Together they take the disk peak from 11.8 to
   5.5 GiB on Germany and from 5.7 to 2.5 GiB on Poland. A compile stopped

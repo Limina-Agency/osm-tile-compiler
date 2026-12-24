@@ -231,7 +231,7 @@ fn generalize_world_line(
 }
 
 /// `generalize_world_line` on `line` itself: true when it keeps the line.
-fn generalize_world_line_in_place(
+pub(crate) fn generalize_world_line_in_place(
     line: &mut Vec<WorldPoint>,
     tolerance: f64,
     min_length: f64,
@@ -333,7 +333,7 @@ fn dedupe_adjacent_world(mut points: Vec<WorldPoint>) -> Vec<WorldPoint> {
     points
 }
 
-fn approx_world_point(left: WorldPoint, right: WorldPoint) -> bool {
+pub(crate) fn approx_world_point(left: WorldPoint, right: WorldPoint) -> bool {
     (left.x - right.x).abs() < 1e-9 && (left.y - right.y).abs() < 1e-9
 }
 

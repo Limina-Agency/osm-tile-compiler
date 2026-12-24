@@ -1,14 +1,12 @@
 //! Schema-neutral rendering for the OpenMapTiles profile.
 use super::{
     store::{AttrKey, AttrMap, AttrValue},
-    types::Feature,
+    types::{Feature, Name},
 };
 use crate::{
     compile_area::Region,
     coordinate_groups::*,
-    generalization::{
-        GeometryPolicy, generalize_world_geometry_with_policy, scaled_world_geometry_survives,
-    },
+    generalization::{GeometryPolicy, scaled_world_geometry_survives},
     tile_geometry::{TileGeometry, TilePoint, TileRingGroup},
     tile_slicer::*,
 };
@@ -39,14 +37,14 @@ pub(super) struct Record {
 /// the zoom it starts at; `attrs` picks those of one zoom. Takes the
 /// feature's attributes, so their strings move rather than copy.
 fn feature_attrs(
-    attrs: std::collections::BTreeMap<String, serde_json::Value>,
-    attr_minzoom: &std::collections::BTreeMap<String, u8>,
+    attrs: std::collections::BTreeMap<Name, serde_json::Value>,
+    attr_minzoom: &std::collections::BTreeMap<Name, u8>,
 ) -> Vec<(u8, AttrKey, AttrValue)> {
     attrs
         .into_iter()
         .filter_map(|(k, v)| {
             let value = match v {
-                serde_json::Value::String(v) => AttrValue::String(v),
+                serde_json::Value::String(v) => AttrValue::String(v.into()),
                 serde_json::Value::Bool(v) => AttrValue::Bool(v),
                 serde_json::Value::Number(v) => {
                     if let Some(i) = v.as_i64() {
@@ -65,13 +63,25 @@ fn feature_attrs(
                 attr_minzoom.get(&k).copied().unwrap_or(0)
             };
             // A known name is shared rather than copied for every record.
-            let key = match super::record_codec::attr_key_index(&k) {
-                Some(index) => Cow::Borrowed(super::record_codec::ATTR_KEYS[index]),
-                None => Cow::Owned(k),
+            let key = match k {
+                Cow::Borrowed(_) => k,
+                Cow::Owned(_) => match super::record_codec::attr_key_index(&k) {
+                    Some(index) => Cow::Borrowed(super::record_codec::ATTR_KEYS[index]),
+                    None => k,
+                },
             };
             Some((min_zoom, key, value))
         })
         .collect()
+}
+
+/// Which of a feature's attributes the records of a zoom have.
+#[derive(Clone, Copy, PartialEq)]
+enum IncludedAttrs {
+    /// As many as start at or below the zoom.
+    First(usize),
+    /// All of them, and so at every later zoom.
+    All,
 }
 
 fn attrs(all: &[(u8, AttrKey, AttrValue)], z: u8) -> AttrMap {
@@ -171,7 +181,9 @@ fn simple_ring_valid(points: &[WorldPoint]) -> bool {
 
 /// `simple_ring_valid` of the snapped points as floats.
 fn snapped_ring_valid(points: &[TilePoint]) -> bool {
-    points.len() >= 4 && closed_shell_valid(points.iter().map(|p| (p.x as f64, p.y as f64)))
+    points.len() >= 4
+        && super::polygon_validity::grid_ring_valid(points)
+            .unwrap_or_else(|| closed_shell_valid(points.iter().map(|p| (p.x as f64, p.y as f64))))
 }
 
 /// `polygon_valid` of the polygon `Polygon::new` builds from this exterior,
@@ -228,7 +240,8 @@ fn clip_valid_groups(
 /// write. `None` when neither applies, for the caller's own fallbacks.
 /// Coordinates are MVT units.
 fn snap_tile_slice(float_groups: Vec<WorldRingGroup>) -> Option<Option<TileGeometry>> {
-    if let Some(snapped) = pointwise_snap(&float_groups) {
+    let rounded = pointwise_snap(&float_groups);
+    if let Rounded::Valid(snapped) = rounded {
         return Some(Some(snapped));
     }
     let line = |r: &[WorldPoint]| {
@@ -247,16 +260,30 @@ fn snap_tile_slice(float_groups: Vec<WorldRingGroup>) -> Option<Option<TileGeome
     );
     #[cfg(feature = "benchmark-profiling")]
     super::store::snap_dump::record("groups", &input);
-    if let Some(fixed) = super::jts_buffer::snap_and_fix(&input) {
+    let fixed = match rounded {
+        // `snap_and_fix` would start by checking the same rings again.
+        Rounded::Invalid => super::jts_buffer::fix_and_reduce(&input),
+        _ => super::jts_buffer::snap_and_fix(&input),
+    };
+    if let Some(fixed) = fixed {
         let groups = super::store::from_grid_polygons(fixed);
         return Some((!groups.is_empty()).then_some(TileGeometry::Polygon(groups)));
     }
     node_valid_float_groups(float_groups).map(Some)
 }
 
-/// The pointwise-rounded groups, when every ring survives and the whole set
-/// stays valid.
-fn pointwise_snap(float_groups: &[WorldRingGroup]) -> Option<TileGeometry> {
+/// What `pointwise_snap` makes of a slice.
+enum Rounded {
+    /// Every ring survives and the whole set is valid.
+    Valid(TileGeometry),
+    /// Every ring survives, but the set is not valid.
+    Invalid,
+    /// A ring has no area left.
+    Collapsed,
+}
+
+/// Rounds the groups point by point onto the MVT grid.
+fn pointwise_snap(float_groups: &[WorldRingGroup]) -> Rounded {
     let snap_mvt_ring = |ring: &[WorldPoint], outer| {
         let rounded = ring
             .iter()
@@ -297,10 +324,11 @@ fn pointwise_snap(float_groups: &[WorldRingGroup]) -> Option<TileGeometry> {
                 .collect(),
         );
         if super::polygon_validity::is_valid(&geometry) {
-            return Some(TileGeometry::Polygon(snapped));
+            return Rounded::Valid(TileGeometry::Polygon(snapped));
         }
+        return Rounded::Invalid;
     }
-    None
+    Rounded::Collapsed
 }
 
 /// Pinned pointwise-valid shortcut followed by topology-preserving grid
@@ -308,7 +336,10 @@ fn pointwise_snap(float_groups: &[WorldRingGroup]) -> Option<TileGeometry> {
 /// check that reduction. All input coordinates are in MVT units.
 #[cfg(test)]
 pub(super) fn snap_float_polygon_groups(float_groups: Vec<WorldRingGroup>) -> Option<TileGeometry> {
-    pointwise_snap(&float_groups).or_else(|| node_valid_float_groups(float_groups))
+    match pointwise_snap(&float_groups) {
+        Rounded::Valid(snapped) => Some(snapped),
+        _ => node_valid_float_groups(float_groups),
+    }
 }
 
 // Match the pinned TiledGeometry X-stripe then Y-stripe clipping. Unlike a
@@ -621,69 +652,86 @@ fn node_valid_float_groups(mut float_groups: Vec<WorldRingGroup>) -> Option<Tile
     Some(TileGeometry::Polygon(groups))
 }
 
+/// Rounds a shell that needs no more clipping onto the MVT grid of tile `x`,
+/// `y`, point by point.
+fn round_shell(shell: &[WorldPoint], x: i32, y: i32) -> Rounded {
+    let (x, y) = (f64::from(x), f64::from(y));
+    let mut snapped = Vec::with_capacity(shell.len() + 1);
+    snapped.extend(shell.iter().map(|p| {
+        TilePoint::new(
+            floor_i32((p.x - x) * 4096. + 0.5),
+            floor_i32((p.y - y) * 4096. + 0.5),
+        )
+    }));
+    snapped.dedup();
+    if let Some(&first) = snapped.first()
+        && snapped.last() != Some(&first)
+    {
+        snapped.push(first);
+    }
+    let area = snapped
+        .windows(2)
+        .map(|p| p[0].x as i64 * p[1].y as i64 - p[1].x as i64 * p[0].y as i64)
+        .sum::<i64>();
+    if area == 0 || snapped.len() < 4 {
+        return Rounded::Collapsed;
+    }
+    if !snapped_ring_valid(&snapped) {
+        return Rounded::Invalid;
+    }
+    if area < 0 {
+        snapped.reverse();
+    }
+    Rounded::Valid(TileGeometry::Polygon(vec![TileRingGroup {
+        exterior: snapped,
+        holes: vec![],
+    }]))
+}
+
 /// One shell's slice for one tile, snapped as `snap_tile_slice` does:
 /// `Some(None)` when Planetiler's repair leaves nothing, `None` when this
 /// path cannot decide and the caller's fallbacks apply.
 fn clip_valid_shell(ring: &ColumnRing, rect: WorldRect, y: i32) -> Option<Option<TileGeometry>> {
     let clipped = column_ring_y(ring, rect);
-    let mut snapped = clipped
+    let known_invalid = match round_shell(&clipped, 0, y) {
+        Rounded::Valid(geometry) => return Some(Some(geometry)),
+        Rounded::Invalid => true,
+        Rounded::Collapsed => false,
+    };
+    if clipped.is_empty() {
+        return None;
+    }
+    let local = clipped
         .iter()
-        .map(|p| {
-            TilePoint::new(
-                floor_i32(p.x * 4096. + 0.5),
-                floor_i32((p.y - y as f64) * 4096. + 0.5),
-            )
-        })
+        .map(|p| WorldPoint::new(p.x * 4096., (p.y - y as f64) * 4096.))
         .collect::<Vec<_>>();
-    snapped.dedup();
-    let area = snapped
-        .windows(2)
-        .map(|p| p[0].x as i64 * p[1].y as i64 - p[1].x as i64 * p[0].y as i64)
-        .sum::<i64>();
-    if area == 0 || !snapped_ring_valid(&snapped) {
-        if clipped.is_empty() {
-            return None;
-        }
-        let local = clipped
-            .iter()
-            .map(|p| WorldPoint::new(p.x * 4096., (p.y - y as f64) * 4096.))
-            .collect::<Vec<_>>();
-        // GeoUtils.snapAndFixPolygon: the rounded ring is invalid, so JTS
-        // repairs the slice and reduces its precision.
-        let input = geo_types::MultiPolygon(vec![geo_types::Polygon::new(
-            geo_types::LineString::from(local.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>()),
-            vec![],
-        )]);
-        #[cfg(feature = "benchmark-profiling")]
-        super::store::snap_dump::record("shell", &input);
-        // A rounded ring of four points or more that is not valid is the one
-        // `snap_and_fix` would start by checking again.
-        let fixed = if snapped.len() >= 4 && area != 0 {
-            super::jts_buffer::fix_and_reduce(&input)
-        } else {
-            super::jts_buffer::snap_and_fix(&input)
-        };
-        if let Some(fixed) = fixed {
-            let groups = super::store::from_grid_polygons(fixed);
-            return Some((!groups.is_empty()).then_some(TileGeometry::Polygon(groups)));
-        }
-        let float_groups = if simple_ring_valid(&local) {
-            vec![WorldRingGroup {
-                exterior: local,
-                holes: vec![],
-            }]
-        } else {
-            super::float_repair::repair_groups_with_provenance(&local)?
-        };
-        return node_valid_float_groups(float_groups).map(Some);
+    // GeoUtils.snapAndFixPolygon: the rounded ring is invalid, so JTS
+    // repairs the slice and reduces its precision.
+    let input = geo_types::MultiPolygon(vec![geo_types::Polygon::new(
+        geo_types::LineString::from(local.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>()),
+        vec![],
+    )]);
+    #[cfg(feature = "benchmark-profiling")]
+    super::store::snap_dump::record("shell", &input);
+    let fixed = if known_invalid {
+        // `snap_and_fix` would start by checking the same ring again.
+        super::jts_buffer::fix_and_reduce(&input)
+    } else {
+        super::jts_buffer::snap_and_fix(&input)
+    };
+    if let Some(fixed) = fixed {
+        let groups = super::store::from_grid_polygons(fixed);
+        return Some((!groups.is_empty()).then_some(TileGeometry::Polygon(groups)));
     }
-    if area < 0 {
-        snapped.reverse();
-    }
-    Some(Some(TileGeometry::Polygon(vec![TileRingGroup {
-        exterior: snapped,
-        holes: vec![],
-    }])))
+    let float_groups = if simple_ring_valid(&local) {
+        vec![WorldRingGroup {
+            exterior: local,
+            holes: vec![],
+        }]
+    } else {
+        super::float_repair::repair_groups_with_provenance(&local)?
+    };
+    node_valid_float_groups(float_groups).map(Some)
 }
 
 // Restrict the pre-snap repair to a single contained polygon whose shell has
@@ -819,9 +867,9 @@ fn label_grid_cell(point: WorldPoint, zoom: u8, pixels: f64) -> Option<(i32, i32
     Some(((x / size).floor() as i32, (point.y / size).floor() as i32))
 }
 
-// Zoom-independent world coordinates in [0, 1]; `scale_world` applies 2^zoom.
-// Multiplying the projected value by a power of two is the last operation at
-// every zoom, so projecting once is bit-identical to projecting per zoom.
+// Zoom-independent world coordinates in [0, 1]; each zoom multiplies
+// them by 2^zoom. That is the last operation at every zoom and exact, so
+// projecting once is bit-identical to projecting per zoom.
 fn feature_unit_geometry(feature: &Feature) -> Option<WorldGeometry> {
     if let Some(point) = feature.world_point {
         return Some(WorldGeometry::Point(vec![WorldPoint::new(
@@ -871,28 +919,6 @@ fn feature_unit_geometry(feature: &Feature) -> Option<WorldGeometry> {
             Some(WorldGeometry::Polygon(p.0.iter().map(polygon).collect()))
         }
         _ => None,
-    }
-}
-
-fn scale_world(unit: &WorldGeometry, zoom: u8) -> WorldGeometry {
-    let scale = f64::from(1u32 << zoom);
-    let ring = |r: &Vec<WorldPoint>| -> Vec<WorldPoint> {
-        r.iter()
-            .map(|p| WorldPoint::new(p.x * scale, p.y * scale))
-            .collect()
-    };
-    match unit {
-        WorldGeometry::Point(points) => WorldGeometry::Point(ring(points)),
-        WorldGeometry::Line(lines) => WorldGeometry::Line(lines.iter().map(ring).collect()),
-        WorldGeometry::Polygon(groups) => WorldGeometry::Polygon(
-            groups
-                .iter()
-                .map(|g| WorldRingGroup {
-                    exterior: ring(&g.exterior),
-                    holes: g.holes.iter().map(ring).collect(),
-                })
-                .collect(),
-        ),
     }
 }
 
@@ -1078,8 +1104,9 @@ pub(super) fn emit_records(
 ) -> Result<(), String> {
     let unit_geometry = std::cell::OnceCell::new();
     let simplified = std::cell::OnceCell::new();
+    let simplified_lines = std::cell::OnceCell::new();
     let unit_source = std::cell::OnceCell::new();
-    let all_attrs = std::cell::OnceCell::new();
+    let mut all_attrs = None;
     // Only consulted with a min-size source geometry, so the attribute is
     // looked up only then.
     let university_min_size = feature.min_size_source_geometry.is_some()
@@ -1090,9 +1117,14 @@ pub(super) fn emit_records(
     // attributes of a zoom are those starting at or below it, so the same
     // count means the same ones. `_numpoints` differs by zoom, so a feature
     // with it builds every zoom's map anew.
-    let mut previous_attrs: Option<(usize, AttrMap)> = None;
+    let mut previous_attrs: Option<(IncludedAttrs, AttrMap)> = None;
     let mut attrs_version = 0u32;
     let zooms = feature.min_zoom.max(minzoom)..=feature.max_zoom.min(maxzoom);
+    // Borrowed for a layer of the table, so that its records do not copy it.
+    let layer = match super::record_codec::layer_id(&feature.layer) {
+        Some(id) => Cow::Borrowed(super::record_codec::LAYER_NAMES[usize::from(id)]),
+        None => feature.layer.clone(),
+    };
     for z in zooms.clone() {
         let (size, tolerance) = feature.thresholds(z, maxzoom);
         let policy = GeometryPolicy {
@@ -1138,21 +1170,17 @@ pub(super) fn emit_records(
         let Some(unit) = unit_geometry.get_or_init(|| feature_unit_geometry(&feature)) else {
             continue;
         };
-        let simplify_policy = GeometryPolicy {
-            min_line_length: 0.0,
-            min_polygon_area: 0.0,
-            min_hole_area_world: 0.0,
-            ..policy
+        // One pass over the rings or lines serves every zoom.
+        let zoom_tolerances = || {
+            zooms.clone().map(|z| {
+                let (_, tolerance) = feature.thresholds(z, maxzoom);
+                (f64::from(1u32 << z), tolerance / 256.)
+            })
         };
         let (mut world, num_points) = match unit {
             WorldGeometry::Polygon(groups) => {
-                // One pass over the rings serves every zoom.
                 let simplified = simplified.get_or_init(|| {
-                    let zooms = zooms.clone().map(|z| {
-                        let (_, tolerance) = feature.thresholds(z, maxzoom);
-                        (f64::from(1u32 << z), tolerance / 256.)
-                    });
-                    super::simplify::SimplifiedPolygons::new(groups, zooms)
+                    super::simplify::SimplifiedPolygons::new(groups, zoom_tolerances())
                 });
                 // The upstream group extractor filters each simplified shell,
                 // not the sum of several disconnected islands.
@@ -1164,27 +1192,20 @@ pub(super) fn emit_records(
                 orient_like_planetiler(&mut groups);
                 (WorldGeometry::Polygon(groups), num_points)
             }
-            other => {
-                let Some(mut world) =
-                    generalize_world_geometry_with_policy(simplify_policy, scale_world(other, z))
-                        .geometry
-                else {
-                    continue;
-                };
-                let num_points = match &world {
-                    WorldGeometry::Point(p) => p.len(),
-                    WorldGeometry::Line(lines) => lines.iter().map(Vec::len).sum(),
-                    WorldGeometry::Polygon(_) => 0,
-                };
-                if let WorldGeometry::Line(lines) = &mut world {
-                    lines.retain(|line| {
-                        line.windows(2)
-                            .map(|p| (p[0].x - p[1].x).hypot(p[0].y - p[1].y))
-                            .sum::<f64>()
-                            >= size / 256.0
-                    });
-                }
-                (world, num_points)
+            WorldGeometry::Line(lines) => {
+                let simplified = simplified_lines.get_or_init(|| {
+                    super::simplify::SimplifiedLines::new(lines, zoom_tolerances())
+                });
+                let (lines, num_points) =
+                    simplified.at(f64::from(1u32 << z), tolerance / 256., size / 256.);
+                (WorldGeometry::Line(lines), num_points)
+            }
+            WorldGeometry::Point(points) => {
+                let scale = f64::from(1u32 << z);
+                let scaled = points
+                    .iter()
+                    .map(|p| WorldPoint::new(p.x * scale, p.y * scale));
+                (WorldGeometry::Point(scaled.collect()), points.len())
             }
         };
         let label_point = match &world {
@@ -1218,16 +1239,27 @@ pub(super) fn emit_records(
         let maxy = ((bottom + slice_buffer).floor() as i32)
             .min(south_row)
             .min(max);
-        let all = all_attrs.get_or_init(|| {
+        let (all, numpoints) = all_attrs.get_or_insert_with(|| {
             let attrs = source_attrs.take().unwrap_or_default();
             let all = feature_attrs(attrs, &feature.attr_minzoom);
             let numpoints = all.iter().any(|(_, key, _)| *key == "_numpoints");
             (all, numpoints)
         });
-        let (all, numpoints) = (&all.0, all.1);
-        let included = all.iter().filter(|(min_zoom, ..)| z >= *min_zoom).count();
+        let numpoints = *numpoints;
+        let count = all.iter().filter(|(min_zoom, ..)| z >= *min_zoom).count();
+        let included = match &previous_attrs {
+            Some((IncludedAttrs::All, _)) => IncludedAttrs::All,
+            _ if count == all.len() && !numpoints => IncludedAttrs::All,
+            _ => IncludedAttrs::First(count),
+        };
         let attributes = match previous_attrs.take() {
-            Some((count, attributes)) if !numpoints && count == included => attributes,
+            Some((previous, attributes)) if !numpoints && previous == included => attributes,
+            _ if included == IncludedAttrs::All => {
+                attrs_version += 1;
+                // No later zoom has others, so the map takes them.
+                let all = std::mem::take(all).into_iter();
+                AttrMap::from_sorted(all.map(|(_, key, value)| (key, value)).collect())
+            }
             _ => {
                 attrs_version += 1;
                 let mut attributes = attrs(all, z);
@@ -1255,10 +1287,7 @@ pub(super) fn emit_records(
             tile_id: 0,
             zoom: z,
             id: feature.id,
-            layer: match super::record_codec::layer_id(&feature.layer) {
-                Some(id) => Cow::Borrowed(super::record_codec::LAYER_NAMES[usize::from(id)]),
-                None => Cow::Owned(feature.layer.clone()),
-            },
+            layer: layer.clone(),
             geometry: TileGeometry::Point(Vec::new()),
             attrs: attributes,
             sort_key: feature.sort_key,
@@ -1281,14 +1310,26 @@ pub(super) fn emit_records(
                 .collect::<Vec<_>>(),
             _ => Vec::new(),
         };
+        // A polygon that is one shell, which a tile that holds all of it only
+        // has to round.
+        let shell = match &world {
+            WorldGeometry::Polygon(groups) => match &groups[..] {
+                [group] if group.holes.is_empty() => Some(&group.exterior[..]),
+                _ => None,
+            },
+            _ => None,
+        };
         for x in columns {
             // Work shared by every tile of the column: X stripes of polygon
             // rings, or the line segments that can reach the column.
             let (min_x, max_x) = (x as f64 - slice_buffer, x as f64 + 1.0 + slice_buffer);
-            let mut column = Vec::new();
+            let column = std::cell::OnceCell::new();
+            // As `column_ring` decides that it has nothing to clip.
+            let xf = f64::from(x);
+            let shell = shell.filter(|_| left - xf >= min_x - xf && right - xf <= max_x - xf);
             let mut segments = Vec::new();
             match &world {
-                WorldGeometry::Polygon(groups) => {
+                WorldGeometry::Polygon(_) => {
                     // Every tile of the column would be skipped below.
                     if group_bounds
                         .iter()
@@ -1296,7 +1337,6 @@ pub(super) fn emit_records(
                     {
                         continue;
                     }
-                    column = polygon_column(groups, &group_bounds, min_x, max_x, x);
                 }
                 WorldGeometry::Line(lines) => {
                     segments = lines
@@ -1373,7 +1413,17 @@ pub(super) fn emit_records(
                         {
                             continue;
                         }
-                        polygon_tile(groups, &column, rect, x, y)
+                        let whole = shell
+                            .filter(|_| top >= rect.min_y && bottom <= rect.max_y)
+                            .map(|shell| round_shell(shell, x, y));
+                        if let Some(Rounded::Valid(geometry)) = whole {
+                            Some(geometry)
+                        } else {
+                            let column = column.get_or_init(|| {
+                                polygon_column(groups, &group_bounds, min_x, max_x, x)
+                            });
+                            polygon_tile(groups, column, rect, x, y)
+                        }
                     }
                 };
                 if let Some(geometry) = geometry {
@@ -2780,7 +2830,7 @@ mod tests {
             id: 4237118102,
             osm_id: 423711810,
             kind: super::super::types::SourceKind::Way,
-            source_layer: String::new(),
+            source_layer: "".into(),
             tags: BTreeMap::new().into(),
             geometry: geometry.clone(),
             relations: vec![],
@@ -3055,7 +3105,7 @@ mod tests {
                 id,
                 osm_id: (id / 10) as i64,
                 kind: super::super::types::SourceKind::Node,
-                source_layer: String::new(),
+                source_layer: "".into(),
                 tags: BTreeMap::new().into(),
                 geometry: geometry.clone(),
                 relations: vec![],
@@ -3918,7 +3968,7 @@ mod tests {
                 id: way * 10 + 2,
                 osm_id: way as i64,
                 kind: SourceKind::Way,
-                source_layer: String::new(),
+                source_layer: "".into(),
                 tags: [("addr:housenumber", "1")].into(),
                 geometry: Geometry::Polygon(Polygon::new(LineString::from(ring), vec![])),
                 relations: vec![],

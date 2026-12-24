@@ -19,7 +19,7 @@
 //! The index is a short header and a zstd stream of tile entries in tile
 //! order; both the index and the old archive are read in step with the tiles
 //! being encoded, so the cache costs little memory.
-use super::store::EncodedRecord;
+use super::store::RecordRef;
 use crate::archive::{ArchiveReader, Entry};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -84,7 +84,7 @@ pub(super) fn layer_key(
     tile_id: u64,
     top: u8,
     name: &str,
-    records: &[EncodedRecord],
+    records: &[RecordRef],
 ) -> Result<Key, String> {
     let mut hash = Sha256::new();
     hash.update((FINGERPRINT.len() as u64).to_le_bytes());
@@ -101,7 +101,7 @@ pub(super) fn layer_key(
         bytes.clear();
         for record in records {
             payload.clear();
-            record.payload.join(payload)?;
+            super::record_codec::join_parts(record.parts(), payload)?;
             bytes.extend_from_slice(&record.key.sort_key.to_le_bytes());
             bytes.extend_from_slice(&record.key.id.to_le_bytes());
             bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
