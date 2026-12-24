@@ -46,7 +46,7 @@ fn feature_attrs(
         .into_iter()
         .filter_map(|(k, v)| {
             let value = match v {
-                serde_json::Value::String(v) => AttrValue::String(v),
+                serde_json::Value::String(v) => AttrValue::String(v.into()),
                 serde_json::Value::Bool(v) => AttrValue::Bool(v),
                 serde_json::Value::Number(v) => {
                     if let Some(i) = v.as_i64() {
