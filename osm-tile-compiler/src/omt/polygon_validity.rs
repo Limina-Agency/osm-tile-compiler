@@ -168,15 +168,18 @@ pub(super) fn shell_valid(ring: &[Coord<f64>]) -> bool {
     ring.is_empty() || ring_points_valid(ring) && !ring_points_self_intersect(ring)
 }
 
-/// [`shell_valid`] of a small ring on the tile grid, whose tests are exact in
+/// The longest ring `grid_ring_valid` decides, in segments. Comparing every
+/// pair of so few is faster than sorting them for a sweep.
+const GRID_RING_SEGMENTS: usize = 256;
+
+/// [`shell_valid`] of a ring on the tile grid, whose tests are exact in
 /// integers; most rings of a tile are a building of a few corners. `None` for
 /// one that is not closed, repeats a point in a row, has more than
-/// `SMALL_RING_SEGMENTS` or reaches past the coordinates that products of
-/// differences fit an `i64` for.
+/// `GRID_RING_SEGMENTS` or reaches past the coordinates an `i16` holds.
 pub(super) fn grid_ring_valid(ring: &[TilePoint]) -> Option<bool> {
-    const REACH: std::ops::Range<i32> = -(1 << 28)..1 << 28;
+    const REACH: std::ops::RangeInclusive<i32> = i16::MIN as i32..=i16::MAX as i32;
     let n = ring.len().checked_sub(1)?;
-    if !(3..=SMALL_RING_SEGMENTS).contains(&n)
+    if !(3..=GRID_RING_SEGMENTS).contains(&n)
         || ring[0] != ring[n]
         || !ring
             .iter()
@@ -184,11 +187,10 @@ pub(super) fn grid_ring_valid(ring: &[TilePoint]) -> Option<bool> {
     {
         return None;
     }
-    let step = |a: TilePoint, b: TilePoint| (i64::from(b.x - a.x), i64::from(b.y - a.y));
     let (mut left, mut right, mut rises) = (false, false, 0);
-    let mut before = step(ring[n - 1], ring[n]);
+    let mut before = grid_step(ring[n - 1], ring[n]);
     for pair in ring.windows(2) {
-        let after = step(pair[0], pair[1]);
+        let after = grid_step(pair[0], pair[1]);
         if after == (0, 0) {
             return None;
         }
@@ -208,20 +210,14 @@ pub(super) fn grid_ring_valid(ring: &[TilePoint]) -> Option<bool> {
     }
     // Neighbours meet only at the point they share, so what is left are the
     // other pairs, which must not meet at all.
+    if n > SMALL_RING_SEGMENTS {
+        return Some(others_apart(ring));
+    }
     let mut boxes = [[0; 4]; SMALL_RING_SEGMENTS];
     for (b, pair) in boxes.iter_mut().zip(ring.windows(2)) {
         let (p, q) = (pair[0], pair[1]);
         *b = [p.x.min(q.x), p.x.max(q.x), p.y.min(q.y), p.y.max(q.y)];
     }
-    // Whether both ends of segment `j` are on one side of segment `i`.
-    let beside = |i: usize, j: usize| {
-        let along = step(ring[i], ring[i + 1]);
-        let side = |p: TilePoint| {
-            let to = step(ring[i], p);
-            (along.0 * to.1 - along.1 * to.0).signum()
-        };
-        side(ring[j]) * side(ring[j + 1]) > 0
-    };
     for i in 0..n {
         let [a_min_x, a_max_x, a_min_y, a_max_y] = boxes[i];
         // The last segment is a neighbour of the first.
@@ -234,14 +230,79 @@ pub(super) fn grid_ring_valid(ring: &[TilePoint]) -> Option<bool> {
                 & (a_min_x <= b_max_x)
                 & (b_min_y <= a_max_y)
                 & (a_min_y <= b_max_y)
-                && !beside(i, j)
-                && !beside(j, i)
+                && !beside(ring, i, j)
+                && !beside(ring, j, i)
             {
                 return Some(false);
             }
         }
     }
     Some(true)
+}
+
+/// Whether both ends of segment `j` of a ring `grid_ring_valid` takes are on
+/// one side of the line through segment `i`.
+fn beside(ring: &[TilePoint], i: usize, j: usize) -> bool {
+    let along = grid_step(ring[i], ring[i + 1]);
+    let side = |p: TilePoint| {
+        let to = grid_step(ring[i], p);
+        (along.0 * to.1 - along.1 * to.0).signum()
+    };
+    side(ring[j]) * side(ring[j + 1]) > 0
+}
+
+fn grid_step(a: TilePoint, b: TilePoint) -> (i64, i64) {
+    (i64::from(b.x - a.x), i64::from(b.y - a.y))
+}
+
+/// How many boxes `others_apart` compares at once.
+const BOX_LANES: usize = 16;
+
+/// Whether no two segments of a closed ring meet, neighbours aside; for more
+/// segments than are quickly compared one by one.
+fn others_apart(ring: &[TilePoint]) -> bool {
+    const ROOM: usize = GRID_RING_SEGMENTS + BOX_LANES;
+    let n = ring.len() - 1;
+    // The segments' boxes, and past them boxes that meet none. A coordinate
+    // fits, as `grid_ring_valid` checked.
+    let (mut min_x, mut max_x) = ([i16::MAX; ROOM], [i16::MIN; ROOM]);
+    let (mut min_y, mut max_y) = ([i16::MAX; ROOM], [i16::MIN; ROOM]);
+    for (i, pair) in ring.windows(2).enumerate() {
+        let (p, q) = (pair[0], pair[1]);
+        (min_x[i], max_x[i]) = (p.x.min(q.x) as i16, p.x.max(q.x) as i16);
+        (min_y[i], max_y[i]) = (p.y.min(q.y) as i16, p.y.max(q.y) as i16);
+    }
+    for i in 0..n {
+        let (a_min_x, a_max_x, a_min_y, a_max_y) = (min_x[i], max_x[i], min_y[i], max_y[i]);
+        // The last segment is a neighbour of the first.
+        let end = n - usize::from(i == 0);
+        for first in (i + 2..end).step_by(BOX_LANES) {
+            // Without branches, so that it compiles to vector instructions.
+            let lanes = |bounds: &[i16; ROOM]| -> [i16; BOX_LANES] {
+                std::array::from_fn(|lane| bounds[first + lane])
+            };
+            let (b_min_x, b_max_x) = (lanes(&min_x), lanes(&max_x));
+            let (b_min_y, b_max_y) = (lanes(&min_y), lanes(&max_y));
+            let mut meets = [false; BOX_LANES];
+            for lane in 0..BOX_LANES {
+                meets[lane] = (b_min_x[lane] <= a_max_x)
+                    & (a_min_x <= b_max_x[lane])
+                    & (b_min_y[lane] <= a_max_y)
+                    & (a_min_y <= b_max_y[lane]);
+            }
+            if meets == [false; BOX_LANES] {
+                continue;
+            }
+            // Segments whose boxes meet do too, unless one is beside the
+            // other's line.
+            for (j, _) in (first..end).zip(meets).filter(|(_, meets)| *meets) {
+                if !beside(ring, i, j) && !beside(ring, j, i) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// geo's per-ring checks other than self-intersection: at least four distinct
@@ -782,12 +843,12 @@ mod tests {
     #[test]
     fn grid_ring_valid_matches_shell_valid() {
         let mut rng = Lcg(23);
-        let (mut valid, mut invalid, mut convex) = (0, 0, 0);
-        for round in 0..200_000 {
+        let (mut valid, mut invalid, mut convex, mut long) = (0, 0, 0, 0);
+        for round in 0..100_000 {
             // Small grids make touching, collinear and folded rings; on the
             // large ones short rings are mostly simple.
             let grid = [3, 5, 9, 40, 5000][round % 5];
-            let count = 3 + rng.next([3, 6, 12, 32][round % 4]) as usize;
+            let count = 3 + rng.next([3, 6, 12, 32, 280][round % 7 % 5]) as usize;
             let mut ring = Vec::<TilePoint>::new();
             for _ in 0..count {
                 let coordinate = |rng: &mut Lcg| rng.next(grid) as i32 - 64;
@@ -807,7 +868,7 @@ mod tests {
                 ring.push(ring[0]);
             }
             let Some(actual) = grid_ring_valid(&ring) else {
-                assert!(ring.len() < 4 || ring.len() > SMALL_RING_SEGMENTS + 1);
+                assert!(ring.len() < 4 || ring.len() > GRID_RING_SEGMENTS + 1);
                 continue;
             };
             let floats = ring
@@ -819,12 +880,13 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(actual, shell_valid(&floats), "{ring:?}");
             convex += usize::from(actual && ring.len() <= 5);
+            long += usize::from(actual && ring.len() > SMALL_RING_SEGMENTS + 1);
             valid += usize::from(actual);
             invalid += usize::from(!actual);
         }
         assert!(
-            valid > 10_000 && invalid > 10_000 && convex > 1_000,
-            "{valid} valid, {invalid} invalid, {convex} convex"
+            valid > 10_000 && invalid > 10_000 && convex > 1_000 && long > 500,
+            "{valid} valid, {invalid} invalid, {convex} convex, {long} long"
         );
     }
     /// A random ring of 3..=`extra` + 2 points on a `grid` x `grid` lattice of
