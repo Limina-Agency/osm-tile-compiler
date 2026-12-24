@@ -26,14 +26,15 @@ concurrency:
 
 env:
   # Two rounds of branches merged on main, and all three.
-  OLD_REF: 6ea77c8
-  NEW_REF: 42e4180
+  # Quoted and whole: 42e4180 alone is read as a number.
+  OLD_REF: "6ea77c833d23cf308f2bf3f1cd852b77fa1ab8d5"
+  NEW_REF: "42e418020de3fd66a84a8793d994d6a3f96fef20"
   # Both built as release.yml builds them.
   BUILD_OLD: pgo
   BUILD_NEW: pgo
   # The splitter is main's for both.
-  INGEST_OLD_REF: 98c5c01
-  INGEST_NEW_REF: 98c5c01
+  INGEST_OLD_REF: "98c5c01"
+  INGEST_NEW_REF: "98c5c01"
   # GWDG's mirror of download.geofabrik.de, which refuses or slows runners.
   URL: https://ftp5.gwdg.de/pub/misc/openstreetmap/download.geofabrik.de/europe-latest.osm.pbf
   SHARDS: "64"
