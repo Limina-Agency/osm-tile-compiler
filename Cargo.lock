@@ -1943,10 +1943,9 @@ dependencies = [
 [[package]]
 name = "osm-pbf-ingest"
 version = "0.8.0"
-source = "git+https://github.com/Limina-Agency/osm-pbf-ingest?rev=73907e7881769b6b2ab83c59eef99847bbf0961c#73907e7881769b6b2ab83c59eef99847bbf0961c"
+source = "git+https://github.com/Limina-Agency/osm-pbf-ingest?rev=e452bb9f8ef45c6dc8fcce0b7692a114cde13bb5#e452bb9f8ef45c6dc8fcce0b7692a114cde13bb5"
 dependencies = [
  "buffa",
- "compact_str",
  "crossbeam-channel",
  "flate2",
  "libc",

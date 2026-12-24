@@ -53,7 +53,7 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 
-# For measuring only: the node lookups of osm-pbf-ingest's perf/node-lookups,
-# until a release has them.
+# For measuring only: osm-pbf-ingest's perf/inflate-and-tags (which has its
+# perf/node-lookups), until a release has them.
 [patch.crates-io]
-osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", rev = "73907e7881769b6b2ab83c59eef99847bbf0961c" }
+osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", rev = "e452bb9f8ef45c6dc8fcce0b7692a114cde13bb5" }
