@@ -37,6 +37,13 @@
   final merge hands whole tiles to the encoder threads instead of merging
   every record on one. The sort's temporary files are 9% smaller. Archives are
   byte-identical. A sort directory kept from an older build is not resumed.
+- Compiles take about 3% less CPU again (Małopolskie: 36.7 to 35.7 s).
+  An object's tags pass from the reader to the profile as they are, without a
+  string for every key and value; the reader inflates blobs with libdeflate
+  (osm-pbf-ingest 0.9.0); and the final merge keeps the
+  keys it groups a layer by in one buffer, writes lines without copying them
+  first, and writes all layers of a tile with one writer. Archives are
+  byte-identical.
 
 ### Fixed
 
