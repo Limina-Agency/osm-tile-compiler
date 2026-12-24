@@ -12,6 +12,7 @@ use geo::{
 };
 use geo_types::{Coord, LineString, MultiPolygon, Polygon};
 
+use super::box_sweep::{BoxSweep, segment_box};
 use crate::tile_geometry::TilePoint;
 
 /// Same result as geo's `MultiPolygon::is_valid`.
@@ -444,48 +445,9 @@ pub(super) fn total_order(v: f64) -> u64 {
     (bits ^ ((((bits >> 63) as u64) >> 1) as i64)) as u64 ^ (1 << 63)
 }
 
-/// The sweep order of box `index` with the least x of `v`, equal ones by index,
-/// which its low half gives back. One integer sorts without branches.
-pub(super) fn sweep_order(v: f64, index: u32) -> u128 {
-    u128::from(total_order(v)) << 32 | u128::from(index)
-}
-
 /// The bounding box of a segment: minimum and maximum x, minimum and maximum y.
-fn segment_box(line: &Line<f64>) -> [f64; 4] {
-    [
-        line.start.x.min(line.end.x),
-        line.start.x.max(line.end.x),
-        line.start.y.min(line.end.y),
-        line.start.y.max(line.end.y),
-    ]
-}
-
-/// Calls `visit` with every pair of boxes that meet, touching included, until
-/// it returns false. The boxes are swept by minimum x; which of two with the
-/// same one comes first makes no difference to the pairs.
-fn box_pairs(boxes: &[[f64; 4]], mut visit: impl FnMut(usize, usize) -> bool) {
-    let mut order = (0u32..)
-        .zip(boxes)
-        .map(|(i, b)| sweep_order(b[0], i))
-        .collect::<Vec<_>>();
-    order.sort_unstable();
-    let sorted = order
-        .iter()
-        .map(|&k| boxes[k as u32 as usize])
-        .collect::<Vec<_>>();
-    for (i, a) in sorted.iter().enumerate() {
-        for (b, &other) in sorted[i + 1..].iter().zip(&order[i + 1..]) {
-            if b[0] > a[1] {
-                break;
-            }
-            if b[2] <= a[3]
-                && a[2] <= b[3]
-                && !visit(order[i] as u32 as usize, other as u32 as usize)
-            {
-                return;
-            }
-        }
-    }
+fn line_box(line: &Line<f64>) -> [f64; 4] {
+    segment_box([line.start.x, line.start.y], [line.end.x, line.end.y])
 }
 
 fn ring_points_self_intersect(ring: &[Coord<f64>]) -> bool {
@@ -497,7 +459,7 @@ fn ring_points_self_intersect(ring: &[Coord<f64>]) -> bool {
         for (i, w) in ring.windows(2).enumerate() {
             let line = Line::new(w[0], w[1]);
             lines[i] = line;
-            boxes[i] = segment_box(&line);
+            boxes[i] = line_box(&line);
         }
         for i in 0..segments {
             let [a_min_x, a_max_x, a_min_y, a_max_y] = boxes[i];
@@ -516,15 +478,9 @@ fn ring_points_self_intersect(ring: &[Coord<f64>]) -> bool {
         return false;
     }
     let line = |i: usize| Line::new(ring[i], ring[i + 1]);
-    let boxes = (0..ring.len() - 1)
-        .map(|i| segment_box(&line(i)))
-        .collect::<Vec<_>>();
-    let mut meet = false;
-    box_pairs(&boxes, |i, j| {
-        meet = ring_segments_meet(&line(i), &line(j));
-        !meet
-    });
-    meet
+    let mut boxes = BoxSweep::new((0..ring.len() - 1).map(|i| line_box(&line(i))));
+    let apart = |i, j| (!ring_segments_meet(&line(i), &line(j))).then_some(());
+    boxes.pairs(apart).is_none()
 }
 
 enum Sweep {
@@ -617,7 +573,7 @@ fn sweep_rings(
     let mut boxes = Vec::with_capacity(count);
     for (ring, points) in rings.iter().enumerate() {
         for (index, line) in points.lines().enumerate() {
-            let b = segment_box(&line);
+            let b = line_box(&line);
             if window.is_none_or(|w| b[1] >= w.0 && b[3] >= w.1 && b[0] <= w.2 && b[2] <= w.3) {
                 segments.push((line, ring as u32, index as u32));
                 boxes.push(b);
@@ -627,11 +583,8 @@ fn sweep_rings(
     let mut touches = Vec::<Touch>::new();
     let mut unclear = false;
     let mut invalid = false;
-    box_pairs(&boxes, |i, j| {
+    let visit = |i: usize, j: usize| {
         let ((a, a_ring, a_index), (b, b_ring, b_index)) = (&segments[i], &segments[j]);
-        if split.is_some_and(|k| (*a_ring < k as u32) == (*b_ring < k as u32)) {
-            return true;
-        }
         if a_ring == b_ring {
             invalid = ring_segments_meet(a, b);
         } else if a.intersects(b) {
@@ -649,7 +602,7 @@ fn sweep_rings(
                 && b2 != Orientation::Collinear
                 && a1 != a2
                 && b1 != b2;
-            let (p, q) = (boxes[i], boxes[j]);
+            let (p, q) = (line_box(a), line_box(b));
             let overlap = a.start != a.end
                 && b.start != b.end
                 && b1 == Orientation::Collinear
@@ -695,8 +648,17 @@ fn sweep_rings(
                 });
             }
         }
-        !invalid
-    });
+        (!invalid).then_some(())
+    };
+    let mut boxes = BoxSweep::new(boxes.into_iter());
+    // Stops at the first pair that is not valid, which `invalid` tells.
+    let _ = match split {
+        Some(ring) => {
+            let second = segments.partition_point(|s| s.1 < ring as u32);
+            boxes.pairs_across(second, visit)
+        }
+        None => boxes.pairs(visit),
+    };
     if invalid {
         return Sweep::Invalid;
     }
