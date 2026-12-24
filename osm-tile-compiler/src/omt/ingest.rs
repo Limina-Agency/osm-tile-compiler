@@ -29,9 +29,9 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-fn tags(input: &NodeTags) -> Tags {
-    // The reader's tags are sorted by key, each key once.
-    Tags::from_sorted(input.iter())
+fn tags(input: NodeTags) -> Tags {
+    let (text, ends) = input.into_parts();
+    Tags::from_parts(text, ends)
 }
 fn encoded_id(id: i64, kind: SourceKind) -> Result<u64, String> {
     let id = u64::try_from(id).map_err(|_| format!("Negative OSM ID {id} is unsupported"))?;
@@ -963,7 +963,7 @@ impl<P: Profile> Pass2Sink for SourceSink<'_, P> {
     fn on_node_batch(&mut self, batch: NodeBatch) -> Result<(), String> {
         for n in &batch.nodes {
             if is_junction(&n.tags) && self.index.node_in_area(n) {
-                let source = node_source(n)?;
+                let source = node_source(n.clone())?;
                 Arc::make_mut(&mut self.junction_ids).insert(n.node_id);
                 self.junctions.insert(n.node_id, source);
             }
@@ -980,13 +980,13 @@ fn is_junction(tags: &NodeTags) -> bool {
     tags.get("highway") == Some("motorway_junction")
 }
 
-fn node_source(n: &NormalizedNode) -> Result<Source, String> {
+fn node_source(n: NormalizedNode) -> Result<Source, String> {
     Ok(Source {
         id: encoded_id(n.node_id, SourceKind::Node)?,
         osm_id: n.node_id,
         kind: SourceKind::Node,
         source_layer: "osm".into(),
-        tags: tags(&n.tags),
+        tags: tags(n.tags),
         geometry: Geometry::Point(Point::new(n.lng, n.lat)),
         relations: vec![],
     })
@@ -1002,9 +1002,9 @@ impl<P> Job<P> {
         let base = self.ordinal;
         match self.task {
             Task::Nodes(batch) => {
-                for (position, n) in batch.nodes.iter().enumerate() {
+                for (position, n) in batch.nodes.into_iter().enumerate() {
                     // Junction nodes are emitted by `SourceSink::finish`.
-                    if n.tags.is_empty() || is_junction(&n.tags) || !self.index.node_in_area(n) {
+                    if n.tags.is_empty() || is_junction(&n.tags) || !self.index.node_in_area(&n) {
                         continue;
                     }
                     let _ = position;
@@ -1178,15 +1178,15 @@ impl Index {
             .iter()
             .map(|membership| {
                 let relation = &self.prepared.supported_relations[membership.relation as usize];
-                let mut t = tags(&relation.tags);
-                t.insert("_id".into(), relation.relation_id.to_string());
-                t.insert(
-                    "_role".into(),
-                    relation.members[membership.member as usize]
-                        .role
-                        .to_string(),
+                let id = relation.relation_id.to_string();
+                let role = relation.members[membership.member as usize].role;
+                // The relation's tags, with these two set.
+                let mut pairs = vec![("_id", id.as_str()), ("_role", role.as_str())];
+                pairs.extend(
+                    (relation.tags.iter()).filter(|(key, _)| !matches!(*key, "_id" | "_role")),
                 );
-                t
+                pairs.sort_unstable_by_key(|&(key, _)| key);
+                Tags::from_sorted(pairs.iter().copied())
             })
             .collect()
     }
@@ -1286,7 +1286,7 @@ impl Index {
                 osm_id: way.way_id,
                 kind: SourceKind::Way,
                 source_layer: "osm".into(),
-                tags: tags(&way.tags),
+                tags: tags(way.tags),
                 geometry: Geometry::LineString(LineString::new(coords)),
                 relations: self.memberships(way.way_id, &mut membership_hint),
             };
@@ -1349,7 +1349,7 @@ impl Index {
             osm_id: relation.relation_id,
             kind: SourceKind::Relation,
             source_layer: "osm".into(),
-            tags: tags(&relation.tags),
+            tags: tags(relation.tags.clone()),
             geometry,
             relations: vec![],
         }))
