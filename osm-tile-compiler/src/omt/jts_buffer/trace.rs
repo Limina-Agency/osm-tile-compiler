@@ -28,8 +28,6 @@ use super::*;
 struct Segment {
     a: Point,
     b: Point,
-    min: Point,
-    max: Point,
     curve: u32,
     index: u32,
 }
@@ -154,6 +152,11 @@ thread_local! {
 #[derive(Default)]
 struct Scratch {
     segments: Vec<Segment>,
+    /// The segments' boxes, `[min x, max x, min y, max y]`, in their order
+    /// and in the sweep's.
+    segment_boxes: Vec<[f64; 4]>,
+    sweep_boxes: Vec<[f64; 4]>,
+    near: Vec<u32>,
     first_segment: Vec<u32>,
     sweep: Vec<u32>,
     crossings: Vec<Crossing>,
@@ -315,6 +318,9 @@ fn trace_inner(
     }
     let Scratch {
         segments,
+        segment_boxes,
+        sweep_boxes,
+        near,
         first_segment,
         sweep,
         crossings,
@@ -338,6 +344,7 @@ fn trace_inner(
         return None;
     }
     segments.clear();
+    segment_boxes.clear();
     first_segment.clear();
     boxes.clear();
     for (c, curve) in curves.iter().enumerate() {
@@ -349,42 +356,51 @@ fn trace_inner(
         let (mut least, mut most) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         let n = points.len() - 1;
         let mut previous = points[n - 1];
+        let (mut left_turns, mut right_turns, mut rises) = (0, 0, 0);
+        let mut rising = points[0][1] > previous[1];
         for index in 0..n {
             let (a, b) = (points[index], points[index + 1]);
             // Neighbours share a vertex; only a fold back onto the previous
             // segment is more than that trivial intersection.
-            if orientation(previous, a, b) == Orientation::Collinear
-                && intersections(previous, a, a, b).len() > 1
-            {
-                return refuse(1);
+            match orientation(previous, a, b) {
+                Orientation::CounterClockwise => left_turns += 1,
+                Orientation::Clockwise => right_turns += 1,
+                Orientation::Collinear => {
+                    if intersections(previous, a, a, b).len() > 1 {
+                        return refuse(1);
+                    }
+                }
             }
+            rises += usize::from(!rising && b[1] > a[1]);
+            rising = b[1] > a[1];
             previous = a;
             let min = [a[0].min(b[0]), a[1].min(b[1])];
             let max = [a[0].max(b[0]), a[1].max(b[1])];
             least = [least[0].min(min[0]), least[1].min(min[1])];
             most = [most[0].max(max[0]), most[1].max(max[1])];
+            segment_boxes.push([min[0], max[0], min[1], max[1]]);
             segments.push(Segment {
                 a,
                 b,
-                min,
-                max,
                 curve: c as u32,
                 index: index as u32,
             });
         }
         boxes.push((least, most));
+        // A curve that turns one way at every vertex and rises once is
+        // convex, so nothing of it meets: most buffered members.
+        if curves.len() == 1 && (left_turns == n || right_turns == n) && rises == 1 {
+            return trace_apart(curves, mode, boxes);
+        }
     }
     first_segment.push(segments.len() as u32);
     let (segments, first_segment, boxes) = (&*segments, &*first_segment, &*boxes);
+    let segment_boxes = &*segment_boxes;
     crossings.clear();
     // Every pair of segments whose boxes meet, the one `node_float` sorts
     // first as the first.
     let pair = |i: usize, j: usize, crossings: &mut Vec<Crossing>| -> Option<()> {
         let (s, t) = (&segments[i], &segments[j]);
-        if s.max[1] < t.min[1] || t.max[1] < s.min[1] || s.max[0] < t.min[0] || t.max[0] < s.min[0]
-        {
-            return Some(());
-        }
         if s.curve == t.curve {
             let (lo, hi) = (s.index.min(t.index), s.index.max(t.index));
             let last = first_segment[s.curve as usize + 1] - first_segment[s.curve as usize] - 1;
@@ -408,12 +424,30 @@ fn trace_inner(
             }
         }
     };
+    // The segments of `boxes` that meet the box of the one before them, in
+    // order: few do, so they are gathered without branching on each.
+    let gather = |of: &[f64; 4], boxes: &[[f64; 4]], near: &mut Vec<u32>| {
+        near.resize(near.len().max(boxes.len()), 0);
+        let mut count = 0;
+        for (j, other) in boxes.iter().enumerate() {
+            near[count] = j as u32;
+            count += usize::from(
+                (of[1] >= other[0])
+                    & (other[1] >= of[0])
+                    & (of[3] >= other[2])
+                    & (other[3] >= of[2]),
+            );
+        }
+        count
+    };
     const DIRECT_SEGMENTS: usize = 24;
     if segments.len() <= DIRECT_SEGMENTS {
-        for i in 0..segments.len() {
-            for j in i + 1..segments.len() {
+        for (i, of) in segment_boxes.iter().enumerate() {
+            let count = gather(of, &segment_boxes[i + 1..], near);
+            for &offset in &near[..count] {
+                let j = i + 1 + offset as usize;
                 // A stable sort by the least x: ties stay in index order.
-                if segments[j].min[0].total_cmp(&segments[i].min[0]).is_lt() {
+                if segment_boxes[j][0].total_cmp(&of[0]).is_lt() {
                     pair(j, i, crossings)?;
                 } else {
                     pair(i, j, crossings)?;
@@ -423,14 +457,18 @@ fn trace_inner(
     } else {
         sweep.clear();
         sweep.extend(0..segments.len() as u32);
-        sweep.sort_by(|&i, &j| segments[i as usize].min[0].total_cmp(&segments[j as usize].min[0]));
-        for (position, &i) in sweep.iter().enumerate() {
-            let max_x = segments[i as usize].max[0];
-            for &j in &sweep[position + 1..] {
-                if segments[j as usize].min[0] > max_x {
-                    break;
-                }
-                pair(i as usize, j as usize, crossings)?;
+        sweep.sort_by(|&i, &j| {
+            segment_boxes[i as usize][0].total_cmp(&segment_boxes[j as usize][0])
+        });
+        sweep_boxes.clear();
+        sweep_boxes.extend(sweep.iter().map(|&i| segment_boxes[i as usize]));
+        for (position, of) in sweep_boxes.iter().enumerate() {
+            let rest = &sweep_boxes[position + 1..];
+            let reach = rest.iter().position(|b| b[0] > of[1]).unwrap_or(rest.len());
+            let count = gather(of, &rest[..reach], near);
+            for &offset in &near[..count] {
+                let j = sweep[position + 1 + offset as usize];
+                pair(sweep[position] as usize, j as usize, crossings)?;
             }
         }
     }
@@ -734,7 +772,7 @@ fn trace_inner(
         if !in_result(d) || assigned[d as usize] {
             continue;
         }
-        let mut points = Vec::<Point>::new();
+        let mut points = Vec::<Point>::with_capacity(32);
         let mut e = d;
         loop {
             if e == u32::MAX || assigned[e as usize] {
