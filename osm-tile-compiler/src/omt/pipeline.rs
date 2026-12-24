@@ -450,7 +450,11 @@ impl<P: Profile> Worker<'_, P> {
                     let mut contribution = P::Contribution::default();
                     profile.evaluate(&source, &mut self.features, &mut contribution);
                     drop(source);
-                    self.feature_count += self.features.len() as u64;
+                    self.feature_count += self
+                        .features
+                        .iter()
+                        .map(|f| f.zoom_ranges().count() as u64)
+                        .sum::<u64>();
                     let mut features = std::mem::take(&mut self.features);
                     for (index, feature) in features.drain(..).enumerate() {
                         let seq = Seq {
@@ -551,7 +555,11 @@ fn export(
     target: &Target,
 ) -> Result<(), String> {
     use geo::BoundingRect;
-    if feature.min_zoom > target.max_zoom || feature.max_zoom < target.min_zoom {
+    let mut ranges = feature
+        .zoom_ranges()
+        .filter(|&(min, max)| min <= target.max_zoom && max >= target.min_zoom)
+        .peekable();
+    if ranges.peek().is_none() {
         return Ok(());
     }
     let Some(rect) = feature.geometry.bounding_rect() else {
@@ -566,18 +574,21 @@ fn export(
         .iter()
         .filter(|(key, _)| !key.starts_with("__"))
         .filter_map(|(key, value)| Some((key.as_str(), crate::features::property(value)?)))
-        .collect();
-    spill.add(
-        (seq.source, seq.feature),
-        crate::features::ExportFeature {
-            layer: &feature.layer,
-            id: Some(feature.id).filter(|&id| id != 0),
-            min_zoom: feature.min_zoom.max(target.min_zoom),
-            max_zoom: feature.max_zoom.min(target.max_zoom),
-            geometry: &feature.geometry,
-            properties,
-        },
-    )
+        .collect::<Vec<_>>();
+    for (min_zoom, max_zoom) in ranges {
+        spill.add(
+            (seq.source, seq.feature),
+            crate::features::ExportFeature {
+                layer: &feature.layer,
+                id: Some(feature.id).filter(|&id| id != 0),
+                min_zoom: min_zoom.max(target.min_zoom),
+                max_zoom: max_zoom.min(target.max_zoom),
+                geometry: &feature.geometry,
+                properties: properties.clone(),
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn work<P: Profile>(

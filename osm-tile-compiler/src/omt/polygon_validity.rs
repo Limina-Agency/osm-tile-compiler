@@ -243,17 +243,70 @@ fn ring_segments_meet(a: &Line<f64>, b: &Line<f64>) -> bool {
         return a.intersects(b);
     };
     // Segments that share an end and turn there meet only at that end (and
-    // geo's intersection copies it exactly). Only collinear ones can overlap.
+    // geo's intersection copies it exactly). Only collinear ones can overlap,
+    // and they do when both leave that end on the same side.
     if RobustKernel::orient2d(a.start, a.end, other) != Orientation::Collinear {
         return false;
     }
-    let shared =
-        |p: Coord<f64>| (a.end == b.start && p == a.end) || (a.start == b.end && p == a.start);
-    match line_intersection(*a, *b) {
-        None => false,
-        Some(LineIntersection::SinglePoint { intersection, .. }) => !shared(intersection),
-        Some(LineIntersection::Collinear { intersection }) => {
-            intersection.start != intersection.end || !shared(intersection.start)
+    let (shared, far) = if a.end == b.start {
+        (a.end, a.start)
+    } else {
+        (a.start, a.end)
+    };
+    if far == shared || other == shared {
+        // A segment of no length.
+        return match line_intersection(*a, *b) {
+            None => false,
+            Some(LineIntersection::SinglePoint { intersection, .. }) => intersection != shared,
+            Some(LineIntersection::Collinear { intersection }) => {
+                intersection.start != intersection.end || intersection.start != shared
+            }
+        };
+    }
+    if far.x != shared.x {
+        (far.x > shared.x) == (other.x > shared.x)
+    } else {
+        (far.y > shared.y) == (other.y > shared.y)
+    }
+}
+
+/// An integer that orders as `f64::total_cmp` orders `v`.
+pub(super) fn total_order(v: f64) -> u64 {
+    let bits = v.to_bits() as i64;
+    (bits ^ ((((bits >> 63) as u64) >> 1) as i64)) as u64 ^ (1 << 63)
+}
+
+/// The bounding box of a segment: minimum and maximum x, minimum and maximum y.
+fn segment_box(line: &Line<f64>) -> [f64; 4] {
+    [
+        line.start.x.min(line.end.x),
+        line.start.x.max(line.end.x),
+        line.start.y.min(line.end.y),
+        line.start.y.max(line.end.y),
+    ]
+}
+
+/// Calls `visit` with every pair of boxes that meet, touching included, until
+/// it returns false. The boxes are swept by minimum x; which of two with the
+/// same one comes first makes no difference to the pairs.
+fn box_pairs(boxes: &[[f64; 4]], mut visit: impl FnMut(usize, usize) -> bool) {
+    let mut order = (0u32..)
+        .zip(boxes)
+        .map(|(i, b)| (total_order(b[0]), i))
+        .collect::<Vec<_>>();
+    order.sort_unstable();
+    let sorted = order
+        .iter()
+        .map(|&(_, i)| boxes[i as usize])
+        .collect::<Vec<_>>();
+    for (i, a) in sorted.iter().enumerate() {
+        for (b, &(_, other)) in sorted[i + 1..].iter().zip(&order[i + 1..]) {
+            if b[0] > a[1] {
+                break;
+            }
+            if b[2] <= a[3] && a[2] <= b[3] && !visit(order[i].1 as usize, other as usize) {
+                return;
+            }
         }
     }
 }
@@ -267,12 +320,7 @@ fn ring_points_self_intersect(ring: &[Coord<f64>]) -> bool {
         for (i, w) in ring.windows(2).enumerate() {
             let line = Line::new(w[0], w[1]);
             lines[i] = line;
-            boxes[i] = [
-                line.start.x.min(line.end.x),
-                line.start.x.max(line.end.x),
-                line.start.y.min(line.end.y),
-                line.start.y.max(line.end.y),
-            ];
+            boxes[i] = segment_box(&line);
         }
         for i in 0..segments {
             let [a_min_x, a_max_x, a_min_y, a_max_y] = boxes[i];
@@ -290,38 +338,16 @@ fn ring_points_self_intersect(ring: &[Coord<f64>]) -> bool {
         }
         return false;
     }
-    struct Segment {
-        line: Line<f64>,
-        min_x: f64,
-        max_x: f64,
-        min_y: f64,
-        max_y: f64,
-    }
-    let mut segments = ring
-        .windows(2)
-        .map(|w| Line::new(w[0], w[1]))
-        .map(|line| Segment {
-            line,
-            min_x: line.start.x.min(line.end.x),
-            max_x: line.start.x.max(line.end.x),
-            min_y: line.start.y.min(line.end.y),
-            max_y: line.start.y.max(line.end.y),
-        })
+    let line = |i: usize| Line::new(ring[i], ring[i + 1]);
+    let boxes = (0..ring.len() - 1)
+        .map(|i| segment_box(&line(i)))
         .collect::<Vec<_>>();
-    // Which of two segments with the same minimum x comes first makes no
-    // difference: the pair is tested either way, so no stable sort is needed.
-    segments.sort_unstable_by(|a, b| a.min_x.total_cmp(&b.min_x));
-    for (i, a) in segments.iter().enumerate() {
-        for b in &segments[i + 1..] {
-            if b.min_x > a.max_x {
-                break;
-            }
-            if b.min_y <= a.max_y && a.min_y <= b.max_y && ring_segments_meet(&a.line, &b.line) {
-                return true;
-            }
-        }
-    }
-    false
+    let mut meet = false;
+    box_pairs(&boxes, |i, j| {
+        meet = ring_segments_meet(&line(i), &line(j));
+        !meet
+    });
+    meet
 }
 
 #[derive(PartialEq)]
@@ -348,84 +374,59 @@ fn sweep_rings(
     split: Option<usize>,
     window: Option<(f64, f64, f64, f64)>,
 ) -> Sweep {
-    struct Segment {
-        line: Line<f64>,
-        ring: u32,
-        min_x: f64,
-        max_x: f64,
-        min_y: f64,
-        max_y: f64,
-    }
-    let mut segments = Vec::with_capacity(rings.iter().map(|r| r.0.len()).sum());
+    let count = rings.iter().map(|r| r.0.len()).sum();
+    let mut segments = Vec::with_capacity(count);
+    let mut boxes = Vec::with_capacity(count);
     for (ring, points) in rings.iter().enumerate() {
         for line in points.lines() {
-            let segment = Segment {
-                line,
-                ring: ring as u32,
-                min_x: line.start.x.min(line.end.x),
-                max_x: line.start.x.max(line.end.x),
-                min_y: line.start.y.min(line.end.y),
-                max_y: line.start.y.max(line.end.y),
-            };
-            if window.is_none_or(|w| {
-                segment.max_x >= w.0
-                    && segment.max_y >= w.1
-                    && segment.min_x <= w.2
-                    && segment.min_y <= w.3
-            }) {
-                segments.push(segment);
+            let b = segment_box(&line);
+            if window.is_none_or(|w| b[1] >= w.0 && b[3] >= w.1 && b[0] <= w.2 && b[2] <= w.3) {
+                segments.push((line, ring as u32));
+                boxes.push(b);
             }
         }
     }
-    // Which of two segments with the same minimum x comes first makes no
-    // difference: the pair is tested either way, so no stable sort is needed.
-    segments.sort_unstable_by(|a, b| a.min_x.total_cmp(&b.min_x));
     let mut touch = false;
-    for (i, a) in segments.iter().enumerate() {
-        for b in &segments[i + 1..] {
-            if b.min_x > a.max_x {
-                break;
-            }
-            if b.min_y > a.max_y || a.min_y > b.max_y {
-                continue;
-            }
-            if split.is_some_and(|k| (a.ring < k as u32) == (b.ring < k as u32)) {
-                continue;
-            }
-            if a.ring == b.ring {
-                if ring_segments_meet(&a.line, &b.line) {
-                    return Sweep::Invalid;
-                }
-            } else if a.line.intersects(&b.line) {
-                // Distinct endpoints on opposite sides of each other's line:
-                // the rings cross. Collinear segments sharing more than one
-                // point: the boundaries overlap in a line. Either way geo's
-                // relation of the rings fails (a hole leaves its shell or
-                // another hole, or the boundaries meet on a line).
-                let side = |l: &Line<f64>, p| RobustKernel::orient2d(l.start, l.end, p);
-                let (a1, a2) = (side(&b.line, a.line.start), side(&b.line, a.line.end));
-                let (b1, b2) = (side(&a.line, b.line.start), side(&a.line, b.line.end));
-                let crossing = a1 != Orientation::Collinear
-                    && a2 != Orientation::Collinear
-                    && b1 != Orientation::Collinear
-                    && b2 != Orientation::Collinear
-                    && a1 != a2
-                    && b1 != b2;
-                let overlap = a.line.start != a.line.end
-                    && b.line.start != b.line.end
-                    && b1 == Orientation::Collinear
-                    && b2 == Orientation::Collinear
-                    && if a.min_x < a.max_x {
-                        a.min_x.max(b.min_x) < a.max_x.min(b.max_x)
-                    } else {
-                        a.min_y.max(b.min_y) < a.max_y.min(b.max_y)
-                    };
-                if crossing || overlap {
-                    return Sweep::Invalid;
-                }
-                touch = true;
-            }
+    let mut invalid = false;
+    box_pairs(&boxes, |i, j| {
+        let ((a, a_ring), (b, b_ring)) = (&segments[i], &segments[j]);
+        if split.is_some_and(|k| (*a_ring < k as u32) == (*b_ring < k as u32)) {
+            return true;
         }
+        if a_ring == b_ring {
+            invalid = ring_segments_meet(a, b);
+        } else if a.intersects(b) {
+            // Distinct endpoints on opposite sides of each other's line:
+            // the rings cross. Collinear segments sharing more than one
+            // point: the boundaries overlap in a line. Either way geo's
+            // relation of the rings fails (a hole leaves its shell or
+            // another hole, or the boundaries meet on a line).
+            let side = |l: &Line<f64>, p| RobustKernel::orient2d(l.start, l.end, p);
+            let (a1, a2) = (side(b, a.start), side(b, a.end));
+            let (b1, b2) = (side(a, b.start), side(a, b.end));
+            let crossing = a1 != Orientation::Collinear
+                && a2 != Orientation::Collinear
+                && b1 != Orientation::Collinear
+                && b2 != Orientation::Collinear
+                && a1 != a2
+                && b1 != b2;
+            let (p, q) = (boxes[i], boxes[j]);
+            let overlap = a.start != a.end
+                && b.start != b.end
+                && b1 == Orientation::Collinear
+                && b2 == Orientation::Collinear
+                && if p[0] < p[1] {
+                    p[0].max(q[0]) < p[1].min(q[1])
+                } else {
+                    p[2].max(q[2]) < p[3].min(q[3])
+                };
+            invalid = crossing || overlap;
+            touch = true;
+        }
+        !invalid
+    });
+    if invalid {
+        return Sweep::Invalid;
     }
     if touch { Sweep::Touch } else { Sweep::Clear }
 }

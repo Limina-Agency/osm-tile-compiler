@@ -239,7 +239,30 @@ fn run() -> Result<(), WorkerError> {
     Ok(())
 }
 
+/// Lets the process open as many files as a compile's final merge reads at
+/// once: macOS starts programs with 256, which the merge would otherwise keep
+/// to, with larger sort buffers. A limit already higher stays.
+#[cfg(unix)]
+fn raise_file_limit() {
+    const FILES: libc::rlim_t = 1024;
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::zeroed();
+    // SAFETY: `limit` is an rlimit the call fills, read once it succeeded.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) != 0 {
+            return;
+        }
+        let mut limit = limit.assume_init();
+        if limit.rlim_cur < FILES {
+            limit.rlim_cur = FILES.min(limit.rlim_max);
+            // Refused, the merge reads fewer runs at once.
+            libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit);
+        }
+    }
+}
+
 fn main() {
+    #[cfg(unix)]
+    raise_file_limit();
     // The desktop app's worker protocol owns any invocation that starts with
     // its flags; everything else is the command line.
     let worker = std::env::args_os().nth(1).is_some_and(|arg| {

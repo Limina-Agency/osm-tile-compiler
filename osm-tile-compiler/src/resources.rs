@@ -40,13 +40,13 @@ const MIN_SORT_PER_THREAD: u64 = 64 * MIB;
 /// The sort's floor per worker (`pipeline::WORKER_SORT_BYTES`).
 const SORT_FLOOR_PER_THREAD: u64 = 8 * MIB;
 /// The sort spills about three bytes per input byte (`pipeline::SPILL_PER_INPUT_BYTE`)
-/// and aims for 96 runs in all (`store::TARGET_RUNS`): past the final merge's
-/// fan-in of 128 the runs take an extra merge pass, which cost 31 to 48 s on
+/// and aims for 288 runs in all (`store::target_runs`): past the final merge's
+/// fan-in of 384 the runs take an extra merge pass, which cost 31 to 48 s on
 /// Germany. A worker's buffer holds a run's frames and their sort entries,
-/// about three quarters as much again.
+/// about a sixth as much again.
 const SPILL_PER_PBF: u64 = 3;
-const SORT_RUNS: u64 = 96;
-const SORT_BUFFER_PER_FRAME: (u64, u64) = (7, 4);
+const SORT_RUNS: u64 = 288;
+const SORT_BUFFER_PER_FRAME: (u64, u64) = (5, 4);
 /// Memory kept back from the budget for everything the plan does not count.
 const HEADROOM_MIN: u64 = 512 * MIB;
 
@@ -709,19 +709,21 @@ mod tests {
 
     #[test]
     fn a_sort_headed_past_one_merge_pass_takes_up_to_three_quarters() {
-        // Germany (4.4 GiB) on 4 GiB: half of what is left holds runs of
-        // about 70 MiB, which would spill some 190 runs.
-        let plan = ResourcePlan::work_out(&inputs_bytes(4_700_000_000, 4), 4);
+        // 10 GiB on 4 GiB: the read stage leaves about 130 MiB, half of which
+        // would spill some 700 runs.
+        let plan = ResourcePlan::work_out(&inputs(10, Some(4), Some(4)), 4);
         let left = plan.memory.unwrap() - plan.ingest - plan.thread_scratch;
         let sort = plan.sort.unwrap();
         assert!(sort > left / 2, "{sort} of {left}");
         assert!(plan.node_store_cache.unwrap() >= left / 4);
         // Short of what it needs, it stops at three quarters.
-        assert_eq!(sort_ceiling(4 * GIB, 16 * GIB, 8 * GIB, 8), 3 * GIB);
+        assert_eq!(sort_ceiling(2 * GIB, 16 * GIB, 8 * GIB, 8), 3 * GIB / 2);
         // With room to spare it takes only what it needs.
         assert_eq!(sort_ceiling(64 * GIB, 4 * GIB, 3 * GIB, 4), 32 * GIB);
-        // Runs of 512 MiB need 896 MiB a worker; the node store keeps its 1 GiB.
-        assert_eq!(sort_ceiling(8 * GIB, 16 * GIB, GIB, 8), 7 * GIB);
+        // Runs of 171 MiB need 213 MiB a worker; the node store keeps its
+        // quarter.
+        let run = 16 * GIB * SPILL_PER_PBF / SORT_RUNS;
+        assert_eq!(sort_ceiling(2 * GIB, 16 * GIB, GIB / 4, 8), run / 4 * 5 * 8);
     }
 
     #[test]

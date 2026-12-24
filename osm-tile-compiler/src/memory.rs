@@ -20,6 +20,23 @@ pub(crate) fn available_bytes() -> Option<u64> {
     platform::available_bytes().filter(|&bytes| bytes > 0)
 }
 
+/// How many files the process may have open at once, where the system says.
+pub(crate) fn open_file_limit() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut limit = std::mem::MaybeUninit::<libc::rlimit>::zeroed();
+        // SAFETY: `limit` is an rlimit the call fills.
+        let status = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) };
+        // SAFETY: the call succeeded.
+        #[allow(clippy::unnecessary_cast)] // the field's width differs by system
+        (status == 0).then(|| unsafe { limit.assume_init() }.rlim_cur as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use std::fs;

@@ -180,23 +180,23 @@ decoder state. Building levels read the basemap a tile at a time (see
 ## Sort runs
 
 The render workers sort tile records in 8 MiB buffers and spill each full
-buffer to a run in the scratch directory; the final merge reads up to 128
-runs at once. A planet spills about 240 GB of records, which at 8 MiB is
+buffer to a run in the scratch directory; the final merge reads up to 384
+runs at once (128 until 2026-12-23, see "Smaller sort buffers" below). A planet spills about 240 GB of records, which at 8 MiB is
 some 30,000 runs, and those used to be merged twice in full (30,000 to 235
 to 2) before the final merge.
 
-The buffers grow only as far as the compile needs to end with about 96
-runs. The compile expects to spill three times its input PBF's size (2.5 to
+The buffers grow only as far as the compile needs to end with about 288
+runs (96 before). The compile expects to spill three times its input PBF's size (2.5 to
 2.9 for the extracts measured here); once the workers have spilled 16 runs
 between them, each worker's next buffer holds the bytes still expected,
-spread over the runs left to 96. Near and past the estimate, a quarter of
+spread over the runs left to 288. Near and past the estimate, a quarter of
 what was spilled is taken to be still to come. A buffer at most doubles at
 once and never exceeds its share of the sort memory: the sort's account in
 the compile's memory budget (see "Memory budget" below; elsewhere than Linux,
 macOS and Windows the buffers stay at 8 MiB). `--sort-memory <MIB>` or
 `BasemapRequest::sort_memory` sets it instead. When memory caps the
 buffers, as on a planet, an intermediate pass merges only the smallest runs
-needed to leave 128, which are the small early ones. Extracts that spill
+needed to leave 384, which are the small early ones. Extracts that spill
 less than 96 runs at 8 MiB (Berlin, Pomorskie and Małopolskie spill 30 to
 67) are unchanged.
 
@@ -239,7 +239,7 @@ purgeable and speculative pages. `ResourcePlan` splits the budget into what
 the read stage holds (estimated at 0.30 bytes per input byte), 96 MiB per
 thread, the tile sort (half of the rest) and page cache for the node store
 (the other half). When half would hold runs too small for the final merge to
-take in one pass (about 3 bytes spilled per input byte, aimed at 96 runs),
+take in one pass (about 3 bytes spilled per input byte, aimed at 288 runs),
 the sort takes what it needs, up to three quarters of the rest. Once pass 1 is done, the sort's share is worked out again from the
 memory the process holds then. Threads are cut below the core count only when
 each could not have 160 MiB. `--plan` prints the split, the disk space the
@@ -333,6 +333,38 @@ the memory-mapped extract and the program.
 - The extra runs cost nothing measurable: 90 runs still merge in one pass.
 - Małopolskie spills fewer runs than the buffers need to grow for, so it is
   unchanged.
+
+### Smaller sort buffers
+
+Since 2026-12-23. In a heap profile of a compile with Europe's sort buffers,
+the buffers were 97% of the heap at its peak. Two changes make them smaller:
+
+- A buffered record's sort entry is 12 bytes (its tile, layer and frame)
+  rather than 32. Records average about 65 bytes, so the entries took half
+  as much again as the records. A spill orders the entries by tile and
+  layer, then each layer of a tile by the key its frames hold.
+- The final merge reads up to 384 runs and the sort aims for 288, not 96.
+
+The features that wait for the end of the read stage (river members, transit
+stops), which grow with every shard, are also kept packed.
+
+Measured on 2026-12-23 in a cloud container (4 vCPU, 15 GiB, Linux), 4
+threads, openstreetmap.fr Poland (2.45 GB). Peaks are `/proc/<pid>/status`
+sampled every 0.1 s. Every archive is byte-identical to main's.
+
+| Compile | Build | Time | Peak RSS | Peak anonymous | Runs | Largest buffer |
+|---|---|---|---|---|---|---|
+| Poland, `--omit-sources all` | main | 438, 417 s | 2736 MiB | 1143 MiB | 90 | 143 MiB |
+| | branch | 416, 426 s | 2250 MiB | 658 MiB | 256 | 42 MiB |
+| Poland, Europe's buffers | main | – | 4229 MiB | 3904 MiB | 44 | 883 MiB |
+| | branch | – | 2611 MiB | 2294 MiB | 47 | 499 MiB |
+
+- "Europe's buffers" is Poland in 5 shards, with the supplemental datasets,
+  told to expect the bytes of the 64-shard Europe compile, so that the
+  buffers grow as large as they do there. One run each, with other work on
+  the machine, so without times. Its shards spill too little to end near the
+  288 runs aimed for.
+- A compile of Europe itself has not been measured yet.
 
 ## Cost in an app's process
 

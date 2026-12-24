@@ -54,11 +54,13 @@ use geo_types::{Coord, LineString, MultiPolygon, Polygon};
 // For the `super::jts_intersection` paths in the submodules.
 use super::jts_intersection;
 
-use bound::eroded_hull_area;
+#[cfg(test)]
+pub(super) use bound::area_bounds;
+pub(super) use bound::certainly_below;
 use graph::{Mode, build};
 pub(super) use java_math::java_hypot;
 use java_math::java_round;
-use noding::{Curve, Noded, node_float, node_snap_round, noding_valid};
+use noding::{Curve, Noded, node_float, node_float_split, node_snap_round, noding_valid};
 use offset::add_polygon;
 use overlay::{area_curve, envelope_of, str_tree, union_tree};
 
@@ -171,7 +173,7 @@ pub(super) fn buffer(input: &MultiPolygon<f64>, distance: f64) -> Option<MultiPo
 fn offset_curves(input: &MultiPolygon<f64>, distance: f64) -> Vec<Curve> {
     let mut curves = Vec::new();
     for polygon in &input.0 {
-        add_polygon(polygon, distance, None, &mut curves);
+        add_polygon::<true>(polygon, distance, None, &mut curves);
     }
     curves
 }
@@ -223,7 +225,7 @@ fn buffer_with(
 ) -> Option<MultiPolygon<f64>> {
     let mut curves = Vec::new();
     for polygon in &input.0 {
-        add_polygon(polygon, distance, scale, &mut curves);
+        add_polygon::<true>(polygon, distance, scale, &mut curves);
     }
     build_curves(curves, distance, scale)
 }
@@ -239,13 +241,16 @@ fn build_curves(
     {
         return Some(result);
     }
-    let noded = match scale {
-        None => node_float(&curves)?,
-        Some(scale) => node_snap_round(&curves, scale, true)?,
+    let (noded, split) = match scale {
+        None => {
+            let (noded, split) = node_float_split(&curves)?;
+            (noded, Some(split))
+        }
+        Some(scale) => (node_snap_round(&curves, scale, true)?, None),
     };
     // BufferBuilder checks the noding of a zero-distance buffer with a
     // FastNodingValidator and throws where it is incomplete.
-    if distance == 0.0 && !noding_valid(&noded)? {
+    if distance == 0.0 && !noding_valid(&noded, split.as_deref())? {
         return None;
     }
     if let Some(result) = single_ring(&noded) {
@@ -308,33 +313,13 @@ pub(super) fn buffer_union_unbuffer(
     drop_below: f64,
 ) -> Option<MultiPolygon<f64>> {
     use geo::Area;
-    let early_out = drop_below > 0.0 && distance > 1.0;
-    let expanded = if early_out {
-        // The buffered members lie within the hull of their offset curves, so
-        // the same bound holds before noding and building them.
-        let curves = cluster
-            .iter()
-            .map(|g| offset_curves(g, distance))
-            .collect::<Vec<_>>();
-        let points = curves
-            .iter()
-            .flatten()
-            .flat_map(|c| c.points.iter().copied())
-            .collect();
-        if eroded_hull_area(points, distance - 0.8) <= drop_below {
-            return Some(MultiPolygon(vec![]));
-        }
-        cluster
-            .iter()
-            .zip(curves)
-            .map(|(g, c)| buffer_curves(g, distance, c))
-            .collect::<Option<Vec<_>>>()?
-    } else {
-        cluster
-            .iter()
-            .map(|g| buffer(g, distance))
-            .collect::<Option<Vec<_>>>()?
-    };
+    if drop_below > 0.0 && distance > 1.0 && certainly_below(cluster, distance, drop_below) {
+        return Some(MultiPolygon(vec![]));
+    }
+    let expanded = cluster
+        .iter()
+        .map(|g| buffer(g, distance))
+        .collect::<Option<Vec<_>>>()?;
     let mut merged = buffer(&union(&expanded)?, -distance)?;
     let largest = cluster
         .iter()
@@ -354,8 +339,8 @@ pub(super) fn buffer_union_unbuffer(
     Some(merged)
 }
 
-/// [`buffer_union_unbuffer`] with the seconds each stage took: offset curves
-/// and bound, member buffers, union, unbuffer. `None` stages were skipped.
+/// [`buffer_union_unbuffer`] with the seconds each stage took: area bound,
+/// member buffers, union, unbuffer. `None` stages were skipped.
 #[cfg(test)]
 pub(super) fn buffer_union_unbuffer_timed(
     cluster: &[MultiPolygon<f64>],
@@ -365,26 +350,14 @@ pub(super) fn buffer_union_unbuffer_timed(
 ) -> Option<MultiPolygon<f64>> {
     use std::time::Instant;
     let t0 = Instant::now();
-    let curves = cluster
-        .iter()
-        .map(|g| offset_curves(g, distance))
-        .collect::<Vec<_>>();
-    if drop_below > 0.0 && distance > 1.0 {
-        let points = curves
-            .iter()
-            .flatten()
-            .flat_map(|c| c.points.iter().copied())
-            .collect();
-        if eroded_hull_area(points, distance - 0.8) <= drop_below {
-            times[0] += t0.elapsed().as_secs_f64();
-            return Some(MultiPolygon(vec![]));
-        }
+    if drop_below > 0.0 && distance > 1.0 && certainly_below(cluster, distance, drop_below) {
+        times[0] += t0.elapsed().as_secs_f64();
+        return Some(MultiPolygon(vec![]));
     }
     let t1 = Instant::now();
     let expanded = cluster
         .iter()
-        .zip(curves)
-        .map(|(g, c)| buffer_curves(g, distance, c))
+        .map(|g| buffer(g, distance))
         .collect::<Option<Vec<_>>>()?;
     let t2 = Instant::now();
     let u = union(&expanded)?;
@@ -398,47 +371,16 @@ pub(super) fn buffer_union_unbuffer_timed(
     Some(merged)
 }
 
-/// The bound `buffer_union_unbuffer` compares with the minimum area, from
-/// the members' offset curves before buffering.
-#[cfg(test)]
-pub(super) fn pre_buffer_bound(cluster: &[MultiPolygon<f64>], distance: f64) -> f64 {
-    let points = cluster
-        .iter()
-        .flat_map(|g| offset_curves(g, distance))
-        .flat_map(|c| c.points)
-        .collect();
-    eroded_hull_area(points, distance - 0.8)
-}
-
-/// The same bound from the buffered members, as the previous early-out
-/// computed it; `None` where a member does not buffer.
-#[cfg(test)]
-pub(super) fn post_buffer_bound(cluster: &[MultiPolygon<f64>], distance: f64) -> Option<f64> {
-    let expanded = cluster
-        .iter()
-        .map(|g| buffer(g, distance))
-        .collect::<Option<Vec<_>>>()?;
-    let points = expanded
-        .iter()
-        .flat_map(|g| &g.0)
-        .flat_map(|p| p.exterior().0.iter().map(point))
-        .collect();
-    Some(eroded_hull_area(points, distance - 0.8))
-}
-
 /// `Geometry.union()` of a collection of valid polygons: JTS's classic
 /// `UnaryUnionOp`, which unions them through `CascadedPolygonUnion`'s
 /// STR-tree in binary steps. Each step nodes only its two operands.
 pub(super) fn union(inputs: &[MultiPolygon<f64>]) -> Option<MultiPolygon<f64>> {
-    let polygons = inputs
-        .iter()
-        .flat_map(|m| m.0.iter().cloned())
-        .collect::<Vec<_>>();
+    let polygons = inputs.iter().flat_map(|m| &m.0).collect::<Vec<_>>();
     if polygons.is_empty() {
         return Some(MultiPolygon(vec![]));
     }
-    let tree = str_tree(polygons.iter().map(envelope_of).collect());
-    Some(union_tree(&tree, &polygons)?.unwrap_or_else(|| MultiPolygon(vec![])))
+    let tree = str_tree(polygons.iter().map(|p| envelope_of(p)).collect());
+    Some(union_tree(&tree, &polygons)?.into_polygons())
 }
 
 /// Planetiler's `GeoUtils.snapAndFixPolygon` onto the MVT grid (one unit):
@@ -489,6 +431,12 @@ pub(super) fn snap_and_fix(input: &MultiPolygon<f64>) -> Option<MultiPolygon<f64
     if jts_valid(&pointwise) {
         return Some(pointwise);
     }
+    fix_and_reduce(input)
+}
+
+/// [`snap_and_fix`] of an input whose pointwise rounding is known not to be
+/// valid.
+pub(super) fn fix_and_reduce(input: &MultiPolygon<f64>) -> Option<MultiPolygon<f64>> {
     // An invalid input is first repaired with GeoUtils.fixPolygon, a zero
     // buffer, so that, for example, a hole the erosion left outside its
     // shell does not reach the precision reducer.
@@ -544,10 +492,8 @@ fn build_noded(noded: Vec<Noded>, mode: Mode) -> Option<MultiPolygon<f64>> {
     let verify = traced.is_some() && TRACE_MODE.with(std::cell::Cell::get) == 2;
     #[cfg(not(test))]
     let verify = false;
-    if let Some(result) = &traced
-        && !verify
-    {
-        return Some(result.clone());
+    if traced.is_some() && !verify {
+        return traced;
     }
     let noded = curves
         .into_iter()
@@ -618,6 +564,58 @@ fn orientation(a: Point, b: Point, c: Point) -> Orientation {
 /// `Coordinate.distance`.
 fn distance(a: Point, b: Point) -> f64 {
     java_hypot(a[0] - b[0], a[1] - b[1])
+}
+
+/// How far apart a squared distance and its bound must be, relatively, for
+/// plain floating point to order the distances as `distance` would.
+const SQUARE_MARGIN: f64 = 1.0e-9;
+
+/// How `distance(a, b)` compares with a positive limit.
+fn distance_order(a: Point, b: Point, limit: f64) -> std::cmp::Ordering {
+    let (dx, dy) = (a[0] - b[0], a[1] - b[1]);
+    let (square, bound) = (dx * dx + dy * dy, limit * limit);
+    if square > bound * (1.0 + SQUARE_MARGIN) {
+        std::cmp::Ordering::Greater
+    } else if square < bound * (1.0 - SQUARE_MARGIN) {
+        std::cmp::Ordering::Less
+    } else {
+        distance(a, b).total_cmp(&limit)
+    }
+}
+
+/// `distance(a, b) < limit`, for a positive limit.
+fn closer(a: Point, b: Point, limit: f64) -> bool {
+    distance_order(a, b, limit).is_lt()
+}
+
+/// `distance(a, b) > limit`, for a positive limit.
+fn farther(a: Point, b: Point, limit: f64) -> bool {
+    distance_order(a, b, limit).is_gt()
+}
+
+/// `point_to_segment(p, a, b) > limit`, for a positive limit.
+fn farther_from_segment(p: Point, a: Point, b: Point, limit: f64) -> bool {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let (px, py) = (p[0] - a[0], p[1] - a[1]);
+    let len2 = dx * dx + dy * dy;
+    let along = px * dx + py * dy;
+    // The squared distance, times `len2` where `p` projects inside.
+    let (square, bound) = if along <= 0.0 {
+        (px * px + py * py, limit * limit)
+    } else if along >= len2 {
+        let (qx, qy) = (p[0] - b[0], p[1] - b[1]);
+        (qx * qx + qy * qy, limit * limit)
+    } else {
+        let cross = py * dx - px * dy;
+        (cross * cross, limit * limit * len2)
+    };
+    if square > bound * (1.0 + SQUARE_MARGIN) {
+        true
+    } else if square < bound * (1.0 - SQUARE_MARGIN) {
+        false
+    } else {
+        point_to_segment(p, a, b) > limit
+    }
 }
 
 /// `Distance.pointToSegment`.
@@ -723,6 +721,35 @@ mod tests {
             ]),
             vec![],
         )])
+    }
+
+    #[test]
+    fn comparisons_from_squares_match_the_distances() {
+        let mut state = 5u64;
+        let mut point = || {
+            [0, 1].map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                (state >> 40) as f64 / 7.0 % 50.0
+            })
+        };
+        for _ in 0..100_000 {
+            let (p, a, b) = (point(), point(), point());
+            let (to_a, to_segment) = (distance(p, a), point_to_segment(p, a, b));
+            for limit in [8.0, to_a, to_a.next_up(), to_a.next_down()] {
+                assert_eq!(closer(p, a, limit), to_a < limit);
+                assert_eq!(farther(p, a, limit), to_a > limit);
+            }
+            for limit in [
+                8.0,
+                to_segment,
+                to_segment.next_up(),
+                to_segment.next_down(),
+            ] {
+                assert_eq!(farther_from_segment(p, a, b, limit), to_segment > limit);
+            }
+        }
     }
 
     #[test]

@@ -71,59 +71,54 @@ pub(super) fn str_tree(items: Vec<Envelope>) -> Tree {
     }
 }
 
-/// `CascadedPolygonUnion.unionTree`.
-pub(super) fn union_tree(
-    tree: &Tree,
-    polygons: &[Polygon<f64>],
-) -> Option<Option<MultiPolygon<f64>>> {
-    let Tree::Node(children, _) = tree else {
-        let Tree::Item(i) = tree else { unreachable!() };
-        return Some(Some(MultiPolygon(vec![polygons[*i].clone()])));
-    };
-    let geometries = children
-        .iter()
-        .map(|child| match child {
-            Tree::Item(i) => Some(Some(MultiPolygon(vec![polygons[*i].clone()]))),
-            node => union_tree(node, polygons),
-        })
-        .collect::<Option<Vec<_>>>()?;
-    binary_union(&geometries)
+/// An operand of a binary union: an input polygon, or an earlier result.
+pub(super) enum Operand<'a> {
+    Input(&'a Polygon<f64>),
+    United(MultiPolygon<f64>),
 }
 
-/// `CascadedPolygonUnion.binaryUnion`.
-fn binary_union(geometries: &[Option<MultiPolygon<f64>>]) -> Option<Option<MultiPolygon<f64>>> {
-    match geometries.len() {
-        0 => Some(None),
-        1 => Some(geometries[0].clone()),
-        2 => union_pair(geometries[0].as_ref(), geometries[1].as_ref()),
-        n => {
-            let mid = n / 2;
-            let a = binary_union(&geometries[..mid])?;
-            let b = binary_union(&geometries[mid..])?;
-            union_pair(a.as_ref(), b.as_ref())
+impl Operand<'_> {
+    fn polygons(&self) -> &[Polygon<f64>] {
+        match self {
+            Operand::Input(polygon) => std::slice::from_ref(*polygon),
+            Operand::United(polygons) => &polygons.0,
+        }
+    }
+
+    pub(super) fn into_polygons(self) -> MultiPolygon<f64> {
+        match self {
+            Operand::Input(polygon) => MultiPolygon(vec![polygon.clone()]),
+            Operand::United(polygons) => polygons,
         }
     }
 }
 
-fn union_pair(
-    a: Option<&MultiPolygon<f64>>,
-    b: Option<&MultiPolygon<f64>>,
-) -> Option<Option<MultiPolygon<f64>>> {
-    let (a, b) = match (a, b) {
-        (None, None) => return Some(None),
-        (Some(g), None) | (None, Some(g)) => return Some(Some(g.clone())),
-        (Some(a), Some(b)) => (a, b),
-    };
-    // SnapIfNeededOverlayOp: the plain overlay, then SnapOverlayOp.
-    if let Some(result) = overlay_union(a, b) {
-        return Some(Some(result));
+/// `CascadedPolygonUnion.unionTree`. `None` where an overlay fails.
+pub(super) fn union_tree<'a>(tree: &Tree, polygons: &[&'a Polygon<f64>]) -> Option<Operand<'a>> {
+    match tree {
+        Tree::Item(i) => Some(Operand::Input(polygons[*i])),
+        Tree::Node(children, _) => binary_union(children, polygons),
     }
-    Some(Some(snap_overlay_union(a, b)?))
 }
 
-fn overlay_union(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> Option<MultiPolygon<f64>> {
-    let mut curves = Vec::new();
-    for polygon in a.0.iter().chain(&b.0) {
+/// `CascadedPolygonUnion.binaryUnion` of the children's unions.
+fn binary_union<'a>(children: &[Tree], polygons: &[&'a Polygon<f64>]) -> Option<Operand<'a>> {
+    if let [child] = children {
+        return union_tree(child, polygons);
+    }
+    let (left, right) = children.split_at(children.len() / 2);
+    let a = binary_union(left, polygons)?;
+    let b = binary_union(right, polygons)?;
+    let (a, b) = (a.polygons(), b.polygons());
+    // SnapIfNeededOverlayOp: the plain overlay, then SnapOverlayOp.
+    overlay_union(a, b)
+        .or_else(|| snap_overlay_union(a, b))
+        .map(Operand::United)
+}
+
+fn overlay_union(a: &[Polygon<f64>], b: &[Polygon<f64>]) -> Option<MultiPolygon<f64>> {
+    let mut curves = Vec::with_capacity(a.len() + b.len());
+    for polygon in a.iter().chain(b) {
         let rings = std::iter::once((polygon.exterior(), true))
             .chain(polygon.interiors().iter().map(|ring| (ring, false)));
         for (ring, shell) in rings {
@@ -157,7 +152,8 @@ fn map_rings(g: &MultiPolygon<f64>, f: impl Fn(&[Point]) -> Vec<Point>) -> Multi
 /// `SnapOverlayOp.overlayOp(a, b, UNION)`: common bits removed, each operand
 /// snapped to the other's vertices (`GeometrySnapper.snap`), overlay, and the
 /// common bits added back.
-fn snap_overlay_union(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> Option<MultiPolygon<f64>> {
+fn snap_overlay_union(a: &[Polygon<f64>], b: &[Polygon<f64>]) -> Option<MultiPolygon<f64>> {
+    let (a, b) = (MultiPolygon(a.to_vec()), MultiPolygon(b.to_vec()));
     let coords = || {
         a.0.iter().chain(&b.0).flat_map(|p| {
             p.exterior()
@@ -176,9 +172,9 @@ fn snap_overlay_union(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> Option<Mu
         }
     };
     let (a, b) = if common == [0.0, 0.0] {
-        (a.clone(), b.clone())
+        (a, b)
     } else {
-        (map_rings(a, shift(-1.0)), map_rings(b, shift(-1.0)))
+        (map_rings(&a, shift(-1.0)), map_rings(&b, shift(-1.0)))
     };
     // GeometrySnapper.computeOverlaySnapTolerance
     let tolerance = |g: &MultiPolygon<f64>| {
@@ -195,7 +191,7 @@ fn snap_overlay_union(a: &MultiPolygon<f64>, b: &MultiPolygon<f64>) -> Option<Mu
     let tolerance = tolerance(&a).min(tolerance(&b));
     let a = snap_to(&a, &b, tolerance);
     let b = snap_to(&b, &a, tolerance);
-    let result = overlay_union(&a, &b)?;
+    let result = overlay_union(&a.0, &b.0)?;
     Some(if common == [0.0, 0.0] {
         result
     } else {
