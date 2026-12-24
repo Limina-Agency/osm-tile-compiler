@@ -61,8 +61,13 @@ pub(crate) const TILE_EXTENT: i32 = 4096;
 /// and the feature is not written.
 pub(crate) enum MvtShape<'a> {
     Points(&'a [TilePoint]),
-    /// Paths rounded to the tile's resolution, without repeated points.
-    Lines(Vec<Vec<MvtCoord>>),
+    /// Paths with `scale_exp` extra bits of precision. They are written
+    /// rounded to the tile's resolution, without repeated points, unless
+    /// that leaves a single one.
+    Lines {
+        scale_exp: u8,
+        paths: &'a [Vec<TilePoint>],
+    },
     Polygon(&'a [TileRingGroup]),
     /// The square of the whole tile, `buffer_pixels` beyond each edge.
     Fill(i16),
@@ -72,39 +77,13 @@ impl TileGeometry {
     pub(crate) fn mvt_shape(&self) -> Option<MvtShape<'_>> {
         match self {
             Self::Point(points) => (!points.is_empty()).then_some(MvtShape::Points(points)),
-            Self::Line { scale_exp, paths } => {
-                let scale_exp = u32::from(*scale_exp);
-                let divisor = 2_f64.powi(scale_exp as i32);
-                // floor(v / 2^k + 0.5) in integers: up to k = 22 the float
-                // form is exact for any i32, so both give the same value.
-                let half = if scale_exp <= 22 {
-                    (1_i64 << scale_exp) >> 1
-                } else {
-                    0
-                };
-                let round = |v: i32| {
-                    if scale_exp <= 22 {
-                        ((i64::from(v) + half) >> scale_exp) as i32
-                    } else {
-                        (f64::from(v) / divisor + 0.5).floor() as i32
-                    }
-                };
-                let lines = paths
-                    .iter()
-                    .filter_map(|path| {
-                        let mut line = path
-                            .iter()
-                            .map(|p| MvtCoord {
-                                x: round(p.x),
-                                y: round(p.y),
-                            })
-                            .collect::<Vec<_>>();
-                        line.dedup();
-                        (line.len() >= 2).then_some(line)
-                    })
-                    .collect::<Vec<_>>();
-                (!lines.is_empty()).then_some(MvtShape::Lines(lines))
-            }
+            Self::Line { scale_exp, paths } => paths
+                .iter()
+                .any(|path| written_line(path, *scale_exp).is_some())
+                .then_some(MvtShape::Lines {
+                    scale_exp: *scale_exp,
+                    paths,
+                }),
             Self::Polygon(groups) => groups
                 .iter()
                 .flat_map(|group| std::iter::once(&group.exterior).chain(&group.holes))
@@ -123,9 +102,12 @@ impl MvtShape<'_> {
             Self::Points(points) => {
                 feature.points(points.iter().map(coord))?;
             }
-            Self::Lines(lines) => {
-                for line in lines {
-                    feature.line(line.iter().copied())?;
+            Self::Lines { scale_exp, paths } => {
+                for line in paths
+                    .iter()
+                    .filter_map(|path| written_line(path, *scale_exp))
+                {
+                    feature.line(line)?;
                 }
             }
             Self::Polygon(groups) => {
@@ -150,6 +132,36 @@ impl MvtShape<'_> {
         }
         Ok(())
     }
+}
+
+/// A path given with `scale_exp` extra bits of precision, as written: rounded
+/// to the tile's resolution, without repeated points. `None` when that leaves
+/// fewer than two.
+fn written_line(path: &[TilePoint], scale_exp: u8) -> Option<impl Iterator<Item = MvtCoord>> {
+    let scale_exp = u32::from(scale_exp);
+    // floor(v / 2^k + 0.5) in integers: up to k = 22 the float form is exact
+    // for any i32, so both give the same value.
+    let half = if scale_exp <= 22 {
+        (1_i64 << scale_exp) >> 1
+    } else {
+        0
+    };
+    let round = move |v: i32| {
+        if scale_exp <= 22 {
+            ((i64::from(v) + half) >> scale_exp) as i32
+        } else {
+            (f64::from(v) / 2_f64.powi(scale_exp as i32) + 0.5).floor() as i32
+        }
+    };
+    let mut last = None;
+    let line = path.iter().filter_map(move |p| {
+        let point = MvtCoord {
+            x: round(p.x),
+            y: round(p.y),
+        };
+        (last.replace(point) != Some(point)).then_some(point)
+    });
+    line.clone().nth(1).map(|_| line)
 }
 
 /// A closed ring with at least three distinct corners, as written; shorter
@@ -186,17 +198,13 @@ mod tests {
         }
         for scale_exp in [0_u8, 1, 2, 5, 8, 12, 16, 17, 20, 22, 23, 30] {
             let divisor = 2_f64.powi(i32::from(scale_exp));
-            let paths = vec![
-                values
-                    .iter()
-                    .map(|&v| TilePoint::new(v, v ^ 0x55))
-                    .collect(),
-            ];
-            let Some(MvtShape::Lines(lines)) =
-                (TileGeometry::Line { scale_exp, paths }).mvt_shape()
-            else {
-                panic!("a line is left");
-            };
+            let path: Vec<_> = values
+                .iter()
+                .map(|&v| TilePoint::new(v, v ^ 0x55))
+                .collect();
+            let line: Vec<_> = written_line(&path, scale_exp)
+                .expect("a line is left")
+                .collect();
             let mut expected: Vec<MvtCoord> = values
                 .iter()
                 .map(|&v| {
@@ -208,7 +216,7 @@ mod tests {
                 })
                 .collect();
             expected.dedup();
-            assert_eq!(lines, vec![expected], "scale_exp {scale_exp}");
+            assert_eq!(line, expected, "scale_exp {scale_exp}");
         }
     }
 

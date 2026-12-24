@@ -19,7 +19,7 @@ use crate::{
     tile_stats::{TILE_WARNING_BYTES, TileStats, TileStatsBuilder},
 };
 use compact_str::CompactString;
-use fast_mvt::{MvtLayerBuilder, MvtValueRef};
+use fast_mvt::{MvtTileBuilder, MvtValueRef};
 use geo::algorithm::buffer::{BufferStyle, LineJoin};
 use geo::coordinate_position::CoordPos;
 use geo::dimensions::Dimensions;
@@ -31,8 +31,9 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
 use std::collections::binary_heap::PeekMut;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, hash_map};
+use std::collections::{BTreeMap, BinaryHeap, hash_map};
 use std::fs::{self, File};
+use std::hash::Hasher;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -2699,9 +2700,44 @@ struct EncodedTile {
     layers: Vec<(String, u64)>,
 }
 
-/// A layer's records merged and encoded as a tile's layer field, or `None`
-/// when no feature is left.
+/// A tile's layer fields as they are encoded, one after another.
+#[derive(Default)]
+struct TileBody {
+    /// The layers before those in `mvt`.
+    encoded: Vec<u8>,
+    /// The layers last written. The writer keeps its buffers from layer to
+    /// layer.
+    mvt: MvtTileBuilder,
+}
+
+impl TileBody {
+    fn len(&self) -> usize {
+        self.encoded.len() + self.mvt.encoded_len()
+    }
+
+    /// Adds a layer that is already encoded.
+    fn push(&mut self, layer: &[u8]) {
+        let written = std::mem::take(&mut self.mvt).encode();
+        self.encoded.extend_from_slice(&written);
+        self.encoded.extend_from_slice(layer);
+    }
+
+    fn finish(self) -> Vec<u8> {
+        let written = self.mvt.encode();
+        if self.encoded.is_empty() {
+            return written;
+        }
+        let mut encoded = self.encoded;
+        encoded.extend_from_slice(&written);
+        encoded
+    }
+}
+
+/// Merges a layer's records and adds them to `tile` as its next layer field,
+/// or nothing when no feature is left.
+#[allow(clippy::too_many_arguments)]
 fn encode_layer_records(
+    tile: &mut TileBody,
     name: &str,
     mut records: Vec<Record>,
     timings: &mut EncodeTimings,
@@ -2709,7 +2745,7 @@ fn encode_layer_records(
     omt_rules: bool,
     top: u8,
     control: &Control,
-) -> Result<Option<Vec<u8>>, String> {
+) -> Result<(), String> {
     control.check()?;
     records.sort_by(order);
     // OpenMapTiles' post-processing goes by its layer names, which another
@@ -2720,26 +2756,33 @@ fn encode_layer_records(
             .geometry
             .measure(|| merge_geometries_controlled(records, top, control))?;
     }
-    let layer = timings
-        .dictionaries
-        .measure(|| encode_layer(name, &records))
-        .map_err(|e| format!("Failed to encode layer {name}: {e}"))?;
-    if layer.num_features() == 0 {
-        return Ok(None);
-    }
-    let mvt = timings.protobuf_gzip.measure(|| layer.encode());
+    let failed = |e: fast_mvt::MvtError| format!("Failed to encode layer {name}: {e}");
     match tile_format {
-        TileFormat::Mvt => Ok(Some(mvt)),
+        TileFormat::Mvt => {
+            let written = std::mem::take(&mut tile.mvt);
+            tile.mvt = timings
+                .dictionaries
+                .measure(|| encode_layer(written, name, &records))
+                .map_err(failed)?;
+        }
         // The MVT layer is transcoded, so that both formats hold the same
         // features down to the coordinate.
         TileFormat::Mlt => {
-            let mlt = timings
-                .mlt
-                .measure(|| crate::mlt::from_mvt(&mvt))
-                .map_err(|e| format!("Failed to encode layer {name} as MLT: {e}"))?;
-            Ok((!mlt.is_empty()).then_some(mlt))
+            let mvt = timings
+                .dictionaries
+                .measure(|| encode_layer(MvtTileBuilder::new(), name, &records))
+                .map_err(failed)?
+                .encode();
+            if !mvt.is_empty() {
+                let mlt = timings
+                    .mlt
+                    .measure(|| crate::mlt::from_mvt(&mvt))
+                    .map_err(|e| format!("Failed to encode layer {name} as MLT: {e}"))?;
+                tile.push(&mlt);
+            }
         }
     }
+    Ok(())
 }
 
 /// Gzips a tile's layers; `None` when it has none.
@@ -2849,7 +2892,7 @@ fn encode_job(
         return Ok((tile, Some(old.entry.clone())));
     }
     let mut old_layers: Option<Vec<u8>> = None;
-    let mut tile = Vec::new();
+    let mut tile = TileBody::default();
     let mut sizes = Vec::new();
     let mut entries = Vec::with_capacity(if hashing { layers.len() } else { 0 });
     for (index, (layer, records)) in layers.iter().enumerate() {
@@ -2865,12 +2908,11 @@ fn encode_job(
             }
             None
         });
-        let bytes = match (hit, path, file.as_deref_mut()) {
+        let start = tile.len();
+        match (hit, path, file.as_deref_mut()) {
             (Some((old, start, size)), Some(path), Some(file)) => {
                 count(|c| &c.layers_reused, 1);
-                if size == 0 {
-                    None
-                } else {
+                if size > 0 {
                     if old_layers.is_none() {
                         old_layers = Some(
                             timings
@@ -2879,7 +2921,7 @@ fn encode_job(
                         );
                     }
                     let all = old_layers.as_ref().expect("read above");
-                    Some(all[start..start + size as usize].to_vec())
+                    tile.push(&all[start..start + size as usize]);
                 }
             }
             _ => {
@@ -2887,10 +2929,19 @@ fn encode_job(
                 let records = timings
                     .decode
                     .measure(|| decode_layer(id, layer, records.iter().map(RecordRef::encoded)))?;
-                encode_layer_records(name, records, timings, tile_format, omt_rules, top, control)?
+                encode_layer_records(
+                    &mut tile,
+                    name,
+                    records,
+                    timings,
+                    tile_format,
+                    omt_rules,
+                    top,
+                    control,
+                )?;
             }
-        };
-        let size = bytes.as_ref().map_or(0, Vec::len);
+        }
+        let size = tile.len() - start;
         if hashing {
             entries.push(LayerEntry {
                 name: name.into(),
@@ -2898,12 +2949,11 @@ fn encode_job(
                 size: u32::try_from(size).map_err(|_| "OMT tile layer exceeds 4 GiB")?,
             });
         }
-        if let Some(bytes) = bytes {
-            tile.extend_from_slice(&bytes);
+        if size > 0 {
             sizes.push((name.to_string(), size as u64));
         }
     }
-    let tile = finish_tile(tile, sizes, timings, scratch.gzip(gzip_level))?;
+    let tile = finish_tile(tile.finish(), sizes, timings, scratch.gzip(gzip_level))?;
     if let Some(key) = memo_key {
         scratch.memo.insert(key, &tile);
     }
@@ -2915,14 +2965,23 @@ fn encode_job(
     Ok((tile, entry))
 }
 
-/// The layer's features, in `records` order. Attributes starting with `_` are
-/// the compiler's own and are left out.
-fn encode_layer(name: &str, records: &[Record]) -> fast_mvt::MvtResult<MvtLayerBuilder> {
-    let mut layer = MvtLayerBuilder::new(name)?;
-    for record in records {
-        let Some(shape) = record.geometry.mvt_shape() else {
-            continue;
-        };
+/// Adds the layer to `tile` with its features in `records` order, unless none
+/// has a shape left. Attributes starting with `_` are the compiler's own and
+/// are left out.
+fn encode_layer(
+    tile: MvtTileBuilder,
+    name: &str,
+    records: &[Record],
+) -> fast_mvt::MvtResult<MvtTileBuilder> {
+    let mut shaped = records
+        .iter()
+        .filter_map(|record| Some((record, record.geometry.mvt_shape()?)))
+        .peekable();
+    if shaped.peek().is_none() {
+        return Ok(tile);
+    }
+    let mut layer = tile.layer(name)?;
+    for (record, shape) in shaped {
         let mut feature = layer.feature_of(record.geometry.geometry_type());
         feature.id((record.id != 0).then_some(record.id));
         for (key, value) in &record.attrs {
@@ -2933,7 +2992,7 @@ fn encode_layer(name: &str, records: &[Record]) -> fast_mvt::MvtResult<MvtLayerB
         shape.write(&mut feature)?;
         layer = feature.end();
     }
-    Ok(layer)
+    Ok(layer.end())
 }
 
 /// An encoder thread's state that outlives a tile: its gzip compressor and
@@ -3058,7 +3117,8 @@ fn point_density(records: Vec<Record>) -> Vec<Record> {
         };
         // Each partition keeps its first housenumber, unless that has a name
         // and a later one has none.
-        let mut best: HashMap<&str, usize> = HashMap::with_capacity(houses.len());
+        let mut best: FxHashMap<&str, usize> =
+            FxHashMap::with_capacity_and_hasher(houses.len(), Default::default());
         for (index, partition) in house_partitions.iter().enumerate() {
             match best.entry(partition.as_str()) {
                 hash_map::Entry::Vacant(entry) => {
@@ -3145,9 +3205,9 @@ fn merge_geometries_controlled(
     }
     // Groups by key in first-seen order; they are merged in key order, as a
     // map by key would hold them, and each keeps its records' order.
-    let mut group_index: FxHashMap<Vec<u8>, usize> = FxHashMap::default();
+    let mut keys = GroupKeys::default();
     // Of all but its first record, a group needs only the geometry.
-    let mut grouped: Vec<(Vec<u8>, Record, Vec<TileGeometry>)> = Vec::new();
+    let mut grouped: Vec<Option<(Record, Vec<TileGeometry>)>> = Vec::new();
     // The last record whose key is only its geometry type and attributes:
     // those, and its group.
     let mut last = None::<(u8, AttrMap, usize)>;
@@ -3213,30 +3273,29 @@ fn merge_geometries_controlled(
                 && let Some((last_type, attrs, index)) = &last
                 && *last_type == geometry_type
                 && attrs.is_shared_with(&record.attrs)
+                && let Some(Some((_, others))) = grouped.get_mut(*index)
             {
-                grouped[*index].2.push(record.geometry);
+                others.push(record.geometry);
                 continue;
             }
             write_group_key(&mut key_scratch, &record, unique);
             let attrs = unique.is_none().then(|| record.attrs.shared()).flatten();
-            let index = if let Some(&index) = group_index.get(key_scratch.as_slice()) {
-                grouped[index].2.push(record.geometry);
-                index
+            let index = keys.group(&key_scratch);
+            if let Some(Some((_, others))) = grouped.get_mut(index) {
+                others.push(record.geometry);
             } else {
-                group_index.insert(key_scratch.clone(), grouped.len());
-                grouped.push((std::mem::take(&mut key_scratch), record, vec![]));
-                grouped.len() - 1
-            };
+                grouped.push(Some((record, vec![])));
+            }
             last = attrs.map(|attrs| (geometry_type, attrs, index));
         } else {
             output.push(record);
         }
     }
-    drop(group_index);
-    // Keys are distinct, so an unstable sort orders them the same way.
-    grouped.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    for (_, mut first, others) in grouped {
+    for index in keys.in_order() {
         control.check()?;
+        let Some((mut first, others)) = grouped[index].take() else {
+            continue;
+        };
         if !others.is_empty() {
             first.id = (first.id / 10) * 10;
         }
@@ -3381,6 +3440,57 @@ fn merge_line_paths(paths: &mut Vec<Vec<TilePoint>>, scale_exp: u8, plan: &LineP
             }
         }
         *paths = kept;
+    }
+}
+
+/// The distinct keys of a layer's merge groups, numbered as they come up: all
+/// in one buffer, as most groups of a large layer are one housenumber or road
+/// each and a key of its own would cost each an allocation or two.
+#[derive(Default)]
+struct GroupKeys {
+    bytes: Vec<u8>,
+    /// Where each group's key ends in `bytes`.
+    ends: Vec<usize>,
+    /// The last group with each hash, and for each group the one before it
+    /// with the same hash.
+    last: FxHashMap<u64, usize>,
+    before: Vec<Option<usize>>,
+}
+
+impl GroupKeys {
+    fn key(&self, group: usize) -> &[u8] {
+        let start = group.checked_sub(1).map_or(0, |before| self.ends[before]);
+        &self.bytes[start..self.ends[group]]
+    }
+
+    /// The group of `key`, which is the number of groups before when it is
+    /// new.
+    fn group(&mut self, key: &[u8]) -> usize {
+        let mut hasher = rustc_hash::FxHasher::default();
+        hasher.write(key);
+        let hash = hasher.finish();
+        let last = self.last.get(&hash).copied();
+        let mut candidate = last;
+        while let Some(group) = candidate {
+            if self.key(group) == key {
+                return group;
+            }
+            candidate = self.before[group];
+        }
+        let group = self.ends.len();
+        self.bytes.extend_from_slice(key);
+        self.ends.push(self.bytes.len());
+        self.before.push(last);
+        self.last.insert(hash, group);
+        group
+    }
+
+    /// The groups in the order of their keys.
+    fn in_order(&self) -> Vec<usize> {
+        let mut groups: Vec<usize> = (0..self.ends.len()).collect();
+        // Keys are distinct, so an unstable sort orders them the same way.
+        groups.sort_unstable_by(|&a, &b| self.key(a).cmp(self.key(b)));
+        groups
     }
 }
 
@@ -5174,6 +5284,65 @@ mod tests {
                 assert_eq!(scratch, expected);
             }
         }
+    }
+    #[test]
+    fn group_keys_number_and_order_keys_as_a_map_does() {
+        let mut keys = GroupKeys::default();
+        let mut expected = BTreeMap::new();
+        for i in 0..3_000_u32 {
+            // Each key comes up several times, some are the start of others,
+            // and the empty one is a key too.
+            let key = "7".repeat((i % 5) as usize) + &(i * i % 701).to_string();
+            let key = &key.as_bytes()[..key.len() - (i % 3) as usize % key.len()];
+            let next = expected.len();
+            assert_eq!(
+                keys.group(key),
+                *expected.entry(key.to_vec()).or_insert(next)
+            );
+        }
+        assert_eq!(keys.group(b""), expected.len());
+        expected.insert(Vec::new(), expected.len());
+        assert_eq!(keys.in_order(), expected.into_values().collect::<Vec<_>>());
+    }
+    #[test]
+    fn group_keys_with_one_hash_stay_apart() {
+        let mut keys = GroupKeys::default();
+        assert_eq!(keys.group(b"b"), 0);
+        // As if "a" had the hash of "b".
+        let hash = {
+            let mut hasher = rustc_hash::FxHasher::default();
+            hasher.write(b"a");
+            hasher.finish()
+        };
+        keys.last.insert(hash, 0);
+        assert_eq!(keys.group(b"a"), 1);
+        assert_eq!(keys.group(b"a"), 1);
+        assert_eq!(keys.in_order(), [1, 0]);
+    }
+    #[test]
+    fn tile_body_keeps_copied_and_written_layers_in_order() {
+        let layer = |tile: MvtTileBuilder, name: &str| {
+            encode_layer(tile, name, &[record(1)]).expect("layer")
+        };
+        let alone = |name: &str| layer(MvtTileBuilder::new(), name).encode();
+        let mut tile = TileBody::default();
+        let mut expected = Vec::new();
+        for (name, copied) in [
+            ("a", true),
+            ("b", false),
+            ("c", false),
+            ("d", true),
+            ("e", false),
+        ] {
+            if copied {
+                tile.push(&alone(name));
+            } else {
+                tile.mvt = layer(std::mem::take(&mut tile.mvt), name);
+            }
+            expected.extend(alone(name));
+            assert_eq!(tile.len(), expected.len());
+        }
+        assert_eq!(tile.finish(), expected);
     }
     #[test]
     fn merged_polygon_area_threshold_uses_snapped_integer_rings() {
