@@ -34,6 +34,7 @@ Design license: CC-BY 4.0
 See https://github.com/openmaptiles/openmaptiles/blob/master/LICENSE.md for details on usage
 */
 // Native port of pinned planetiler-openmaptiles 91516fdf label layer rules.
+use super::packed_feature::PackedFeature;
 use super::types::{
     EARTH_CIRCUMFERENCE, Feature, Source, TOP, TagKey, add_names, java_meters, parse_number,
     parse_profile_long, set_str, tag_bool,
@@ -285,7 +286,7 @@ pub struct State {
     /// The Natural Earth US geometry with its bounding rect, which lets most
     /// points skip the polygon test.
     us: Option<(Geometry<f64>, geo_types::Rect<f64>)>,
-    stops: BTreeMap<String, Vec<Feature>>,
+    stops: BTreeMap<String, Vec<PackedFeature>>,
 }
 
 /// Transit stop candidates one OSM source adds to `State`: aggregation key and
@@ -293,7 +294,7 @@ pub struct State {
 /// evaluated concurrently; `State::apply` replays these in source order.
 #[derive(Default)]
 pub struct Contribution {
-    stops: Vec<(String, Feature)>,
+    stops: Vec<(String, PackedFeature)>,
 }
 
 impl Contribution {
@@ -424,7 +425,7 @@ impl State {
                 .remove("__agg_stop_key")
                 .and_then(|v| v.as_str().map(str::to_string))
             {
-                contribution.stops.push((key, feature));
+                contribution.stops.push((key, PackedFeature::new(feature)));
             } else {
                 out.push(feature);
             }
@@ -480,7 +481,11 @@ impl State {
     }
 
     pub fn finish(&mut self, out: &mut Vec<Feature>) {
-        for (_, mut group) in std::mem::take(&mut self.stops) {
+        for (_, group) in std::mem::take(&mut self.stops) {
+            let mut group = group
+                .into_iter()
+                .map(PackedFeature::unpack)
+                .collect::<Vec<_>>();
             let points: Vec<_> = group
                 .iter()
                 .filter_map(|f| f.geometry.centroid())

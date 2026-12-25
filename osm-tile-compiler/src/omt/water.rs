@@ -2,6 +2,7 @@
 //! commit 91516fdf477915b1a985015811049b9b96c7f87e (BSD-3-Clause).
 //! See the upstream license and policy attribution in the OMT module.
 
+use super::packed_feature::PackedFeature;
 use super::types::{EARTH_CIRCUMFERENCE, Feature, Source, SourceKind, TOP, add_names, tag_bool};
 use geo::{Area, BooleanOps, BoundingRect, Distance, Euclidean, MapCoords};
 use geo_types::{Coord, Geometry, LineString, MultiLineString, MultiPolygon, Rect};
@@ -14,7 +15,7 @@ pub struct State {
     centerlines: BTreeMap<i64, MultiLineString<f64>>,
     marine_regions: BTreeMap<String, (Geometry<f64>, i32)>,
     river_lengths: BTreeMap<i64, f64>,
-    river_members: Vec<(i64, Feature)>,
+    river_members: Vec<(i64, PackedFeature)>,
 }
 
 /// What one OSM source adds to `State`. The supplement-loaded data is read-only
@@ -23,7 +24,7 @@ pub struct State {
 #[derive(Default)]
 pub struct Contribution {
     /// River relation memberships: id, line length, member feature.
-    rivers: Vec<(i64, f64, Feature)>,
+    rivers: Vec<(i64, f64, PackedFeature)>,
     /// Natural Earth lake index, intersection area and OSM id candidates.
     lakes: Vec<(usize, f64, i64)>,
 }
@@ -385,7 +386,7 @@ impl State {
         }
     }
 
-    fn river_relation(&self, source: &Source, rivers: &mut Vec<(i64, f64, Feature)>) {
+    fn river_relation(&self, source: &Source, rivers: &mut Vec<(i64, f64, PackedFeature)>) {
         // Most sources have no qualifying river membership. Defer geometry
         // cloning/projection until one qualifies, then reuse its length.
         let mut geometry = None;
@@ -415,7 +416,7 @@ impl State {
             let mut named = source.clone();
             named.tags = relation.clone();
             add_names(&named, &mut f);
-            rivers.push((id, *length, f));
+            rivers.push((id, *length, PackedFeature::new(f)));
         }
     }
 
@@ -562,6 +563,7 @@ impl State {
         }
         for (id, feature) in self.river_members.drain(..) {
             let length = self.river_lengths.get(&id).copied().unwrap_or(0.);
+            let feature = feature.unpack();
             for zoom in 6..=8 {
                 let threshold =
                     merge_min_length_pixels(zoom).unwrap() / (256. * 2_f64.powi(i32::from(zoom)));
@@ -637,8 +639,12 @@ mod tests {
         let length = world_length(&s.line().unwrap());
         assert_eq!(state.river_lengths[&2], length + length);
         assert_eq!(state.river_lengths[&3], length);
-        assert_eq!(state.river_members[0].1.attrs["name"], json!("First"));
-        assert_eq!(state.river_members[2].1.attrs["name"], json!("Third"));
+        let names = state
+            .river_members
+            .into_iter()
+            .map(|(_, member)| member.unpack().attrs["name"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["First", "Second", "Third"]);
         s.geometry = Point::new(19., 50.).into();
         let mut contribution = Contribution::default();
         State::default().river_relation(&s, &mut contribution.rivers);

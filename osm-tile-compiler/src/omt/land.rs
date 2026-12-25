@@ -1,8 +1,37 @@
 //! OMT 3.16 source policy port from planetiler-openmaptiles 91516fdf.
 //! Per-tile polygon merging remains the renderer's responsibility (including
 //! landcover vertex-count-dependent grouping and z13 nearby building union).
-use super::types::{Feature, Source, TOP, java_meters, parse_number, parse_profile_double};
+use super::types::{
+    Feature, Source, TOP, ZoomBand, java_meters, parse_number, parse_profile_double,
+};
 use serde_json::json;
+
+/// Landcover's minimum size and tolerance by zoom. Above z13 the profile's
+/// thresholds end and Planetiler's defaults apply: 1 pixel and 0.1 tolerance
+/// below the archive's top, 1/16 at it.
+const LANDCOVER_BANDS: &[ZoomBand] = &[
+    landcover_band(9, 2.0, 0.25),
+    landcover_band(10, 4.0, 0.25),
+    landcover_band(13, 8.0, 0.1),
+    ZoomBand {
+        max_zoom: TOP,
+        min_size: 1.0,
+        min_size_at_max_zoom: 0.0625,
+        tolerance: 0.1,
+        tolerance_at_max_zoom: 0.0625,
+    },
+];
+
+/// A band whose thresholds hold at the archive's top zoom too.
+const fn landcover_band(max_zoom: u8, size: f64, tolerance: f64) -> ZoomBand {
+    ZoomBand {
+        max_zoom,
+        min_size: size,
+        min_size_at_max_zoom: size,
+        tolerance,
+        tolerance_at_max_zoom: tolerance,
+    }
+}
 
 /// Whether `value` is one of the listed words. Upstream lists them in one
 /// space-separated string; a `match` on the words answers the same (an empty
@@ -255,34 +284,17 @@ pub fn process(source: &Source, out: &mut Vec<Feature>) {
         .find_map(cover)
         && let Some(class) = cover_class(subclass)
     {
-        // Above z13 the thresholds end and Planetiler's defaults apply: 1 pixel
-        // and 0.1 tolerance below the archive's top, 1/16 at it.
-        for (min, max, size, tolerance, at_max) in [
-            (7, 9, 2.0, 0.25, None),
-            (10, 10, 4.0, 0.25, None),
-            (11, 13, 8.0, 0.1, None),
-            (14, TOP, 1.0, 0.1, Some(0.0625)),
-        ] {
-            let mut f = Feature::new_original_geometry(
-                source,
-                "landcover",
-                source.geometry.clone(),
-                min,
-                max,
-            );
-            f.buffer_pixels = 4.0;
-            f.min_size = size;
-            f.min_size_at_max_zoom = at_max.unwrap_or(size);
-            f.tolerance = tolerance;
-            f.tolerance_at_max_zoom = at_max.unwrap_or(tolerance);
-            f.attrs.insert("class".into(), json!(class));
-            f.attrs.insert("subclass".into(), json!(subclass));
-            // Renderer replaces this marker with the zoom-simplified,
-            // untiled vertex count, as FeatureRenderer.setNumPointsAttr does.
-            // The tile postprocessor consumes it before writing MVT attrs.
-            f.attrs.insert("_numpoints".into(), json!(0));
-            out.push(f);
-        }
+        let mut f =
+            Feature::new_original_geometry(source, "landcover", source.geometry.clone(), 7, TOP);
+        f.buffer_pixels = 4.0;
+        f.zoom_bands = LANDCOVER_BANDS.into();
+        f.attrs.insert("class".into(), json!(class));
+        f.attrs.insert("subclass".into(), json!(subclass));
+        // Renderer replaces this marker with the zoom-simplified,
+        // untiled vertex count, as FeatureRenderer.setNumPointsAttr does.
+        // The tile postprocessor consumes it before writing MVT attrs.
+        f.attrs.insert("_numpoints".into(), json!(0));
+        out.push(f);
     }
     if listed!(
         source.tag("landuse"),
@@ -416,11 +428,28 @@ mod tests {
         };
         let mut out = vec![];
         process(&source, &mut out);
-        assert_eq!(out.len(), 4);
-        assert!(
-            out.iter()
-                .all(|f| f.attrs.get("_numpoints") == Some(&json!(0)))
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].attrs.get("_numpoints"), Some(&json!(0)));
+        // It stands for a feature per range of thresholds.
+        assert_eq!(
+            out[0].zoom_ranges().collect::<Vec<_>>(),
+            [(7, 9), (10, 10), (11, 13), (14, TOP)]
         );
+        let thresholds = [7, 9, 10, 11, 13, 14].map(|z| out[0].thresholds(z, 14));
+        assert_eq!(
+            thresholds,
+            [
+                (2.0, 0.25),
+                (2.0, 0.25),
+                (4.0, 0.25),
+                (8.0, 0.1),
+                (8.0, 0.1),
+                (0.0625, 0.0625)
+            ]
+        );
+        assert_eq!(out[0].thresholds(14, 15), (1.0, 0.1));
+        // The thresholds up to z13 hold at the archive's top too.
+        assert_eq!(out[0].thresholds(12, 12), (8.0, 0.1));
         source.source_layer = "ne_10m_glaciated_areas".into();
         out.clear();
         process(&source, &mut out);

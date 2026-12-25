@@ -10,9 +10,21 @@
   come out about 0.7% smaller. Every archive's stored bytes change, but not
   what its tiles decode to. `--gzip-level` (and `gzipLevel`, `gzip_level`)
   still takes 0 to 9, now as libdeflate's levels.
+- Merging nearby buildings at zoom 13 takes 17-31% less CPU, and the final
+  merge and encoding 7-11% less, on Berlin and Małopolskie. Clusters that end
+  up below the minimum area are recognized from closer bounds, before their
+  members are buffered; members far from any other are no longer converted;
+  and comparing, noding and uniting what is left does less work. Archives
+  stay byte-identical.
 - Deltas are format version 3 (`DELTA_VERSION`): a patch can rebuild a tile
   gzipped by libdeflate, as this build stores tiles. Version 1 and 2 deltas
   still apply; older builds refuse version 3 deltas.
+- Large compiles hold much less memory. The tile sort's buffers, nearly all
+  of a large compile's peak, are a third to 60% of their size: the final
+  merge takes more, smaller runs, and a buffered record's sort entry is 12 bytes
+  instead of 32. River members and transit stops wait for the end of the
+  read stage packed. Archives are byte-identical. The command line raises
+  its open file limit to 1024 where it is lower, for the merge.
 
 ### Fixed
 

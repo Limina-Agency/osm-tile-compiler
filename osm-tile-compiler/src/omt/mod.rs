@@ -15,6 +15,8 @@ mod land;
 mod line_merge;
 mod member_ways;
 mod merge_cache;
+mod nearby;
+mod packed_feature;
 mod pipeline;
 mod polygon_validity;
 pub(crate) mod profile;
