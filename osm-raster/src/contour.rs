@@ -6,6 +6,7 @@
 use crate::archive::{ArchiveFormat, ArchiveInfo, TileFormat, TileSink};
 use crate::crs::Crs;
 use crate::dem::{DemProgress, expand_sources, mosaic_metadata, open_sources};
+use crate::isolines::Isolines;
 use crate::mercator::{self, Tile, bounds_from_lonlat, bounds_to_lonlat, tile_range};
 use crate::source::{RasterSource, SourceInfo, SourceOptions};
 use crate::warp::{Grid, Resampling, WarpOptions, WarpStats, warp};
@@ -325,7 +326,7 @@ fn contour_tile(
     if first > last {
         return Ok(None);
     }
-    let thresholds: Vec<f64> = (first..=last).map(|k| k as f64 * minor).collect();
+    let thresholds = (first..=last).map(|k| k as f64 * minor);
     // Holes become a height below every threshold, since interpolating
     // towards NaN would give NaN vertices; the lines this traces around
     // holes are split off below, by the NaN left in `heights`.
@@ -334,12 +335,10 @@ fn contour_tile(
         .iter()
         .map(|&h| if h.is_nan() { below } else { h })
         .collect();
-    let builder = contour::ContourBuilder::new(size, size, true)
-        .x_origin(-(MARGIN as f64) + 0.5)
-        .y_origin(-(MARGIN as f64) + 0.5);
-    let lines = builder
-        .lines(&filled, &thresholds)
-        .map_err(|e| RasterError(format!("contours of {tile}: {e:?}")))?;
+    // Lines come with the value in column c at c + 0.5; the tile starts a
+    // margin into the grid.
+    let origin = -(MARGIN as f64) + 0.5;
+    let mut isolines = Isolines::new(&filled, size, size);
     let mut layer = MvtTileBuilder::new()
         .layer(options.layer.as_str())
         .map_err(|e| RasterError(format!("MVT: {e}")))?;
@@ -348,11 +347,12 @@ fn contour_tile(
         x: (p.0 * UNITS).round() as i32,
         y: (p.1 * UNITS).round() as i32,
     };
-    for line in &lines {
-        let ele = line.threshold();
+    for ele in thresholds {
         let is_major = (ele / major).round() * major == ele;
-        for string in &line.geometry().0 {
-            let points: Vec<(f64, f64)> = string.0.iter().map(|c| (c.x, c.y)).collect();
+        for mut points in isolines.trace(ele) {
+            for point in &mut points {
+                *point = (point.0 + origin, point.1 + origin);
+            }
             for piece in split_at_holes(&points, &heights, size) {
                 for clipped in clip(&piece, -BUFFER, GRID as f64 + BUFFER) {
                     let simplified = simplify(&clipped, options.simplify);
