@@ -2,6 +2,7 @@
 //! layer, the largest tiles, and the tiles above a warning size. Only
 //! observes the output; it never changes a tile.
 use pmtiles::{TileCoord, TileId};
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -66,7 +67,10 @@ pub struct TileSize {
 
 #[derive(Default)]
 struct ZoomAccumulator {
-    sizes: Vec<u64>,
+    /// Compressed tile sizes and how many tiles have each: an archive's
+    /// tiles take few distinct sizes, and a run of one tile takes one entry
+    /// however long it is.
+    sizes: FxHashMap<u64, u64>,
     layers: BTreeMap<String, LayerStats>,
 }
 
@@ -90,6 +94,18 @@ fn tile_name(tile_id: u64) -> String {
     }
 }
 
+/// The zoom of a tile ID and the first ID past that zoom, or `u8::MAX` and
+/// `u64::MAX` for an ID past the deepest zoom.
+fn zoom_of(tile_id: u64) -> (u8, u64) {
+    let Ok(id) = TileId::new(tile_id) else {
+        return (u8::MAX, u64::MAX);
+    };
+    let zoom = TileCoord::from(id).z();
+    // Zooms 0 to z hold (4^(z+1) - 1) / 3 tiles.
+    let end = ((1u128 << (2 * (u32::from(zoom) + 1))) - 1) / 3;
+    (zoom, u64::try_from(end).unwrap_or(u64::MAX))
+}
+
 impl TileStatsBuilder {
     pub(crate) fn new(warning_bytes: u64) -> Self {
         Self {
@@ -103,21 +119,60 @@ impl TileStatsBuilder {
     /// Records one tile: its ID, its compressed size, and the uncompressed
     /// size of each of its layers.
     pub(crate) fn add(&mut self, tile_id: u64, bytes: u64, layers: &[(&str, u64)]) {
-        let zoom = TileId::new(tile_id).map_or(u8::MAX, |id| TileCoord::from(id).z());
-        let accumulator = self.zooms.entry(zoom).or_default();
-        accumulator.sizes.push(bytes);
-        for &(name, layer_bytes) in layers {
-            let stats = accumulator.layers.entry(name.to_string()).or_default();
-            stats.tiles += 1;
-            stats.bytes += layer_bytes;
-            if layer_bytes > stats.max_bytes || stats.max_tile.is_empty() {
-                stats.max_bytes = layer_bytes;
-                stats.max_tile = tile_name(tile_id);
-            }
+        self.add_run(tile_id, 1, bytes, layers);
+    }
+
+    /// Records a tile that `run` consecutive tile IDs share, as [`add`]
+    /// would for each of them. The cost does not depend on `run`, which in a
+    /// corrupt archive can be in the billions.
+    ///
+    /// [`add`]: Self::add
+    pub(crate) fn add_run(&mut self, tile_id: u64, run: u64, bytes: u64, layers: &[(&str, u64)]) {
+        // A run may go on into deeper zooms.
+        let mut first = tile_id;
+        let end = tile_id.saturating_add(run);
+        while first < end {
+            let (zoom, zoom_end) = zoom_of(first);
+            let tiles = zoom_end.min(end) - first;
+            self.add_to_zoom(zoom, first, tiles, bytes, layers);
+            first += tiles;
         }
         if bytes > self.warning_bytes {
-            self.over_warning += 1;
+            self.over_warning = self.over_warning.saturating_add(run);
         }
+        // Among equal sizes the lowest IDs rank first, so no more than these
+        // can be listed.
+        for id in tile_id..tile_id.saturating_add(run.min(LARGEST_TILES as u64)) {
+            self.rank(id, bytes, layers);
+        }
+    }
+
+    fn add_to_zoom(
+        &mut self,
+        zoom: u8,
+        first: u64,
+        tiles: u64,
+        bytes: u64,
+        layers: &[(&str, u64)],
+    ) {
+        let accumulator = self.zooms.entry(zoom).or_default();
+        let count = accumulator.sizes.entry(bytes).or_default();
+        *count = count.saturating_add(tiles);
+        for &(name, layer_bytes) in layers {
+            let stats = accumulator.layers.entry(name.to_string()).or_default();
+            stats.tiles = stats.tiles.saturating_add(tiles);
+            stats.bytes = stats
+                .bytes
+                .saturating_add(layer_bytes.saturating_mul(tiles));
+            if layer_bytes > stats.max_bytes || stats.max_tile.is_empty() {
+                stats.max_bytes = layer_bytes;
+                stats.max_tile = tile_name(first);
+            }
+        }
+    }
+
+    /// Lists the tile among the largest if it is one of them so far.
+    fn rank(&mut self, tile_id: u64, bytes: u64, layers: &[(&str, u64)]) {
         let ranks_before = |(other_bytes, other_id): (u64, u64)| {
             bytes > other_bytes || (bytes == other_bytes && tile_id < other_id)
         };
@@ -158,23 +213,35 @@ impl TileStatsBuilder {
         let zooms = self
             .zooms
             .into_iter()
-            .map(|(zoom, mut accumulator)| {
-                accumulator.sizes.sort_unstable();
-                let sizes = &accumulator.sizes;
+            .map(|(zoom, accumulator)| {
+                let mut sizes = accumulator.sizes.into_iter().collect::<Vec<_>>();
+                sizes.sort_unstable();
+                let tiles = sizes
+                    .iter()
+                    .fold(0u64, |sum, &(_, count)| sum.saturating_add(count));
                 // Nearest rank: the smallest size with at least p% of tiles
                 // at or below it.
-                let percentile = |p: u64| {
-                    let rank = (p * sizes.len() as u64).div_ceil(100).max(1);
-                    sizes[rank as usize - 1]
+                let percentile = |p: u128| {
+                    let rank = (p * u128::from(tiles)).div_ceil(100).max(1);
+                    let mut at_or_below = 0u128;
+                    sizes
+                        .iter()
+                        .find(|&&(_, count)| {
+                            at_or_below += u128::from(count);
+                            at_or_below >= rank
+                        })
+                        .map_or(0, |&(size, _)| size)
                 };
                 ZoomStats {
                     zoom,
-                    tiles: sizes.len() as u64,
-                    bytes: sizes.iter().sum(),
+                    tiles,
+                    bytes: sizes.iter().fold(0u64, |sum, &(size, count)| {
+                        sum.saturating_add(size.saturating_mul(count))
+                    }),
                     p50_bytes: percentile(50),
                     p90_bytes: percentile(90),
                     p99_bytes: percentile(99),
-                    max_bytes: *sizes.last().unwrap(),
+                    max_bytes: sizes.last().map_or(0, |&(size, _)| size),
                     layers: accumulator.layers,
                 }
             })
@@ -295,6 +362,49 @@ mod tests {
                 ("14/4/0", 7),
             ]
         );
+    }
+
+    #[test]
+    fn a_run_counts_as_its_tiles_added_one_by_one() {
+        let layers = [("water", 30), ("building", 5)];
+        // From the last tiles of zoom 2 through zoom 3 into zoom 4.
+        let (first, run) = (id(3, 0, 0) - 3, 3 + 64 + 9);
+        let mut runs = TileStatsBuilder::new(20);
+        let mut singles = TileStatsBuilder::new(20);
+        for builder in [&mut runs, &mut singles] {
+            builder.add(id(3, 5, 5), 25, &[("water", 31)]);
+            builder.add(id(4, 9, 9), 7, &[]);
+        }
+        runs.add_run(first, run, 21, &layers);
+        for tile_id in first..first + run {
+            singles.add(tile_id, 21, &layers);
+        }
+        let stats = runs.finish();
+        assert_eq!(
+            stats
+                .zooms
+                .iter()
+                .map(|z| (z.zoom, z.tiles))
+                .collect::<Vec<_>>(),
+            [(2, 3), (3, 65), (4, 10)]
+        );
+        assert_eq!(stats, singles.finish());
+    }
+
+    #[test]
+    fn zooms_end_where_the_next_begins() {
+        for z in 0..=20 {
+            assert_eq!(zoom_of(id(z, 0, 0)), (z, id(z + 1, 0, 0)));
+            assert_eq!(zoom_of(id(z + 1, 0, 0) - 1).0, z);
+        }
+        assert_eq!(zoom_of(u64::MAX), (u8::MAX, u64::MAX));
+        // The deepest zoom the PMTiles IDs reach still ends past its tiles.
+        let deepest = (0..=u8::MAX)
+            .take_while(|&z| TileCoord::new(z, 0, 0).is_ok())
+            .last()
+            .unwrap();
+        let (zoom, end) = zoom_of(id(deepest, 0, 0));
+        assert!(zoom == deepest && end > id(deepest, 0, 0));
     }
 
     #[test]
