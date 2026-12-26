@@ -53,6 +53,8 @@ fast-mvt = { workspace = true }
 regex = "1.13.2"
 rustc-hash = "2"
 smallvec = "1.12"
+# Attribute strings: up to 24 bytes without an allocation.
+compact_str = { version = "0.10", features = ["serde"] }
 icu_experimental = "0.7"
 unicode-script = "0.5"
 unicode-normalization = "0.1.26"

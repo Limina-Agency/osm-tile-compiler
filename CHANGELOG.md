@@ -16,6 +16,13 @@
   members are buffered; members far from any other are no longer converted;
   and comparing, noding and uniting what is left does less work. Archives
   stay byte-identical.
+- Encoding tiles takes 12-14% less CPU on Berlin and 6-9% less on
+  Małopolskie. Records that repeat the attributes of the one before them, as
+  almost all buildings do, share them instead of decoding, comparing and
+  freeing their own; short attribute strings need no allocation; polygons
+  whose rings touch are checked without building geo's geometry graph; and a
+  dissolve whose curves touch or overlap reuses the meeting points already
+  found. Archives stay byte-identical.
 - Deltas are format version 3 (`DELTA_VERSION`): a patch can rebuild a tile
   gzipped by libdeflate, as this build stores tiles. Version 1 and 2 deltas
   still apply; older builds refuse version 3 deltas.
@@ -25,6 +32,11 @@
   instead of 32. River members and transit stops wait for the end of the
   read stage packed. Archives are byte-identical. The command line raises
   its open file limit to 1024 where it is lower, for the merge.
+- Compiles take about 13% less CPU (Poland: 588 to 513 s). What a feature's
+  records share is buffered and sorted once instead of once per tile, and the
+  final merge hands whole tiles to the encoder threads instead of merging
+  every record on one. The sort's temporary files are 9% smaller. Archives are
+  byte-identical. A sort directory kept from an older build is not resumed.
 
 ### Fixed
 

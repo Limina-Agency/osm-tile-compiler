@@ -235,7 +235,7 @@ fn add_profile_names_inner(source: &Source, feature: &mut Feature, translations:
         // cheaper than asking for each of the schema's languages, and the
         // attributes are a map, so the order they are added in is moot.
         for (key, value) in source.tags.with_prefix("name:") {
-            if LANGUAGE_KEY_SET.contains(key) {
+            if let Some(&key) = LANGUAGE_KEY_SET.get(key) {
                 feature.attrs.insert(key.into(), json!(value));
             }
         }
@@ -434,7 +434,7 @@ impl State {
 
     fn supplement(&mut self, source: &Source) {
         let number = |key| parse_number(source.tag(key)).unwrap_or(0.0);
-        match source.source_layer.as_str() {
+        match &*source.source_layer {
             "ne_10m_admin_0_countries" => {
                 self.countries.push(Region {
                     geometry: source.geometry.clone(),
@@ -574,7 +574,7 @@ fn quantize_label_source(source: &Source) -> bool {
     )
 }
 
-fn point_feature(source: &Source, layer: &str, minzoom: u8) -> Option<Feature> {
+fn point_feature(source: &Source, layer: &'static str, minzoom: u8) -> Option<Feature> {
     if quantize_label_source(source) {
         let world = super::interior_point::osm_point_world(&source.geometry)?;
         Some(Feature::new_world_point(source, layer, world, minzoom, TOP))
@@ -584,7 +584,11 @@ fn point_feature(source: &Source, layer: &str, minzoom: u8) -> Option<Feature> {
     }
 }
 
-pub(super) fn centroid_label_feature(source: &Source, layer: &str, minzoom: u8) -> Option<Feature> {
+pub(super) fn centroid_label_feature(
+    source: &Source,
+    layer: &'static str,
+    minzoom: u8,
+) -> Option<Feature> {
     if quantize_label_source(source) {
         let world =
             super::interior_point::osm_point_then_centroid_if_convex_world(&source.geometry)?;
@@ -1889,7 +1893,7 @@ mod tests {
             id: 1,
             osm_id: 1,
             kind: SourceKind::Node,
-            source_layer: String::new(),
+            source_layer: "".into(),
             tags: tags
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))

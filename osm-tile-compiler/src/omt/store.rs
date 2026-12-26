@@ -1,14 +1,15 @@
 //! Bounded external tile-record sort and OpenMapTiles MVT archive publication.
 use super::merge_cache::{self, LayerEntry, MergeCache, OldTile, TileEntry};
 use super::nearby::{DIRECT_SCAN_PAIRS, Members};
-#[cfg(test)]
-use super::record_codec::encode_split;
 use super::record_codec::{
-    AttrParts, LAYER_NAMES, PAYLOAD_STREAMS, Parts, Payload, Reader, decode_split,
-    encode_split_head, encode_varint, layer_id, zigzag,
+    ATTR_KEYS, AttrParts, FieldKey, HeadParts, LAYER_NAMES, PAYLOAD_STREAMS, Payload, Reader,
+    attr_key_index, decode_split, encode_split_head, layer_id, put_part, put_varint, same_attrs,
+    zigzag,
 };
+#[cfg(test)]
+use super::record_codec::{Parts, encode_split};
 use super::render::Record;
-use super::spill::{RunReader, RunWriter};
+use super::spill::{RecordKey, RunBlock, RunReader, RunWriter};
 use crate::control::Control;
 use crate::{
     ArchiveCenter, CompileBounds, TileFormat,
@@ -17,6 +18,7 @@ use crate::{
     tile_geometry::{TileGeometry, TilePoint, TileRingGroup},
     tile_stats::{TILE_WARNING_BYTES, TileStats, TileStatsBuilder},
 };
+use compact_str::CompactString;
 use fast_mvt::{MvtLayerBuilder, MvtValueRef};
 use geo::algorithm::buffer::{BufferStyle, LineJoin};
 use geo::coordinate_position::CoordPos;
@@ -71,19 +73,60 @@ pub(super) type AttrKey = std::borrow::Cow<'static, str>;
 
 /// A record's attributes, sorted by name: a `BTreeMap`'s order and lookups
 /// over one vector, which a decoded record fills with a single allocation.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct AttrMap(Vec<(AttrKey, AttrValue)>);
+#[derive(Clone)]
+pub(super) struct AttrMap(Attrs);
+
+#[derive(Clone)]
+enum Attrs {
+    Own(Vec<(AttrKey, AttrValue)>),
+    /// Those of several records, copied by the first change to one of them.
+    Shared(Arc<Vec<(AttrKey, AttrValue)>>),
+}
 
 impl AttrMap {
     #[cfg(test)]
     pub(super) fn new() -> Self {
-        Self(Vec::new())
+        Self::default()
+    }
+    fn entries(&self) -> &[(AttrKey, AttrValue)] {
+        match &self.0 {
+            Attrs::Own(entries) => entries,
+            Attrs::Shared(entries) => entries,
+        }
+    }
+    fn entries_mut(&mut self) -> &mut Vec<(AttrKey, AttrValue)> {
+        if let Attrs::Shared(entries) = &mut self.0 {
+            self.0 = Attrs::Own(std::mem::take(Arc::make_mut(entries)));
+        }
+        match &mut self.0 {
+            Attrs::Own(entries) => entries,
+            Attrs::Shared(_) => unreachable!("made its own above"),
+        }
+    }
+    /// The same attributes for another record, without a copy.
+    pub(super) fn share(&mut self) -> Self {
+        if let Attrs::Own(entries) = &mut self.0 {
+            self.0 = Attrs::Shared(Arc::new(std::mem::take(entries)));
+        }
+        self.clone()
+    }
+    /// Another handle on the attributes, if they are shared.
+    fn shared(&self) -> Option<Self> {
+        matches!(self.0, Attrs::Shared(_)).then(|| self.clone())
+    }
+    /// Whether both are one map that `share` gave and neither has changed.
+    /// Maps for which this is false can be equal too.
+    fn is_shared_with(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Attrs::Shared(a), Attrs::Shared(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
     fn find(&self, key: &str) -> Result<usize, usize> {
-        self.0.binary_search_by(|(k, _)| (**k).cmp(key))
+        self.entries().binary_search_by(|(k, _)| (**k).cmp(key))
     }
     pub(super) fn get(&self, key: &str) -> Option<&AttrValue> {
-        self.find(key).ok().map(|i| &self.0[i].1)
+        self.find(key).ok().map(|i| &self.entries()[i].1)
     }
     pub(super) fn contains_key(&self, key: &str) -> bool {
         self.find(key).is_ok()
@@ -91,28 +134,46 @@ impl AttrMap {
     /// Sets `key` to `value` and returns the value it replaced.
     pub(super) fn insert(&mut self, key: AttrKey, value: AttrValue) -> Option<AttrValue> {
         match self.find(&key) {
-            Ok(i) => Some(std::mem::replace(&mut self.0[i].1, value)),
+            Ok(i) => Some(std::mem::replace(&mut self.entries_mut()[i].1, value)),
             Err(i) => {
-                self.0.insert(i, (key, value));
+                self.entries_mut().insert(i, (key, value));
                 None
             }
         }
     }
     pub(super) fn remove(&mut self, key: &str) -> Option<AttrValue> {
-        self.find(key).ok().map(|i| self.0.remove(i).1)
+        self.find(key).ok().map(|i| self.entries_mut().remove(i).1)
     }
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&AttrKey, &mut AttrValue) -> bool) {
-        self.0.retain_mut(|(k, v)| keep(k, v));
+        self.entries_mut().retain_mut(|(k, v)| keep(k, v));
     }
     pub(super) fn iter(&self) -> AttrIter<'_> {
-        self.0.iter().map(|(k, v)| (k, v))
+        self.entries().iter().map(|(k, v)| (k, v))
     }
     #[cfg(test)]
     pub(super) fn clear(&mut self) {
-        self.0.clear();
+        self.entries_mut().clear();
     }
     pub(super) fn len(&self) -> usize {
-        self.0.len()
+        self.entries().len()
+    }
+}
+
+impl Default for AttrMap {
+    fn default() -> Self {
+        Self(Attrs::Own(Vec::new()))
+    }
+}
+
+impl PartialEq for AttrMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries() == other.entries()
+    }
+}
+
+impl std::fmt::Debug for AttrMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
     }
 }
 
@@ -139,8 +200,8 @@ impl<'a> IntoIterator for &'a AttrMap {
 impl IntoIterator for AttrMap {
     type Item = (AttrKey, AttrValue);
     type IntoIter = std::vec::IntoIter<(AttrKey, AttrValue)>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+    fn into_iter(mut self) -> Self::IntoIter {
+        std::mem::take(self.entries_mut()).into_iter()
     }
 }
 
@@ -148,7 +209,7 @@ impl AttrMap {
     /// The map of `entries`, which are in strictly increasing key order.
     pub(super) fn from_sorted(entries: Vec<(AttrKey, AttrValue)>) -> Self {
         debug_assert!(entries.is_sorted_by(|a, b| a.0 < b.0));
-        Self(entries)
+        Self(Attrs::Own(entries))
     }
 }
 
@@ -168,7 +229,7 @@ impl FromIterator<(AttrKey, AttrValue)> for AttrMap {
             }
             entries = deduped;
         }
-        Self(entries)
+        Self(Attrs::Own(entries))
     }
 }
 
@@ -193,7 +254,8 @@ impl<'de> Deserialize<'de> for AttrMap {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) enum AttrValue {
-    String(String),
+    /// Most are a class or a number, short enough to need no allocation.
+    String(CompactString),
     Int(i64),
     UInt(u64),
     Double(f64),
@@ -296,14 +358,33 @@ pub(super) struct Seq {
 /// counts only when it precedes every explicit `rank` attribute.
 #[derive(Default)]
 pub(super) struct MetadataSummary {
+    /// The layers and attributes of the tables, by their places there, which
+    /// is nearly everything: `fold` moves them into the maps below. Empty
+    /// until the first one, then as long as `LAYER_NAMES`.
+    known: Vec<LayerSummary>,
     fields: BTreeMap<AttrKey, BTreeMap<AttrKey, FieldSummary>>,
     zooms: BTreeMap<AttrKey, (u8, u8)>,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
+struct LayerSummary {
+    zooms: Option<(u8, u8)>,
+    /// Empty until a record's fields are noted, then as long as `ATTR_KEYS`.
+    fields: Vec<FieldSummary>,
+}
+#[derive(Clone, Default)]
 struct FieldSummary {
     default_at: Option<Seq>,
     explicit: Option<&'static str>,
     explicit_at: Option<Seq>,
+}
+impl FieldSummary {
+    fn note(&mut self, kind: &'static str, seq: Seq) {
+        self.explicit = merge_kind(self.explicit, Some(kind));
+        self.explicit_at = earliest(self.explicit_at, Some(seq));
+    }
+    fn note_default(&mut self, seq: Seq) {
+        self.default_at = earliest(self.default_at, Some(seq));
+    }
 }
 fn earliest(a: Option<Seq>, b: Option<Seq>) -> Option<Seq> {
     a.into_iter().chain(b).min()
@@ -315,41 +396,94 @@ fn merge_kind(a: Option<&'static str>, b: Option<&'static str>) -> Option<&'stat
     }
 }
 impl MetadataSummary {
+    fn known_layer(&mut self, layer: &str) -> Option<&mut LayerSummary> {
+        let layer = layer_id(layer)?;
+        if self.known.is_empty() {
+            self.known.resize_with(LAYER_NAMES.len(), Default::default);
+        }
+        self.known.get_mut(usize::from(layer))
+    }
+
     /// Notes the record's layer at its zoom, as `observe` does, but not its
     /// fields: for a record whose fields an earlier sequence already showed.
     pub(super) fn observe_zoom(&mut self, record: &Record) {
-        if let Some((min, max)) = self.zooms.get_mut(&*record.layer) {
-            *min = (*min).min(record.zoom);
-            *max = (*max).max(record.zoom);
-        } else {
-            self.zooms
-                .insert(record.layer.clone(), (record.zoom, record.zoom));
+        let zooms = match self.known_layer(&record.layer) {
+            Some(layer) => layer.zooms.get_or_insert((record.zoom, record.zoom)),
+            None => self
+                .zooms
+                .entry(record.layer.clone())
+                .or_insert((record.zoom, record.zoom)),
+        };
+        *zooms = (zooms.0.min(record.zoom), zooms.1.max(record.zoom));
+    }
+
+    /// Notes the record's layer, zoom and fields. `attrs` holds its
+    /// attributes encoded, whose key stream says all this needs.
+    pub(super) fn observe(&mut self, record: &Record, seq: Seq, attrs: &AttrParts) {
+        self.observe_zoom(record);
+        let rank = record.rank.then_some("rank");
+        if let Some(LayerSummary { fields, .. }) = self.known_layer(&record.layer) {
+            if fields.is_empty() {
+                fields.resize_with(ATTR_KEYS.len(), Default::default);
+            }
+            let mut others = false;
+            for (key, kind) in attrs.fields() {
+                match key {
+                    FieldKey::Known(index) => fields[index].note(kind, seq),
+                    FieldKey::Named(_) => others = true,
+                }
+            }
+            if let Some(index) = rank.and_then(attr_key_index) {
+                fields[index].note_default(seq);
+            }
+            if !others {
+                return;
+            }
+        }
+        // A layer or attributes outside the tables, which only a schema of
+        // the user's own has.
+        let known_layer = layer_id(&record.layer).is_some();
+        let fields = self.fields.entry(record.layer.clone()).or_default();
+        for (key, kind) in attrs.fields() {
+            let key = match key {
+                FieldKey::Known(_) if known_layer => continue,
+                FieldKey::Known(index) => AttrKey::Borrowed(ATTR_KEYS[index]),
+                FieldKey::Named(name) => AttrKey::Owned(name.to_owned()),
+            };
+            if !key.starts_with('_') {
+                fields.entry(key).or_default().note(kind, seq);
+            }
+        }
+        if let Some(rank) = rank
+            && !known_layer
+        {
+            fields.entry(rank.into()).or_default().note_default(seq);
         }
     }
 
-    pub(super) fn observe(&mut self, record: &Record, seq: Seq) {
-        self.observe_zoom(record);
-        let fields = self.fields.entry(record.layer.clone()).or_default();
-        for (key, value) in &record.attrs {
-            if key.starts_with('_') {
+    /// Moves what `known` holds into the maps.
+    fn fold(&mut self) {
+        for (layer, summary) in std::mem::take(&mut self.known).into_iter().enumerate() {
+            let layer = LAYER_NAMES[layer];
+            if let Some(zooms) = summary.zooms {
+                self.zooms.insert(layer.into(), zooms);
+            }
+            if summary.fields.is_empty() {
                 continue;
             }
-            let kind = match value {
-                AttrValue::String(_) => "String",
-                AttrValue::Bool(_) => "Boolean",
-                _ => "Number",
-            };
-            let field = fields.entry(key.clone()).or_default();
-            field.explicit = merge_kind(field.explicit, Some(kind));
-            field.explicit_at = earliest(field.explicit_at, Some(seq));
-        }
-        if record.rank {
-            let field = fields.entry("rank".into()).or_default();
-            field.default_at = earliest(field.default_at, Some(seq));
+            let fields = self.fields.entry(layer.into()).or_default();
+            for (key, field) in ATTR_KEYS.into_iter().zip(summary.fields) {
+                let noted = field.explicit_at.is_some() || field.default_at.is_some();
+                if noted && !key.starts_with('_') {
+                    fields.insert(key.into(), field);
+                }
+            }
         }
     }
 
-    pub(super) fn merge(&mut self, other: MetadataSummary) {
+    pub(super) fn merge(&mut self, mut other: MetadataSummary) {
+        self.fold();
+        other.fold();
         for (layer, (min, max)) in other.zooms {
             self.zooms
                 .entry(layer)
@@ -370,7 +504,8 @@ impl MetadataSummary {
         }
     }
 
-    pub(super) fn apply(self, store: &mut Store) {
+    pub(super) fn apply(mut self, store: &mut Store) {
+        self.fold();
         for (layer, (min, max)) in self.zooms {
             store
                 .zooms
@@ -432,7 +567,8 @@ fn layer_order(a: &str, b: &str) -> Ordering {
 // (see `spill`).
 pub(super) const LAYER_VERBATIM: u8 = 0xFF;
 pub(super) const MAX_LAYER_BYTES: usize = 128;
-const MAX_HEADER_BYTES: usize = 255;
+/// At least what a record's frames take besides its parts and layer name.
+const MAX_FRAME_OVERHEAD: usize = 128;
 
 /// A layer name. The 16 OMT layers are table indices that sort like their
 /// names, so comparing two of them is a byte comparison; any other name is
@@ -456,6 +592,13 @@ impl Layer {
         match self {
             Self::Known(id) => AttrKey::Borrowed(LAYER_NAMES[usize::from(id)]),
             Self::Other(name) => AttrKey::Owned(name.into_string()),
+        }
+    }
+    /// The layer's table index, or `LAYER_VERBATIM`.
+    fn index(&self) -> u8 {
+        match self {
+            Self::Known(id) => *id,
+            Self::Other(_) => LAYER_VERBATIM,
         }
     }
 }
@@ -492,8 +635,9 @@ impl SortKey {
         }
     }
 }
-/// A record as the merge passes it on: its sort key, and its payload still
-/// split (`Payload`), decoded only when its tile is encoded.
+/// A record on its own, as an intermediate merge passes it on: its sort key,
+/// and its payload still split (`Payload`). The final merge passes on whole
+/// blocks (`Slice`).
 pub(super) struct EncodedRecord {
     pub key: SortKey,
     pub payload: Payload,
@@ -510,6 +654,7 @@ impl EncodedRecord {
             payload: Payload::of_parts(parts.each_ref().map(Vec::as_slice)),
         })
     }
+    #[cfg(test)]
     pub(super) fn decode(self) -> Result<Record, String> {
         decode_split(
             self.payload.parts(),
@@ -517,11 +662,35 @@ impl EncodedRecord {
             self.key.layer.into_name(),
             self.key.sort_key,
             self.key.id,
+            None,
         )
     }
-    pub(super) fn frame_bytes(&self) -> usize {
-        frame_bytes(&self.key, &self.payload.lens())
+}
+/// What a layer's records are decoded from: a payload's parts, and the
+/// record's sort key and id.
+type EncodedParts<'a> = ([&'a [u8]; PAYLOAD_STREAMS], i64, u64);
+
+/// Decodes a layer's records. Those with the attributes of the one before
+/// them share its map: most buildings of a tile have the same few.
+fn decode_layer<'a>(
+    tile_id: u64,
+    layer: &Layer,
+    encoded: impl ExactSizeIterator<Item = EncodedParts<'a>>,
+) -> Result<Vec<Record>, String> {
+    let mut records = Vec::<Record>::with_capacity(encoded.len());
+    let mut previous = None;
+    for (parts, sort_key, id) in encoded {
+        let attrs = match (&previous, records.last_mut()) {
+            (Some(previous), Some(last)) if same_attrs(previous, &parts) => {
+                Some(last.attrs.share())
+            }
+            _ => None,
+        };
+        let layer = layer.clone().into_name();
+        records.push(decode_split(parts, tile_id, layer, sort_key, id, attrs)?);
+        previous = Some(parts);
     }
+    Ok(records)
 }
 /// Refuses a record whose layer name is too long for a frame.
 #[cfg(test)]
@@ -532,129 +701,23 @@ fn check_layer(record: &Record) -> Result<(), String> {
     Ok(())
 }
 /// Refuses a payload, given as its parts, over the record limit.
+#[cfg(test)]
 fn check_parts(parts: &[&[u8]; PAYLOAD_STREAMS]) -> Result<(), String> {
     if parts.iter().map(|part| part.len()).sum::<usize>() > MAX_RECORD_BYTES {
         return Err("OMT record exceeds bounded record limit".into());
     }
     Ok(())
 }
-/// The size of a record as a frame: a magic byte, the header length, the
-/// header, then the payload's parts, whose lengths are `parts`.
-pub(super) fn frame_bytes(key: &SortKey, parts: &[usize; PAYLOAD_STREAMS]) -> usize {
-    // The lengths of the fields `Header::of` writes, without writing them.
-    let varint = |value: u64| (64 - (value | 1).leading_zeros() as usize).div_ceil(7);
-    let layer = match &key.layer {
-        Layer::Known(_) => 1,
-        Layer::Other(name) => 1 + varint(name.len() as u64) + name.len(),
-    };
-    2 + parts
-        .iter()
-        .map(|&part| varint(part as u64) + part)
-        .sum::<usize>()
-        + varint(key.tile_id)
-        + layer
-        + varint(zigzag(key.sort_key))
-        + varint(key.id)
-        + varint(key.seq.source)
-        + varint(u64::from(key.seq.feature))
-        + varint(u64::from(key.seq.record))
-}
-#[test]
-fn frame_bytes_is_the_header_and_payload_length() {
-    let mut state = 0x2545_f491_4f6c_dd1d_u64;
-    let mut random = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        // Every magnitude, so that every varint length occurs.
-        state >> (state % 64)
-    };
-    for case in 0..20_000 {
-        let layer = match case % 3 {
-            0 => Layer::Known((random() % 16) as u8),
-            _ => Layer::Other(
-                "x".repeat((random() % (MAX_LAYER_BYTES as u64 + 1)) as usize)
-                    .into(),
-            ),
-        };
-        let key = SortKey {
-            tile_id: random(),
-            layer,
-            sort_key: random() as i64,
-            id: random(),
-            seq: Seq {
-                source: random(),
-                feature: random() as u32,
-                record: random() as u32,
-            },
-        };
-        let parts: [usize; PAYLOAD_STREAMS] = std::array::from_fn(|_| {
-            (random() % (MAX_RECORD_BYTES as u64 / PAYLOAD_STREAMS as u64 + 1)) as usize
-        });
-        assert_eq!(
-            frame_bytes(&key, &parts),
-            2 + Header::of(&key, &parts).len + parts.iter().sum::<usize>()
-        );
-    }
-}
-impl Header {
-    fn of(key: &SortKey, parts: &[usize; PAYLOAD_STREAMS]) -> Self {
-        let mut header = Header::default();
-        for &part in parts {
-            header.varint(part as u64);
-        }
-        header.varint(key.tile_id);
-        match &key.layer {
-            Layer::Known(id) => header.bytes(&[*id]),
-            Layer::Other(name) => {
-                header.bytes(&[LAYER_VERBATIM]);
-                header.varint(name.len() as u64);
-                header.bytes(name.as_bytes());
-            }
-        }
-        header.zigzag(key.sort_key);
-        header.varint(key.id);
-        header.varint(key.seq.source);
-        header.varint(u64::from(key.seq.feature));
-        header.varint(u64::from(key.seq.record));
-        header
-    }
-}
-struct Header {
-    bytes: [u8; MAX_HEADER_BYTES],
-    len: usize,
-}
-impl Default for Header {
-    fn default() -> Self {
-        Self {
-            bytes: [0; MAX_HEADER_BYTES],
-            len: 0,
-        }
-    }
-}
-impl Header {
-    // The longest header (layers are capped at MAX_LAYER_BYTES) fits.
-    fn bytes(&mut self, bytes: &[u8]) {
-        self.bytes[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-        self.len += bytes.len();
-    }
-    fn varint(&mut self, value: u64) {
-        let mut bytes = [0; 10];
-        let len = encode_varint(value, &mut bytes);
-        self.bytes(&bytes[..len]);
-    }
-    fn zigzag(&mut self, value: i64) {
-        self.varint(zigzag(value));
-    }
-}
 /// One worker's in-memory run buffer. Full buffers are sorted and spilled to
 /// run files by the owning thread; unfinished runs are deleted on drop.
 ///
-/// Records are kept as frames (the header length, the header, then the
-/// payload's parts), one after another in `frames`, with a 12-byte sort entry
-/// each: a record costs its frame and its entry. Records are encoded straight
-/// into their parts (`record_codec::encode_split_head`), which a spill copies
-/// into the run's streams as they are.
+/// Records are kept as frames, one after another in `frames`, with a 12-byte
+/// sort entry each. A feature's records have most of what they hold in
+/// common, so that is kept once, in a shared frame before the first of them,
+/// which the others point back to: a record costs its geometry, a few bytes
+/// more and its entry. Its coordinates are encoded straight into the buffer
+/// (`record_codec::encode_split_head`), and a spill copies its parts into the
+/// run's streams as they are.
 pub(super) struct Sorter {
     directory: PathBuf,
     worker: usize,
@@ -666,6 +729,8 @@ pub(super) struct Sorter {
     /// The most entries this buffer holds before it spills, once its budget
     /// has grown: what is reserved for them, so that they never move.
     max_entries: usize,
+    /// The shared frame written last, for the records that follow.
+    shared: Option<Shared>,
     /// Whether the buffered records arrived in sequence order, as a worker's
     /// usually do: then equal keys apart from the sequence sort by their
     /// place in `frames`, without reading the sequences back.
@@ -674,15 +739,27 @@ pub(super) struct Sorter {
     /// sort then reads from its frame.
     verbatim: bool,
     last_seq: Option<Seq>,
-    /// The parts of the record being added, but for its attributes.
-    scratch: Parts,
-    /// The layer of the record added last.
-    last_layer: Option<Layer>,
+    /// The parts of the record being added, but for its coordinates and
+    /// attributes.
+    scratch: HeadParts,
     runs: Vec<PathBuf>,
     /// Frame bytes and records this sorter has spilled.
     spilled_frames: u64,
     spilled_records: u64,
     spilled: Arc<AtomicU64>,
+}
+
+/// What a shared frame holds, and where it is.
+struct Shared {
+    offset: usize,
+    /// The layer's table index, or `LAYER_VERBATIM`.
+    layer: u8,
+    sort_key: i64,
+    id: u64,
+    source: u64,
+    feature: u32,
+    /// The attributes' `AttrParts::version`.
+    attrs: u64,
 }
 
 // The largest frame buffer a worker grows to. Frame offsets are 32-bit, and
@@ -843,7 +920,7 @@ struct SortEntry {
     offset: u32,
 }
 
-/// A buffered frame, read back.
+/// A buffered record, read back from its frame and the shared one.
 struct Frame<'a> {
     layer: Option<&'a str>,
     sort_key: i64,
@@ -852,59 +929,113 @@ struct Frame<'a> {
     parts: [&'a [u8]; PAYLOAD_STREAMS],
 }
 
-impl Frame<'_> {
-    /// Reads the frame at the start of `frames`, which `Sorter::add` wrote.
-    fn at(frames: &[u8]) -> Frame<'_> {
-        let parse = || -> Result<Frame<'_>, String> {
+/// A shared frame, read back. It is the layer's table index (or
+/// `LAYER_VERBATIM` and the name), the sort key, the feature ID, the source
+/// less the one its ID stands for (`ingest::ordinal_of_feature_id`), the
+/// feature's sequence, then the lengths of the attribute keys and values and
+/// these.
+struct SharedFrame<'a> {
+    layer: Option<&'a str>,
+    sort_key: i64,
+    id: u64,
+    rest: Reader<'a>,
+}
+
+const FRAME_ERROR: &str = "Sorter frames are written by Sorter::add";
+
+impl<'a> SharedFrame<'a> {
+    fn at(frames: &'a [u8]) -> Self {
+        let parse = || -> Result<Self, String> {
             let mut reader = Reader::new(frames);
-            let header = reader.u8()?;
-            let mut header = Reader::new(reader.take(usize::from(header))?);
-            let mut lens = [0usize; PAYLOAD_STREAMS];
-            for len in &mut lens {
-                *len = usize::try_from(header.varint()?).map_err(|e| e.to_string())?;
-            }
-            header.varint()?;
-            let layer = match header.u8()? {
-                LAYER_VERBATIM => Some(header.str()?),
+            let layer = match reader.u8()? {
+                LAYER_VERBATIM => Some(reader.str()?),
                 _ => None,
             };
-            let sort_key = header.zigzag()?;
-            let id = header.varint()?;
-            let seq = Seq {
-                source: header.varint()?,
-                feature: u32::try_from(header.varint()?).map_err(|e| e.to_string())?,
-                record: u32::try_from(header.varint()?).map_err(|e| e.to_string())?,
-            };
-            let mut parts: [&[u8]; PAYLOAD_STREAMS] = [&[]; PAYLOAD_STREAMS];
-            for (part, len) in parts.iter_mut().zip(lens) {
-                *part = reader.take(len)?;
-            }
-            Ok(Frame {
+            Ok(Self {
                 layer,
-                sort_key,
-                id,
-                seq,
-                parts,
+                sort_key: reader.zigzag()?,
+                id: reader.varint()?,
+                rest: reader,
             })
         };
-        parse().expect("Sorter frames are written by Sorter::add")
+        parse().expect(FRAME_ERROR)
     }
+}
+
+impl<'a> Frame<'a> {
+    /// The shared frame of the record whose frame starts at `offset`.
+    fn shared(frames: &'a [u8], offset: usize) -> SharedFrame<'a> {
+        let back = Reader::new(&frames[offset..]).varint().expect(FRAME_ERROR);
+        SharedFrame::at(&frames[offset - back as usize..])
+    }
+
+    /// Reads the frame at `offset`, which `Sorter::add` wrote: how far back
+    /// its shared frame starts, the record's sequence and the lengths of the
+    /// parts before it, which are the coordinates, the counts and the meta.
+    fn at(frames: &'a [u8], offset: usize) -> Self {
+        let parse = || -> Result<Self, String> {
+            let mut reader = Reader::new(&frames[offset..]);
+            let mut length = || {
+                let value = reader.varint()?;
+                usize::try_from(value).map_err(|e| e.to_string())
+            };
+            let back = length()?;
+            let record = length()?;
+            let (coords, counts, meta) = (length()?, length()?, length()?);
+            let shared = SharedFrame::at(&frames[offset - back..]);
+            let mut rest = shared.rest;
+            let expected = super::ingest::ordinal_of_feature_id(shared.id).unwrap_or(0);
+            let source = expected.wrapping_add(rest.zigzag()? as u64);
+            let feature = u32::try_from(rest.varint()?).map_err(|e| e.to_string())?;
+            let (keys, values) = (rest.varint()?, rest.varint()?);
+            let mut part = |len: u64| rest.take(usize::try_from(len).map_err(|e| e.to_string())?);
+            let (keys, values) = (part(keys)?, part(values)?);
+            let (parts, meta) = frames[..offset].split_at(offset - meta);
+            let (parts, counts) = parts.split_at(parts.len() - counts);
+            let coords = &parts[parts.len() - coords..];
+            Ok(Self {
+                layer: shared.layer,
+                sort_key: shared.sort_key,
+                id: shared.id,
+                seq: Seq {
+                    source,
+                    feature,
+                    record: u32::try_from(record).map_err(|e| e.to_string())?,
+                },
+                parts: [meta, counts, coords, keys, values],
+            })
+        };
+        parse().expect(FRAME_ERROR)
+    }
+}
+
+/// Asks for the cache line of `frames` at `offset`, which a spill reads soon:
+/// it reads the buffer in sorted order, so nearly every record is somewhere
+/// else in memory, and a large buffer is far larger than the caches.
+#[inline(always)]
+fn prefetch(frames: &[u8], offset: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if offset < frames.len() {
+        // SAFETY: a prefetch only hints the cache; the pointer is in bounds.
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            _mm_prefetch::<_MM_HINT_T0>(frames.as_ptr().add(offset).cast::<i8>());
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (frames, offset);
 }
 
 impl SortEntry {
     /// The highest tile ID an entry holds, far above zoom 16's last.
     const MAX_TILE_ID: u64 = u64::MAX >> 8;
 
-    fn new(key: &SortKey, offset: u32) -> Result<Self, String> {
-        if key.tile_id > Self::MAX_TILE_ID {
-            return Err(format!("OMT sort tile ID {} is out of range", key.tile_id));
+    fn new(tile_id: u64, layer: u8, offset: u32) -> Result<Self, String> {
+        if tile_id > Self::MAX_TILE_ID {
+            return Err(format!("OMT sort tile ID {tile_id} is out of range"));
         }
-        let layer = match key.layer {
-            Layer::Known(id) => id,
-            Layer::Other(_) => LAYER_VERBATIM,
-        };
         Ok(Self {
-            tile_layer: key.tile_id << 8 | u64::from(layer),
+            tile_layer: tile_id << 8 | u64::from(layer),
             offset,
         })
     }
@@ -914,12 +1045,11 @@ impl SortEntry {
     fn layer(self) -> u8 {
         self.tile_layer as u8
     }
-    fn frame(self, frames: &[u8]) -> Frame<'_> {
-        Frame::at(&frames[self.offset as usize..])
-    }
     fn layer_name(self, frames: &[u8]) -> &str {
         match self.layer() {
-            LAYER_VERBATIM => self.frame(frames).layer.unwrap_or_default(),
+            LAYER_VERBATIM => Frame::shared(frames, self.offset as usize)
+                .layer
+                .unwrap_or_default(),
             id => LAYER_NAMES[usize::from(id)],
         }
     }
@@ -959,46 +1089,72 @@ impl Sorter {
             super::record_codec::encode_split_attrs(&record.attrs, &mut own);
             debug_assert!(own.keys == attrs.keys && own.values == attrs.values);
         }
-        // A feature's records share their layer, so the last one's is
-        // usually this one's.
-        let layer = match self.last_layer.take() {
-            Some(layer) if layer.name() == &*record.layer => layer,
-            _ => Layer::new(&record.layer),
+        let attr_bytes = attrs.keys.len() + attrs.values.len();
+        self.make_room(
+            super::record_codec::head_bytes_bound(record)
+                + attr_bytes
+                + record.layer.len()
+                + MAX_FRAME_OVERHEAD,
+        )?;
+        let layer = match &self.shared {
+            Some(shared)
+                if shared.source == seq.source
+                    && shared.feature == seq.feature
+                    && shared.attrs == attrs.version()
+                    && shared.sort_key == record.sort_key
+                    && shared.id == record.id =>
+            {
+                // A feature has one layer.
+                debug_assert!(
+                    layer_id(&record.layer).is_none_or(|layer| layer == shared.layer),
+                    "a feature with records of two layers"
+                );
+                shared.layer
+            }
+            _ => {
+                let layer = Layer::new(&record.layer);
+                let (sort_key, id) = (record.sort_key, record.id);
+                self.push_shared(&layer, sort_key, id, seq, &attrs.keys, &attrs.values)?;
+                let layer = layer.index();
+                self.shared = self.shared.take().map(|shared| Shared {
+                    attrs: attrs.version(),
+                    ..shared
+                });
+                layer
+            }
         };
-        if let Layer::Other(name) = &layer
-            && name.len() > MAX_LAYER_BYTES
-        {
-            return Err("OMT sort layer exceeds frame limit".into());
-        }
-        let key = SortKey {
-            tile_id: record.tile_id,
-            layer,
-            sort_key: record.sort_key,
-            id: record.id,
-            seq,
-        };
+        let start = self.frames.len();
         let mut scratch = std::mem::take(&mut self.scratch);
-        for part in &mut scratch {
-            part.clear();
-        }
-        encode_split_head(record, &mut scratch);
-        // The head leaves the attribute streams to `attrs`.
-        let [meta, counts, coords, ..] = &scratch;
-        let parts = [&meta[..], counts, coords, &attrs.keys, &attrs.values];
-        let added = check_parts(&parts).and_then(|()| self.push(&key, parts));
+        encode_split_head(record, &mut scratch, &mut self.frames);
+        let coords = self.frames.len() - start;
+        let bytes = coords + scratch.meta.len() + scratch.counts.len() + attr_bytes;
+        let added = if bytes > MAX_RECORD_BYTES {
+            self.frames.truncate(start);
+            Err("OMT record exceeds bounded record limit".into())
+        } else {
+            self.push_frame(
+                record.tile_id,
+                layer,
+                seq,
+                coords,
+                &scratch.counts,
+                &scratch.meta,
+            )
+        };
         self.scratch = scratch;
-        self.last_layer = Some(key.layer);
         added
     }
     #[cfg(test)]
     pub(super) fn add(&mut self, record: EncodedRecord) -> Result<(), String> {
-        self.push(&record.key, record.payload.parts())
+        let (key, [meta, counts, coords, keys, values]) = (&record.key, record.payload.parts());
+        self.make_room(record.payload.len() + MAX_LAYER_BYTES + MAX_FRAME_OVERHEAD)?;
+        self.push_shared(&key.layer, key.sort_key, key.id, key.seq, keys, values)?;
+        self.frames.extend_from_slice(coords);
+        let layer = key.layer.index();
+        self.push_frame(key.tile_id, layer, key.seq, coords.len(), counts, meta)
     }
-    /// Buffers the record of `key` whose payload `parts` hold.
-    fn push(&mut self, key: &SortKey, parts: [&[u8]; PAYLOAD_STREAMS]) -> Result<(), String> {
-        let lens = parts.map(<[u8]>::len);
-        let header = Header::of(key, &lens);
-        let bytes = 2 + header.len + lens.iter().sum::<usize>();
+    /// Spills the buffer when it might not hold a record of `bytes` more.
+    fn make_room(&mut self, bytes: usize) -> Result<(), String> {
         let full = self.frames.len().saturating_add(bytes) > self.budget
             || self.entries.len() >= self.max_entries;
         if full && !self.entries.is_empty() {
@@ -1010,17 +1166,73 @@ impl Sorter {
             // `spill` reserves budgets grown past this.
             self.frames.reserve(self.budget.min(MAX_RECORD_BYTES));
         }
-        let offset = u32::try_from(self.frames.len())
-            .map_err(|_| "OMT sort buffer exceeds 4 GiB".to_string())?;
-        let entry = SortEntry::new(key, offset)?;
-        self.frames.push(header.len as u8);
-        self.frames.extend_from_slice(&header.bytes[..header.len]);
-        for part in parts {
-            self.frames.extend_from_slice(part);
+        Ok(())
+    }
+    /// Writes the shared frame (`SharedFrame`) of the records that follow.
+    fn push_shared(
+        &mut self,
+        layer: &Layer,
+        sort_key: i64,
+        id: u64,
+        seq: Seq,
+        keys: &[u8],
+        values: &[u8],
+    ) -> Result<(), String> {
+        self.shared = Some(Shared {
+            offset: self.frames.len(),
+            layer: layer.index(),
+            sort_key,
+            id,
+            source: seq.source,
+            feature: seq.feature,
+            attrs: 0,
+        });
+        let out = &mut self.frames;
+        out.push(layer.index());
+        if let Layer::Other(name) = layer {
+            if name.len() > MAX_LAYER_BYTES {
+                return Err("OMT sort layer exceeds frame limit".into());
+            }
+            put_varint(out, name.len() as u64);
+            out.extend_from_slice(name.as_bytes());
+            self.verbatim = true;
         }
-        self.verbatim |= matches!(key.layer, Layer::Other(_));
-        self.in_order &= self.last_seq.is_none_or(|last| last < key.seq);
-        self.last_seq = Some(key.seq);
+        put_varint(out, zigzag(sort_key));
+        put_varint(out, id);
+        let expected = super::ingest::ordinal_of_feature_id(id).unwrap_or(0);
+        put_varint(out, zigzag(seq.source.wrapping_sub(expected) as i64));
+        put_varint(out, u64::from(seq.feature));
+        put_varint(out, keys.len() as u64);
+        put_varint(out, values.len() as u64);
+        put_part(out, keys);
+        put_part(out, values);
+        Ok(())
+    }
+    /// Finishes the frame of the record whose `coords` bytes of coordinates
+    /// were written last, after its shared frame (`Frame::at`).
+    fn push_frame(
+        &mut self,
+        tile_id: u64,
+        layer: u8,
+        seq: Seq,
+        coords: usize,
+        counts: &[u8],
+        meta: &[u8],
+    ) -> Result<(), String> {
+        let shared = self.shared.as_ref().expect("written before the record");
+        let out = &mut self.frames;
+        put_part(out, counts);
+        put_part(out, meta);
+        let offset =
+            u32::try_from(out.len()).map_err(|_| "OMT sort buffer exceeds 4 GiB".to_string())?;
+        let entry = SortEntry::new(tile_id, layer, offset)?;
+        put_varint(out, (out.len() - shared.offset) as u64);
+        put_varint(out, u64::from(seq.record));
+        put_varint(out, coords as u64);
+        put_varint(out, counts.len() as u64);
+        put_varint(out, meta.len() as u64);
+        self.in_order &= self.last_seq.is_none_or(|last| last < seq);
+        self.last_seq = Some(seq);
         self.entries.push(entry);
         Ok(())
     }
@@ -1054,30 +1266,57 @@ impl Sorter {
         // Then each layer of a tile by the rest of the key. Keys are unique
         // (they end in the insertion sequence), and records buffered in
         // sequence order have their sequences in the order of their frames.
+        // The frames are fetched ahead, then the shared frames they name.
+        const AHEAD: usize = 24;
+        let entries = &self.entries[..];
+        let fetch = |index: usize| {
+            if let Some(entry) = entries.get(index + AHEAD) {
+                // The record's parts come before its frame.
+                let offset = entry.offset as usize;
+                prefetch(frames, offset);
+                prefetch(frames, offset.saturating_sub(64));
+            }
+            if let Some(entry) = entries.get(index + AHEAD / 2) {
+                let offset = entry.offset as usize;
+                let back = Reader::new(&frames[offset..]).varint().unwrap_or(0);
+                prefetch(frames, offset - back as usize);
+            }
+        };
         let mut layer = Vec::new();
-        for entries in self.entries.chunk_by(|a, b| a.same_layer(*b, frames)) {
+        let mut start = 0;
+        while let Some(&first) = entries.get(start) {
             layer.clear();
-            layer.extend(entries.iter().map(|&entry| {
-                let frame = entry.frame(frames);
-                (frame.sort_key, frame.id, entry.offset)
-            }));
+            let mut end = start;
+            while let Some(entry) = entries.get(end)
+                && first.same_layer(*entry, frames)
+            {
+                fetch(end);
+                let shared = Frame::shared(frames, entry.offset as usize);
+                layer.push((shared.sort_key, shared.id, entry.offset));
+                end += 1;
+            }
+            start = end;
             if in_order {
                 layer.sort_unstable();
             } else {
-                let seq = |offset: u32| Frame::at(&frames[offset as usize..]).seq;
+                let seq = |offset: u32| Frame::at(frames, offset as usize).seq;
                 layer.sort_unstable_by(|a, b| {
                     (a.0, a.1)
                         .cmp(&(b.0, b.1))
                         .then_with(|| seq(a.2).cmp(&seq(b.2)))
                 });
             }
-            for &(_, _, offset) in &layer {
-                let entry = SortEntry {
-                    offset,
-                    ..entries[0]
-                };
-                let frame = entry.frame(frames);
-                writer.write_split(&entry.key(&frame), frame.parts)?;
+            for (index, &(_, _, offset)) in layer.iter().enumerate() {
+                // A layer of many records has pushed its first ones out of
+                // the caches again.
+                if layer.len() > 1024
+                    && let Some(&(_, _, offset)) = layer.get(index + AHEAD)
+                {
+                    prefetch(frames, offset as usize);
+                    prefetch(frames, (offset as usize).saturating_sub(64));
+                }
+                let frame = Frame::at(frames, offset as usize);
+                writer.write_split(&first.key(&frame), frame.parts)?;
             }
         }
         let spilled = writer.finish()?;
@@ -1094,6 +1333,7 @@ impl Sorter {
         }
         self.entries.clear();
         self.frames.clear();
+        self.shared = None;
         self.in_order = true;
         self.verbatim = false;
         self.last_seq = None;
@@ -1346,8 +1586,8 @@ impl Store {
             in_order: true,
             verbatim: false,
             last_seq: None,
-            scratch: Parts::default(),
-            last_layer: None,
+            shared: None,
+            scratch: HeadParts::default(),
             runs: vec![],
             spilled_frames: 0,
             spilled_records: 0,
@@ -1508,7 +1748,7 @@ impl Store {
                 )
             },
             |(timings, inclusive, old_file, scratch), job: TileJob| {
-                let id = job.id;
+                let id = job.tile.id;
                 let reuse = old_archive.as_deref().map(|path| (path, old_file));
                 crate::stage_profile::time(crate::stage_profile::Counter::EncodeTile, || {
                     inclusive.measure(|| {
@@ -1552,49 +1792,16 @@ impl Store {
                 Ok(())
             },
             |stream| {
-                let mut tile_id = None;
-                let mut tile = vec![];
-                let mut tile_bytes = 0usize;
                 // A checkpointed compile keeps its runs whole for resuming.
                 let release = self.checkpoints.is_none();
-                merge_prefetched(&self.runs, threads, release, control, |encoded| {
-                    if tile_id.is_some_and(|id| id != encoded.key.tile_id) {
-                        let id = tile_id.unwrap();
-                        let weight = job_weight(&tile, tile_bytes);
-                        let job = TileJob {
-                            id,
-                            records: std::mem::take(&mut tile),
-                            old: match reuse.as_deref_mut() {
-                                Some(reuse) => reuse.take(id)?,
-                                None => None,
-                            },
-                        };
-                        stream.send(job, weight)?;
-                        tile_bytes = 0;
-                    }
-                    tile_id = Some(encoded.key.tile_id);
-                    tile_bytes = tile_bytes.saturating_add(encoded.payload.len());
-                    if tile_bytes > MAX_TILE_BYTES {
-                        return Err("OMT tile exceeds bounded 256MiB record budget".into());
-                    }
-                    tile.push(encoded);
-                    Ok(())
-                })?;
-                if let Some(id) = tile_id {
-                    let old = match reuse {
-                        Some(reuse) => reuse.take(id)?,
+                merge_prefetched(&self.runs, threads, release, control, |tile| {
+                    let old = match reuse.as_deref_mut() {
+                        Some(reuse) => reuse.take(tile.id)?,
                         None => None,
                     };
-                    let weight = job_weight(&tile, tile_bytes);
-                    stream.send(
-                        TileJob {
-                            id,
-                            records: tile,
-                            old,
-                        },
-                        weight,
-                    )?;
-                }
+                    let weight = tile.weight;
+                    stream.send(TileJob { tile, old }, weight)
+                })?;
                 Ok(())
             },
         );
@@ -1738,13 +1945,6 @@ fn merge_groups(
         .map_or(Ok(()), |(_, error)| Err(error))
 }
 
-/// What a tile job of `records`, whose payloads take `payload_bytes`, holds
-/// in memory while it waits, as the encode stream's byte budget counts it:
-/// at z14 a record's own fields can take more than its payload.
-fn job_weight(records: &[EncodedRecord], payload_bytes: usize) -> usize {
-    payload_bytes.saturating_add(size_of_val(records))
-}
-
 // Tiles in flight (dispatched but not yet written) are capped at this many per
 // encoder thread, so a slow tile blocks writing but not dispatch of later ones.
 const TILE_WINDOW_PER_THREAD: usize = 8;
@@ -1789,27 +1989,113 @@ impl Limits {
     }
 }
 
-// The byte budget counts input bytes as `job_weight` does. A single
+// The byte budget counts input bytes as `TileRecords::weight` does. A single
 // oversized tile still runs, alone: the merge loop holds at most one more tile
 // while it assembles the next job.
 struct TileJob {
-    id: u64,
-    records: Vec<EncodedRecord>,
+    tile: TileRecords,
     /// The tile in the archive being reused, if any.
     old: Option<OldTile>,
 }
-impl TileJob {
-    #[cfg(test)]
-    fn decode(self) -> Result<Vec<Record>, String> {
-        self.records
-            .into_iter()
-            .map(|encoded| {
-                if encoded.key.tile_id != self.id {
+
+/// A tile's records as the merge gathers them: from each run that has any, a
+/// piece of a block or of several. The pieces are in order each, not yet
+/// merged: whoever encodes the tile does that (`TileRecords::layers`), so
+/// that the merge handles blocks, not records.
+struct TileRecords {
+    id: u64,
+    slices: Vec<Slice>,
+    /// The bytes of the payloads together.
+    payload_bytes: usize,
+    /// What the tile holds in memory while it waits, as the encode stream's
+    /// byte budget counts it: at z14 a record's key and place in its block
+    /// can take more than its payload.
+    weight: usize,
+}
+
+/// The records of one tile in a block: some of the block's groups.
+struct Slice {
+    block: Arc<RunBlock>,
+    groups: std::ops::Range<usize>,
+}
+
+/// A record in the block it was read in.
+#[derive(Clone, Copy)]
+pub(super) struct RecordRef<'a> {
+    pub key: &'a RecordKey,
+    block: &'a RunBlock,
+    index: u32,
+}
+
+impl<'a> RecordRef<'a> {
+    /// The payload's parts, one per payload stream.
+    pub(super) fn parts(&self) -> [&'a [u8]; PAYLOAD_STREAMS] {
+        self.block.parts(self.index)
+    }
+    fn encoded(&self) -> EncodedParts<'a> {
+        (self.parts(), self.key.sort_key, self.key.id)
+    }
+}
+
+impl TileRecords {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            slices: Vec::new(),
+            payload_bytes: 0,
+            weight: 0,
+        }
+    }
+
+    fn push(&mut self, slice: Slice) -> Result<(), String> {
+        for group in &slice.block.groups[slice.groups.clone()] {
+            let payload = slice.block.payload_bytes(&group.records);
+            self.payload_bytes = self.payload_bytes.saturating_add(payload);
+            self.weight = self
+                .weight
+                .saturating_add(payload + group.records.len() * RunBlock::RECORD_BYTES);
+        }
+        if self.payload_bytes > MAX_TILE_BYTES {
+            return Err("OMT tile exceeds bounded 256MiB record budget".into());
+        }
+        self.slices.push(slice);
+        Ok(())
+    }
+
+    /// The tile's layers in name order, each with its records in sort order.
+    fn layers(&self) -> Result<Vec<(&Layer, Vec<RecordRef<'_>>)>, String> {
+        let mut groups = Vec::new();
+        for slice in &self.slices {
+            for group in &slice.block.groups[slice.groups.clone()] {
+                if group.tile_id != self.id {
                     return Err("OMT tile job contains a different tile".into());
                 }
-                encoded.decode()
+                groups.push((group, &*slice.block));
+            }
+        }
+        // One run's groups are in this order already. Groups of one layer
+        // stay in the order of the runs, and of each run's blocks.
+        groups.sort_by(|a, b| a.0.layer.cmp(&b.0.layer));
+        Ok(groups
+            .chunk_by(|a, b| a.0.layer == b.0.layer)
+            .map(|groups| {
+                let count = groups.iter().map(|(group, _)| group.records.len()).sum();
+                let mut records = Vec::with_capacity(count);
+                for &(group, block) in groups {
+                    records.extend(group.records.clone().map(|index| RecordRef {
+                        key: &block.keys[index as usize],
+                        block,
+                        index,
+                    }));
+                }
+                // Keys are unique. The sort finds the pieces that are in
+                // order and merges them.
+                if groups.len() > 1 {
+                    records.sort_by(|a, b| a.key.cmp(b.key));
+                }
+                (&groups[0].0.layer, records)
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -1984,23 +2270,31 @@ impl Ord for Head {
     }
 }
 
-/// A run's next decoded block and its records' size as frames: empty at the
-/// end of the run.
-type Block = Result<(Vec<EncodedRecord>, u64), String>;
+/// A run's next block, or `None` at the end of the run.
+type Block = Result<Option<RunBlock>, String>;
 
-/// Merges sorted runs as `merge_controlled` does, record for record, while
-/// `decoders` threads read and decode the runs' blocks ahead of the merge,
-/// so that this thread only orders records. Each run has `BLOCKS_AHEAD`
-/// blocks requested at a time: the merge asks for another as it starts on
-/// one, so the blocks held decoded stay bounded by the runs, not their size.
-/// With `release`, the runs are read once and deleted after: their bytes
-/// are given back to the file system as the merge reads them.
+/// Where the merge is in a run: the block it reads and the next group in it.
+#[derive(Default)]
+struct Cursor {
+    block: Option<Arc<RunBlock>>,
+    group: usize,
+    ended: bool,
+}
+
+/// Merges sorted runs into the tiles they hold, in tile order, while
+/// `decoders` threads read and parse the runs' blocks ahead of the merge.
+/// This thread only finds each run's records of a tile, which lie together
+/// in its blocks; the tile's encoder orders them (`TileRecords`). Each run
+/// has `BLOCKS_AHEAD` blocks requested at a time: the merge asks for another
+/// as it starts on one, so the blocks held decoded stay bounded by the runs,
+/// not their size. With `release`, the runs are read once and deleted after:
+/// their bytes are given back to the file system as the merge reads them.
 fn merge_prefetched(
     paths: &[PathBuf],
     decoders: usize,
     release: bool,
     control: &Control,
-    mut emit: impl FnMut(EncodedRecord) -> Result<(), String>,
+    mut emit: impl FnMut(TileRecords) -> Result<(), String>,
 ) -> Result<(), String> {
     const REPORT_BYTES: u64 = 1 << 20;
     let open = if release {
@@ -2033,15 +2327,11 @@ fn merge_prefetched(
                             return;
                         }
                         let mut reader = readers[run].lock().unwrap_or_else(|e| e.into_inner());
-                        let block = catch_unwind(AssertUnwindSafe(|| {
-                            let records = reader.next_block_records()?;
-                            let bytes = records.iter().map(|r| r.frame_bytes() as u64).sum();
-                            Ok((records, bytes))
-                        }))
-                        .unwrap_or_else(|payload| {
-                            let message = crate::panic_message(&*payload);
-                            Err(format!("OMT run decoder panicked: {message}"))
-                        });
+                        let block = catch_unwind(AssertUnwindSafe(|| reader.next_block()))
+                            .unwrap_or_else(|payload| {
+                                let message = crate::panic_message(&*payload);
+                                Err(format!("OMT run decoder panicked: {message}"))
+                            });
                         // Sent while the run is locked, so its blocks arrive in order.
                         if block_senders[run].send(block).is_err() {
                             return;
@@ -2058,59 +2348,93 @@ fn merge_prefetched(
                     .map_err(|_| "OMT run decoders stopped unexpectedly")?;
             }
         }
-        let mut blocks = (0..paths.len())
-            .map(|_| Vec::new().into_iter())
+        let mut cursors = (0..paths.len())
+            .map(|_| Cursor::default())
             .collect::<Vec<_>>();
-        let mut ended = vec![false; paths.len()];
         // Progress counts a block's bytes as the merge starts on it.
         let mut merged = 0;
-        let mut next = |run: usize| -> Result<Option<EncodedRecord>, String> {
+        // The run's records of the next tile in its block, and that tile.
+        let mut next = |run: usize| -> Result<Option<(u64, Slice)>, String> {
+            let cursor = &mut cursors[run];
             loop {
-                if let Some(record) = blocks[run].next() {
-                    return Ok(Some(record));
+                if let Some(block) = &cursor.block
+                    && let Some(first) = block.groups.get(cursor.group)
+                {
+                    let tile_id = first.tile_id;
+                    let start = cursor.group;
+                    while block
+                        .groups
+                        .get(cursor.group)
+                        .is_some_and(|group| group.tile_id == tile_id)
+                    {
+                        cursor.group += 1;
+                    }
+                    let slice = Slice {
+                        block: block.clone(),
+                        groups: start..cursor.group,
+                    };
+                    return Ok(Some((tile_id, slice)));
                 }
-                if ended[run] {
+                cursor.block = None;
+                if cursor.ended {
                     return Ok(None);
                 }
-                let (block, bytes) = block_receivers[run]
+                let block = block_receivers[run]
                     .recv()
                     .map_err(|_| "OMT run decoders stopped unexpectedly")??;
-                if block.is_empty() {
-                    ended[run] = true;
+                let Some(block) = block else {
+                    cursor.ended = true;
                     return Ok(None);
-                }
+                };
                 requests
                     .send(run)
                     .map_err(|_| "OMT run decoders stopped unexpectedly")?;
-                merged += bytes;
+                merged += block.raw_bytes;
                 if merged >= REPORT_BYTES {
                     control.add_done(merged);
                     merged = 0;
                     control.check()?;
                 }
-                blocks[run] = block.into_iter();
+                cursor.block = Some(Arc::new(block));
+                cursor.group = 0;
             }
         };
+        // The runs by the tile each is at, and its records of that tile.
         let mut heap = BinaryHeap::new();
-        for reader in 0..paths.len() {
-            if let Some(record) = next(reader)? {
-                heap.push(Reverse(Head { record, reader }));
+        let mut heads = Vec::with_capacity(paths.len());
+        for run in 0..paths.len() {
+            heads.push(None);
+            if let Some((tile_id, slice)) = next(run)? {
+                heads[run] = Some(slice);
+                heap.push(Reverse((tile_id, run)));
             }
         }
-        // The head's successor from the same run replaces it in place: one
-        // sift instead of a pop and a push.
+        let mut tile = None::<TileRecords>;
+        // A run's next tile replaces its last in place: one sift instead of
+        // a pop and a push. A tile that goes on in the run's next block comes
+        // up again right away, as the least run of the least tile.
         while let Some(mut top) = heap.peek_mut() {
-            let reader = top.0.reader;
-            let record = match next(reader) {
-                Ok(Some(record)) => std::mem::replace(&mut top.0.record, record),
-                Ok(None) => PeekMut::pop(top).0.record,
-                // The head comes first in record order, and so does its error.
-                Err(error) => {
-                    emit(PeekMut::pop(top).0.record)?;
-                    return Err(error);
+            let Reverse((tile_id, run)) = *top;
+            if tile.as_ref().is_some_and(|tile| tile.id != tile_id)
+                && let Some(tile) = tile.take()
+            {
+                emit(tile)?;
+            }
+            let slice = heads[run].take().expect("a run in the heap has a head");
+            tile.get_or_insert_with(|| TileRecords::new(tile_id))
+                .push(slice)?;
+            match next(run)? {
+                Some((tile_id, slice)) => {
+                    heads[run] = Some(slice);
+                    *top = Reverse((tile_id, run));
                 }
-            };
-            emit(record)?;
+                None => {
+                    PeekMut::pop(top);
+                }
+            }
+        }
+        if let Some(tile) = tile {
+            emit(tile)?;
         }
         drop(next);
         control.add_done(merged);
@@ -2157,7 +2481,7 @@ fn merge_controlled(
     }
     let mut merged = 0;
     while let Some(Reverse(head)) = heap.pop() {
-        merged += head.record.frame_bytes() as u64;
+        merged += readers[head.reader].take_bytes_read();
         if merged >= REPORT_BYTES {
             control.add_done(merged);
             merged = 0;
@@ -2455,43 +2779,26 @@ fn encode_job(
     top: u8,
     control: &Control,
 ) -> Result<(Option<EncodedTile>, Option<TileEntry>), String> {
-    let id = job.id;
+    let id = job.tile.id;
+    // Records arrive in pieces of runs, merged here.
+    let layers = job.tile.layers()?;
     // A small tile whose records match one this thread encoded recently, but
     // for the tile id, gets that tile's bytes: nothing the encoding reads
     // depends on the tile id (zoom is part of each record's payload). Open
     // sea and land far from any feature repeat the same few tiles millions
     // of times on a continent. Not with a merge cache, whose entries need
     // the per-layer work.
-    let memo_key = (!hashing
-        && reuse.is_none()
-        && job.old.is_none()
-        && job.records.iter().all(|record| record.key.tile_id == id))
-    .then(|| TileMemo::key(&job.records))
-    .flatten();
+    let memo_key = (!hashing && reuse.is_none() && job.old.is_none())
+        .then(|| TileMemo::key(&job.tile, &layers))
+        .flatten();
     if let Some(key) = &memo_key
         && let Some(tile) = scratch.memo.get(key)
     {
         return Ok((tile, None));
     }
-    // Records arrive sorted by layer, so each layer is one run of them.
-    let mut groups: Vec<(Layer, Vec<EncodedRecord>)> = Vec::new();
-    for record in job.records {
-        if record.key.tile_id != id {
-            return Err("OMT tile job contains a different tile".into());
-        }
-        match groups.last_mut() {
-            Some((layer, records)) if *layer == record.key.layer => records.push(record),
-            _ => groups.push((record.key.layer.clone(), vec![record])),
-        }
-    }
-    // Layers are encoded in name order, as a map by name would hold them.
-    groups.sort_by(|a, b| a.0.name().cmp(b.0.name()));
-    if groups.windows(2).any(|w| w[0].0 == w[1].0) {
-        return Err("OMT tile job holds a layer twice".into());
-    }
     let keys = if hashing {
         timings.hash.measure(|| {
-            groups
+            layers
                 .iter()
                 .map(|(layer, records)| merge_cache::layer_key(id, top, layer.name(), records))
                 .collect::<Result<Vec<_>, _>>()
@@ -2512,12 +2819,12 @@ fn encode_job(
     // Every layer the same as before: the old tile, as it is stored.
     if let (Some(old), Some(path), Some(file)) = (old, path, file.as_deref_mut())
         && old.copy
-        && old.entry.layers.len() == groups.len()
+        && old.entry.layers.len() == layers.len()
         && old
             .entry
             .layers
             .iter()
-            .zip(groups.iter().zip(&keys))
+            .zip(layers.iter().zip(&keys))
             .all(|(entry, ((layer, _), key))| *entry.name == *layer.name() && entry.key == *key)
     {
         let tile = if old.entry.stored == 0 {
@@ -2538,14 +2845,14 @@ fn encode_job(
             })
         };
         count(|c| &c.tiles_reused, 1);
-        count(|c| &c.layers_reused, groups.len());
+        count(|c| &c.layers_reused, layers.len());
         return Ok((tile, Some(old.entry.clone())));
     }
     let mut old_layers: Option<Vec<u8>> = None;
     let mut tile = Vec::new();
     let mut sizes = Vec::new();
-    let mut entries = Vec::with_capacity(if hashing { groups.len() } else { 0 });
-    for (index, (layer, records)) in groups.into_iter().enumerate() {
+    let mut entries = Vec::with_capacity(if hashing { layers.len() } else { 0 });
+    for (index, (layer, records)) in layers.iter().enumerate() {
         let name = layer.name();
         // The same layer in the old tile, and where its bytes start there.
         let hit = old.and_then(|old| {
@@ -2577,12 +2884,9 @@ fn encode_job(
             }
             _ => {
                 count(|c| &c.layers_encoded, 1);
-                let records = timings.decode.measure(|| {
-                    records
-                        .into_iter()
-                        .map(EncodedRecord::decode)
-                        .collect::<Result<Vec<_>, _>>()
-                })?;
+                let records = timings
+                    .decode
+                    .measure(|| decode_layer(id, layer, records.iter().map(RecordRef::encoded)))?;
                 encode_layer_records(name, records, timings, tile_format, omt_rules, top, control)?
             }
         };
@@ -2670,24 +2974,23 @@ impl TileMemo {
     const MAX_TILES: usize = 4096;
 
     /// The memo key of a tile's records, or `None` when they are too large.
-    fn key(records: &[EncodedRecord]) -> Option<Box<[u8]>> {
-        let mut payload = 0usize;
-        for record in records {
-            payload += record.payload.len();
-            if payload > Self::MAX_PAYLOAD_BYTES {
-                return None;
-            }
+    fn key(tile: &TileRecords, layers: &[(&Layer, Vec<RecordRef>)]) -> Option<Box<[u8]>> {
+        if tile.payload_bytes > Self::MAX_PAYLOAD_BYTES {
+            return None;
         }
-        let mut key = Vec::with_capacity(payload + records.len() * 48);
-        for record in records {
-            let name = record.key.layer.name();
-            key.extend_from_slice(&(name.len() as u32).to_le_bytes());
-            key.extend_from_slice(name.as_bytes());
-            key.extend_from_slice(&record.key.sort_key.to_le_bytes());
-            key.extend_from_slice(&record.key.id.to_le_bytes());
-            for part in record.payload.parts() {
-                key.extend_from_slice(&(part.len() as u32).to_le_bytes());
-                key.extend_from_slice(part);
+        let records = layers.iter().map(|(_, records)| records.len());
+        let mut key = Vec::with_capacity(tile.payload_bytes + records.sum::<usize>() * 48);
+        for (layer, records) in layers {
+            let name = layer.name();
+            for record in records {
+                key.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                key.extend_from_slice(name.as_bytes());
+                key.extend_from_slice(&record.key.sort_key.to_le_bytes());
+                key.extend_from_slice(&record.key.id.to_le_bytes());
+                for part in record.parts() {
+                    key.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                    key.extend_from_slice(part);
+                }
             }
         }
         Some(key.into_boxed_slice())
@@ -2843,7 +3146,11 @@ fn merge_geometries_controlled(
     // Groups by key in first-seen order; they are merged in key order, as a
     // map by key would hold them, and each keeps its records' order.
     let mut group_index: FxHashMap<Vec<u8>, usize> = FxHashMap::default();
-    let mut grouped: Vec<(Vec<u8>, Vec<Record>)> = Vec::new();
+    // Of all but its first record, a group needs only the geometry.
+    let mut grouped: Vec<(Vec<u8>, Record, Vec<TileGeometry>)> = Vec::new();
+    // The last record whose key is only its geometry type and attributes:
+    // those, and its group.
+    let mut last = None::<(u8, AttrMap, usize)>;
     let mut key_scratch = Vec::new();
     let mut output = Vec::with_capacity(records.len());
     for mut record in records {
@@ -2900,13 +3207,27 @@ fn merge_geometries_controlled(
             } else {
                 None
             };
+            // Shared attributes give the same key without writing it.
+            let geometry_type = record.geometry.geometry_type_id();
+            if unique.is_none()
+                && let Some((last_type, attrs, index)) = &last
+                && *last_type == geometry_type
+                && attrs.is_shared_with(&record.attrs)
+            {
+                grouped[*index].2.push(record.geometry);
+                continue;
+            }
             write_group_key(&mut key_scratch, &record, unique);
-            if let Some(&index) = group_index.get(key_scratch.as_slice()) {
-                grouped[index].1.push(record);
+            let attrs = unique.is_none().then(|| record.attrs.shared()).flatten();
+            let index = if let Some(&index) = group_index.get(key_scratch.as_slice()) {
+                grouped[index].2.push(record.geometry);
+                index
             } else {
                 group_index.insert(key_scratch.clone(), grouped.len());
-                grouped.push((std::mem::take(&mut key_scratch), vec![record]));
-            }
+                grouped.push((std::mem::take(&mut key_scratch), record, vec![]));
+                grouped.len() - 1
+            };
+            last = attrs.map(|attrs| (geometry_type, attrs, index));
         } else {
             output.push(record);
         }
@@ -2914,12 +3235,9 @@ fn merge_geometries_controlled(
     drop(group_index);
     // Keys are distinct, so an unstable sort orders them the same way.
     grouped.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    for (_, group) in grouped {
+    for (_, mut first, others) in grouped {
         control.check()?;
-        let merged_count = group.len();
-        let mut group = group.into_iter();
-        let mut first = group.next().expect("nonempty merge group");
-        if merged_count > 1 {
+        if !others.is_empty() {
             first.id = (first.id / 10) * 10;
         }
         match &mut first.geometry {
@@ -2933,8 +3251,8 @@ fn merge_geometries_controlled(
                 if dissolve {
                     originals.push(std::mem::take(&mut original_groups));
                 }
-                for other in group {
-                    if let TileGeometry::Polygon(g) = other.geometry {
+                for other in others {
+                    if let TileGeometry::Polygon(g) = other {
                         if dissolve {
                             originals.push(g);
                         } else {
@@ -2962,11 +3280,11 @@ fn merge_geometries_controlled(
                 };
             }
             TileGeometry::Line { paths, scale_exp } => {
-                for other in group {
+                for other in others {
                     if let TileGeometry::Line {
                         paths: other,
                         scale_exp: other_scale,
-                    } = other.geometry
+                    } = other
                     {
                         if other_scale != *scale_exp {
                             return Err("OMT line merge encountered inconsistent precision".into());
@@ -2979,8 +3297,8 @@ fn merge_geometries_controlled(
                 *scale_exp = 0;
             }
             TileGeometry::Point(points) => {
-                for other in group {
-                    if let TileGeometry::Point(p) = other.geometry {
+                for other in others {
+                    if let TileGeometry::Point(p) = other {
                         points.extend(p);
                     }
                 }
@@ -4762,6 +5080,74 @@ mod tests {
     }
 
     #[test]
+    fn records_that_repeat_attributes_share_them_without_a_difference() {
+        // Runs of equal attributes, some coming back later, in layers that
+        // merge by them, change them, or do neither.
+        for (layer, zoom) in [
+            ("building", 14),
+            ("building", 13),
+            ("landcover", 9),
+            ("transportation", 14),
+            ("poi", 14),
+        ] {
+            let encoded = (0..60_u64)
+                .map(|i| {
+                    let mut r = polygon_record(layer, zoom, i, i as i32 * 70);
+                    if layer == "transportation" {
+                        r.geometry = TileGeometry::Line {
+                            scale_exp: 0,
+                            paths: vec![vec![
+                                TilePoint::new(i as i32 * 9, 0),
+                                TilePoint::new(i as i32 * 9 + 5, 40),
+                            ]],
+                        };
+                        r.attrs
+                            .insert("oneway".into(), AttrValue::Int((i / 20) as i64));
+                    } else if layer == "poi" {
+                        r.geometry = record(i).geometry;
+                        r.rank = true;
+                    }
+                    r.attrs
+                        .insert("class".into(), AttrValue::String("a class".into()));
+                    r.attrs.insert(
+                        "subclass".into(),
+                        AttrValue::String(if i % 30 < 15 { "wood" } else { "grass" }.into()),
+                    );
+                    r.attrs.insert(
+                        "_numpoints".into(),
+                        AttrValue::Int((i / 5 % 3) as i64 * 200),
+                    );
+                    r
+                })
+                .map(|r| EncodedRecord::encode(&r, seq(r.id)).unwrap())
+                .collect::<Vec<_>>();
+            let json = |records: &[Record]| {
+                records
+                    .iter()
+                    .map(|r| serde_json::to_string(r).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let key = &encoded[0].key;
+            let parts = encoded
+                .iter()
+                .map(|r| (r.payload.parts(), r.key.sort_key, r.key.id));
+            let shared = decode_layer(key.tile_id, &key.layer, parts).unwrap();
+            let alone = encoded
+                .into_iter()
+                .map(|r| r.decode().unwrap())
+                .collect::<Vec<_>>();
+            let handles = shared
+                .windows(2)
+                .filter(|w| w[0].attrs.is_shared_with(&w[1].attrs))
+                .count();
+            assert_eq!(handles, 48, "{layer}");
+            assert_eq!(json(&shared), json(&alone), "{layer}");
+            let merged = |records| merge_geometries(point_density(records)).unwrap();
+            assert_eq!(json(&merged(shared)), json(&merged(alone)), "{layer}");
+        }
+    }
+
+    #[test]
     fn scratch_group_keys_match_original_serialization_after_reuse() {
         let mut scratch = vec![255; 4096];
         for unique in [None, Some(0), Some(u64::MAX)] {
@@ -4771,7 +5157,7 @@ mod tests {
                 if variant != 0 {
                     r.attrs.insert(
                         "text".into(),
-                        AttrValue::String("żółć".repeat(variant * 32)),
+                        AttrValue::String("żółć".repeat(variant * 32).into()),
                     );
                     r.attrs.insert("signed".into(), AttrValue::Int(i64::MIN));
                     r.attrs.insert("unsigned".into(), AttrValue::UInt(u64::MAX));
@@ -4844,7 +5230,7 @@ mod tests {
         );
     }
     #[test]
-    fn layer_keys_preserve_frame_bytes_and_arbitrary_names() {
+    fn runs_preserve_keys_and_arbitrary_layer_names() {
         let mut names = super::super::LAYERS
             .iter()
             .map(|s| s.to_string())
@@ -4874,25 +5260,11 @@ mod tests {
                 known.is_some(),
                 super::super::LAYERS.contains(&name.as_str())
             );
-            // The frame, whose size the budget counts, spelled out.
-            let lens = encoded.payload.lens();
-            assert!(lens.iter().all(|&len| len < 128));
-            let payload_len = encoded.payload.len();
-            let mut header = lens.map(|len| len as u8).to_vec();
-            header.push(42);
-            match known {
-                Some(id) => header.push(id as u8),
-                None => {
-                    header.extend([LAYER_VERBATIM, name.len() as u8]);
-                    header.extend_from_slice(name.as_bytes());
-                }
-            }
-            header.extend([17, 17, 4, 5, 6]);
-            assert_eq!(encoded.frame_bytes(), 2 + header.len() + payload_len);
             let mut replayed = read_run(&run_bytes(&[&encoded])).unwrap();
             assert_eq!(replayed.len(), 1);
             let replayed = replayed.pop().unwrap();
             assert_eq!(replayed.key, encoded.key);
+            assert_eq!(replayed.payload, encoded.payload);
             assert_eq!(
                 matches!(replayed.key.layer, Layer::Known(_)),
                 known.is_some()
@@ -4959,29 +5331,87 @@ mod tests {
 
     #[test]
     fn worker_decode_preserves_record_order_and_rejects_corrupt_records() {
-        let make_job = |records: Vec<EncodedRecord>| TileJob {
-            id: 0,
-            records,
-            old: None,
+        let decode = |records: Vec<EncodedRecord>| -> Result<Vec<Record>, String> {
+            let tile = tile_of(0, vec![records]);
+            let mut decoded = vec![];
+            for (layer, records) in tile.layers()? {
+                let records = records.iter().map(RecordRef::encoded);
+                decoded.extend(decode_layer(tile.id, layer, records)?);
+            }
+            Ok(decoded)
         };
-        let decoded = make_job(vec![
+        let decoded = decode(vec![
             EncodedRecord::encode(&record(9), seq(0)).unwrap(),
             EncodedRecord::encode(&record(2), seq(0)).unwrap(),
         ])
-        .decode()
         .unwrap();
         assert_eq!(decoded.iter().map(|r| r.id).collect::<Vec<_>>(), vec![9, 2]);
         let mut corrupt = EncodedRecord::encode(&record(9), seq(0)).unwrap();
         corrupt.payload = corrupt.payload.edited(|parts| parts[0].truncate(1));
-        assert!(make_job(vec![corrupt]).decode().is_err());
+        assert!(decode(vec![corrupt]).is_err());
         let mut wrong_tile = EncodedRecord::encode(&record(9), seq(0)).unwrap();
         wrong_tile.key.tile_id = 1;
         assert!(
-            make_job(vec![wrong_tile])
-                .decode()
+            decode(vec![wrong_tile])
                 .unwrap_err()
                 .contains("different tile")
         );
+    }
+
+    /// The tile `id` of the records each of `runs` has of it.
+    fn tile_of(id: u64, runs: Vec<Vec<EncodedRecord>>) -> TileRecords {
+        let mut tile = TileRecords::new(id);
+        for records in runs {
+            let block = RunBlock::of_records(records);
+            let groups = 0..block.groups.len();
+            tile.push(Slice {
+                block: Arc::new(block),
+                groups,
+            })
+            .unwrap();
+        }
+        tile
+    }
+    /// A tile's records in the order its encoder has them.
+    fn records_of(tile: &TileRecords) -> Vec<(SortKey, Payload)> {
+        let mut found = vec![];
+        for (layer, records) in tile.layers().unwrap() {
+            for record in records {
+                let key = SortKey {
+                    tile_id: tile.id,
+                    layer: layer.clone(),
+                    sort_key: record.key.sort_key,
+                    id: record.key.id,
+                    seq: record.key.seq,
+                };
+                found.push((key, Payload::of_parts(record.parts())));
+            }
+        }
+        found
+    }
+    #[test]
+    fn a_tile_merges_what_each_run_has_of_it() {
+        // Layers some runs lack, named ones among them, and keys equal but
+        // for the sequence.
+        let layers = ["poi", "zzz_custom", "building", "aaa_custom", "water"];
+        let mut runs = (0..5).map(|_| vec![]).collect::<Vec<_>>();
+        for i in 0..400u64 {
+            let mut r = record(i % 7);
+            r.layer = layers[(i as usize * 3) % layers.len()].into();
+            r.sort_key = (i % 5) as i64 - 2;
+            let run = (i * i % 11 % 4) as usize;
+            runs[run].push(EncodedRecord::encode(&r, seq(i * 29 % 401)).unwrap());
+        }
+        let mut expected = vec![];
+        for run in &mut runs {
+            run.sort_by(|a, b| a.key.cmp(&b.key));
+            expected.extend(run.iter().map(|r| (r.key.clone(), r.payload.clone())));
+        }
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        let bytes: usize = expected.iter().map(|(_, payload)| payload.len()).sum();
+        let tile = tile_of(0, runs);
+        assert_eq!(tile.payload_bytes, bytes);
+        assert_eq!(records_of(&tile), expected);
     }
 
     #[test]
@@ -5076,6 +5506,14 @@ mod tests {
                                 _ => {}
                             }
                             r.attrs.insert("_private".into(), AttrValue::Bool(true));
+                            // Layers and names in the tables and outside.
+                            r.attrs.insert("_numpoints".into(), AttrValue::Int(3));
+                            if a == 1 {
+                                r.layer = "custom".into();
+                            }
+                            if b & 1 == 1 {
+                                r.attrs.insert("a custom name".into(), AttrValue::UInt(3));
+                            }
                             r
                         })
                         .collect::<Vec<_>>();
@@ -5087,7 +5525,15 @@ mod tests {
                             let mut parts =
                                 [MetadataSummary::default(), MetadataSummary::default()];
                             for (i, r) in records.iter().enumerate() {
-                                parts[(assignment >> i) as usize & 1].observe(r, seq(i as u64));
+                                let mut attrs = AttrParts::default();
+                                super::super::record_codec::encode_split_attrs(
+                                    &r.attrs, &mut attrs,
+                                );
+                                parts[(assignment >> i) as usize & 1].observe(
+                                    r,
+                                    seq(i as u64),
+                                    &attrs,
+                                );
                             }
                             let [mut x, mut y] = parts;
                             if reversed {
@@ -5237,6 +5683,63 @@ mod tests {
     }
 
     #[test]
+    fn a_features_records_share_its_frame_across_spills() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path()).unwrap();
+        // Features of several records each, some with a named layer, whose
+        // attributes and sort key change partway; IDs whose source follows
+        // from them and others; and buffers that spill inside a feature.
+        let mut rng = super::super::record_codec::tests::Lcg(0x51a7);
+        for budget in [600, 5_000, 1 << 20] {
+            let mut expected = vec![];
+            let mut sorter = store.sorter(0, &SortBudget::fixed(budget));
+            let mut attrs = AttrParts::default();
+            for feature in 0..300u64 {
+                let mut r = rng.record();
+                r.layer = if feature % 5 == 0 { "custom" } else { "poi" }.into();
+                r.id = feature * 10 + feature % 4;
+                let source = match super::super::ingest::ordinal_of_feature_id(r.id) {
+                    Some(ordinal) if feature % 3 > 0 => ordinal + feature % 3 - 1,
+                    _ => feature,
+                };
+                for index in 0..feature as u32 % 9 {
+                    if index % 4 == 0 {
+                        r.attrs = rng.record().attrs;
+                        attrs.clear();
+                        super::super::record_codec::encode_split_attrs(&r.attrs, &mut attrs);
+                    }
+                    if index == 6 {
+                        r.sort_key -= 1;
+                    }
+                    r.tile_id = u64::from(index) * 7 % 5;
+                    r.geometry = rng.record().geometry;
+                    let seq = Seq {
+                        source,
+                        feature: (feature % 2) as u32,
+                        record: index,
+                    };
+                    sorter.add_record(&r, seq, &attrs).unwrap();
+                    let encoded = EncodedRecord::encode(&r, seq).unwrap();
+                    expected.push((encoded.key, encoded.payload));
+                }
+            }
+            let runs = sorter.finish().unwrap();
+            assert_eq!(runs.len() > 1, budget < 1 << 20, "{} runs", runs.len());
+            let mut found = vec![];
+            merge(&runs, |r| {
+                found.push((r.key, r.payload));
+                Ok(())
+            })
+            .unwrap();
+            expected.sort_by(|a, b| a.0.cmp(&b.0));
+            assert!(found == expected, "budget {budget}");
+            for run in runs {
+                fs::remove_file(run).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn merge_plan_merges_only_the_smallest_runs_it_needs() {
         let f = MERGE_FAN_IN;
         assert!(merge_plan(&vec![1; f], f).is_empty());
@@ -5375,7 +5878,7 @@ mod tests {
                 r.tile_id = (i * i * 7 + worker * 13) % 9000 / 30;
                 r.attrs.insert(
                     "padding".into(),
-                    AttrValue::String("x".repeat((i % 97) as usize * 3)),
+                    AttrValue::String("x".repeat((i % 97) as usize * 3).into()),
                 );
                 sorter
                     .add(EncodedRecord::encode(&r, seq(worker * 10_000 + i)).unwrap())
@@ -5400,8 +5903,11 @@ mod tests {
         assert_eq!(expected.len(), 6 * 1500);
         for decoders in [1, 2, 3, 16] {
             let mut found = vec![];
-            merge_prefetched(&store.runs, decoders, false, &Control::detached(), |r| {
-                found.push((r.key, r.payload));
+            let mut last = None;
+            merge_prefetched(&store.runs, decoders, false, &Control::detached(), |tile| {
+                assert!(last < Some(tile.id), "tiles in order, each once");
+                last = Some(tile.id);
+                found.extend(records_of(&tile));
                 Ok(())
             })
             .unwrap();
@@ -5430,7 +5936,8 @@ mod tests {
         assert_eq!(result, Err("writer failed".into()));
         assert_eq!(emitted, 100);
         // A run damaged past its first block fails the merge where the merge
-        // reaches the damage, after every record before it.
+        // reaches the damage, after every tile before it: the tile at the
+        // damage may lack records, and is not passed on.
         let damaged = temp.path().join("damaged");
         let mut bytes = fs::read(&store.runs[1]).unwrap();
         let cut = bytes.len() * 2 / 3;
@@ -5438,21 +5945,24 @@ mod tests {
         fs::write(&damaged, &bytes).unwrap();
         let mut runs = store.runs.clone();
         runs[1] = damaged;
-        let mut serial = 0;
-        let serial_error = merge(&runs, |_| {
-            serial += 1;
+        let mut serial = vec![];
+        let serial_error = merge(&runs, |r| {
+            serial.push((r.key, r.payload));
             Ok(())
         })
         .unwrap_err();
-        let mut prefetched = 0;
-        let prefetched_error = merge_prefetched(&runs, 3, false, &Control::detached(), |_| {
-            prefetched += 1;
+        let mut prefetched = vec![];
+        let prefetched_error = merge_prefetched(&runs, 3, false, &Control::detached(), |tile| {
+            prefetched.extend(records_of(&tile));
             Ok(())
         })
         .unwrap_err();
         assert_eq!(prefetched_error, serial_error);
-        assert!(prefetched > 0);
-        assert_eq!(prefetched, serial);
+        assert!(!prefetched.is_empty());
+        let damaged = serial.last().unwrap().0.tile_id;
+        serial.retain(|(key, _)| key.tile_id < damaged);
+        prefetched.retain(|(key, _)| key.tile_id < damaged);
+        assert!(prefetched == serial);
         // A run that cannot be opened.
         let mut runs = store.runs.clone();
         runs[2] = temp.path().join("missing");
@@ -5778,8 +6288,10 @@ mod tests {
                     let mut r = record(id);
                     r.tile_id = tile;
                     r.grid_limit = 4;
-                    r.attrs
-                        .insert("name".into(), AttrValue::String(format!("name-{id}")));
+                    r.attrs.insert(
+                        "name".into(),
+                        AttrValue::String(format!("name-{id}").into()),
+                    );
                     records.push(r);
                 }
             }
@@ -5857,20 +6369,23 @@ mod tests {
                 EncodedRecord::encode(&r, seq(source + 1)).unwrap(),
             ]
         };
-        let key = |records: &[EncodedRecord]| TileMemo::key(records).unwrap();
+        let memo_key = |id: u64, records: Vec<EncodedRecord>| {
+            let tile = tile_of(id, vec![records]);
+            TileMemo::key(&tile, &tile.layers().unwrap())
+        };
+        let key = |id: u64, source: u64, x: i32| memo_key(id, encoded(id, source, x)).unwrap();
         // Tile ids and insertion sequences don't count; contents do.
-        assert_eq!(key(&encoded(5, 1, 0)), key(&encoded(900, 40, 0)));
-        assert_ne!(key(&encoded(5, 1, 0)), key(&encoded(5, 1, 2)));
+        assert_eq!(key(5, 1, 0), key(900, 40, 0));
+        assert_ne!(key(5, 1, 0), key(5, 1, 2));
         // Large tiles aren't kept.
         let mut big = polygon_record("water", 14, 0, 0);
         if let TileGeometry::Polygon(groups) = &mut big.geometry {
             groups[0].exterior = (0..600).map(|i| TilePoint::new(i, i * i % 4096)).collect();
         }
-        assert!(TileMemo::key(&[EncodedRecord::encode(&big, seq(0)).unwrap()]).is_none());
+        assert!(memo_key(0, vec![EncodedRecord::encode(&big, seq(0)).unwrap()]).is_none());
         let encode = |scratch: &mut EncoderScratch, tile_id: u64| {
             let job = TileJob {
-                id: tile_id,
-                records: encoded(tile_id, tile_id, 0),
+                tile: tile_of(tile_id, vec![encoded(tile_id, tile_id, 0)]),
                 old: None,
             };
             let (tile, _) = encode_job(
