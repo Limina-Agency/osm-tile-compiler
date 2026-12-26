@@ -872,6 +872,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(jobs::pbf_info, module)?)?;
     module.add_function(wrap_pyfunction!(jobs::pbf_merge, module)?)?;
     module.add_function(wrap_pyfunction!(jobs::pbf_clip, module)?)?;
+    module.add_function(wrap_pyfunction!(jobs::pbf_split, module)?)?;
     module.add_function(wrap_pyfunction!(jobs::changed_area, module)?)?;
     module.add_function(wrap_pyfunction!(jobs::compile_data_layers, module)?)?;
     module.add_function(wrap_pyfunction!(jobs::append_layers, module)?)?;

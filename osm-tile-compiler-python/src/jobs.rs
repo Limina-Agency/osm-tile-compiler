@@ -225,6 +225,35 @@ pub(crate) fn pbf_merge(
     )
 }
 
+/// Splits a sorted PBF by place into a directory that `compile` takes as its
+/// input, to compile small areas from the parts near them.
+#[pyfunction]
+#[pyo3(signature = (input, output, *, parts = None, threads = None, progress = None, cancel = None))]
+pub(crate) fn pbf_split(
+    py: Python<'_>,
+    input: PathBuf,
+    output: PathBuf,
+    parts: Option<usize>,
+    threads: Option<usize>,
+    progress: Option<Bound<'_, PyAny>>,
+    cancel: Option<Bound<'_, PyAny>>,
+) -> PyResult<Py<PyAny>> {
+    let request = request(vec![
+        ("input", path(&input)),
+        ("output", path(&output)),
+        ("parts", json!(parts)),
+        ("threads", json!(threads)),
+    ]);
+    run(
+        py,
+        "pbf_split",
+        request,
+        osm_tile_compiler::run_pbf_split,
+        progress,
+        cancel,
+    )
+}
+
 /// Cuts a box, a polygon or the objects matching tag filters out of a PBF
 /// into a new PBF.
 #[pyfunction]

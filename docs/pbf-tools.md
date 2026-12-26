@@ -1,6 +1,6 @@
 # PBF tools
 
-Four commands work on `.osm.pbf` files themselves, for desktop GIS users
+Five commands work on `.osm.pbf` files themselves, for desktop GIS users
 (the QGIS plugin runs them) and scripts that would otherwise need osmium:
 
 | Command | Library | Job kind | Python | What it does |
@@ -8,6 +8,7 @@ Four commands work on `.osm.pbf` files themselves, for desktop GIS users
 | `pbf-info` | `run_pbf_info` | `pbf_info` | `pbf_info` | the header and block layout, at once |
 | `pbf-merge` | `run_pbf_merge` | `pbf_merge` | `pbf_merge` | several extracts as one sorted PBF |
 | `pbf-clip` | `run_pbf_clip` | `pbf_clip` | `pbf_clip` | a box or polygon, optionally by tags, as a new PBF |
+| `pbf-split` | `run_pbf_split` | `pbf_split` | `pbf_split` | an extract cut once into parts that small areas compile from |
 | `changed-area` | `run_changed_area` | `changed_area` | `changed_area` | where change files change the map, as GeoJSON boxes and tiles |
 
 Each library function takes a request that reads from the worker's JSON
@@ -134,6 +135,52 @@ Request: `{"input": "in.osm.pbf", "output": "out.osm.pbf", "bounds": {"north":
 `polygon` (a path), or neither with `filters`; `references` is `none`,
 `way-nodes` or `multipolygons`; `overwrite` and `threads` as for
 `pbf-merge`.
+
+## pbf-split
+
+```sh
+osm-tile-compiler pbf-split poland.osm.pbf --output poland-parts
+osm-tile-compiler compile poland-parts --output krakow.pmtiles --sources sources/ \
+  --bounds 19.90 50.04 19.98 50.08
+```
+
+Cuts an extract once into parts by place, so that small areas compile from
+the parts they touch. An `--area-only` compile of the whole extract has to
+read all of it, because its objects are sorted by ID, not by place.
+
+`compile` takes the directory as its input PBF, with `--bounds` or
+`--polygon`; so do the library, the worker request and the C ABI. It writes
+the tiles that `--area-only` writes from the whole extract, at every zoom.
+Without an area it is refused, and it cannot be combined with other extracts.
+The other PBF tools read the extract itself, not the directory.
+
+The parts, 1 to 64 (`--parts`, by default one for every 32 MiB of the
+extract), hold about equal numbers of nodes and cover the world, so any box
+can be asked for. Each holds what has a node in it, whole: its ways with all
+their nodes, and its multipolygons and boundaries with all their member ways.
+`wide.osm.pbf` holds the ways and areas that reach over a part without a
+node in it, such as a lake around it, and is read for every area.
+`route-order.bin` keeps the order in which roads list their routes, which
+depends on the whole extract. A compiler that needs other files says so, and
+asks for a new split.
+
+The extract is only read, and must be sorted by type then id; one whose
+header doesn't say that it is gets read once more to check. The directory
+must not exist yet: to renew a split, write a new one and swap them. Stages:
+`split`, and `wide` with the share of the parts read. A cancel during `split`
+takes effect at its end.
+
+Poland (2.45 GB) on 4 threads of a cloud VM: the split takes 99 s and 2.4 GiB
+of memory once, and writes 64 parts, 2.1 GB together, with 699 objects
+(4.5 MB) in the wide file. The box of central Kraków above then compiles in
+2.3 s with 250 MiB of memory, where `--area-only` from the whole extract
+takes 26.7 s and 2.1 GiB (medians of three runs, alternating). For seven
+areas, 1,380 tiles in all, every tile was the same from the parts as from the
+whole extract: Kraków, Warsaw, a lake in Mazury, Białowieża forest, the Gulf
+of Gdańsk, and the borders in the Tatras and on the Oder lagoon.
+
+Request: `{"input": "poland.osm.pbf", "output": "poland-parts", "parts": 64,
+"threads": 4}`; `parts` and `threads` may be left out.
 
 ## changed-area
 

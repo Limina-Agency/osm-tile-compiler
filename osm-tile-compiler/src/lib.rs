@@ -126,6 +126,7 @@ mod resume;
 mod search;
 mod serve;
 mod sources;
+mod split_extract;
 pub mod stage_profile;
 mod style;
 mod style_blocks;
@@ -181,8 +182,8 @@ pub use osm_layers::{
 pub use output::{OutputFormat, TileCompression, TileFormat};
 pub use pbf_tools::{
     ChangedAreaReport, ChangedAreaRequest, ChangedTilesSummary, PbfClipReport, PbfClipRequest,
-    PbfInfoReport, PbfInfoRequest, PbfMergeReport, PbfMergeRequest, PbfReferences,
-    run_changed_area, run_pbf_clip, run_pbf_info, run_pbf_merge,
+    PbfInfoReport, PbfInfoRequest, PbfMergeReport, PbfMergeRequest, PbfReferences, PbfSplitReport,
+    PbfSplitRequest, run_changed_area, run_pbf_clip, run_pbf_info, run_pbf_merge, run_pbf_split,
 };
 #[cfg(feature = "raster")]
 pub use raster_jobs::{

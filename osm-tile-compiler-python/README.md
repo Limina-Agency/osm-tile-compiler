@@ -114,6 +114,7 @@ dicts, the same fields the command line prints with `--json`.
 | `pbf_info(input)` | A PBF's header: box, replication state, writing program | no | no |
 | `pbf_clip(input, output, *, bounds, polygon, filters, references, overwrite, threads)` | Cuts an area or the objects matching tag filters into a new PBF | yes | yes |
 | `pbf_merge(inputs, output, *, overwrite, threads)` | Merges sorted PBFs | yes | yes |
+| `pbf_split(input, output, *, parts, threads)` | Splits a PBF by place into a directory that `compile` takes as its input, for small areas | yes | yes |
 | `changed_area(input, output, *, changes, replication, until, max_diffs, bounds, clip, tiles, zoom, min_zoom, overwrite, threads)` | Writes where change files or diffs change the data, as GeoJSON boxes and a tile list | yes | yes |
 | `data_info(source, *, temp_dir)` | What a data file (or GeoDataFrame) holds, read as a data layer would read it | no | no |
 | `compile_data_layers(data_layers, output, *, tile_format, min_zoom, max_zoom, bounds, name, description, attribution, temp_dir)` | Tiles data layers into an archive of their own, without OSM data | yes | yes |

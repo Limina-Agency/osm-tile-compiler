@@ -7,6 +7,7 @@ use crate::omt::{self, CompileResult, OpenMapTilesRequest};
 use crate::request::{Area, LayerSelection, ReadScope, ZoomRange};
 use crate::resume::{Checkpoints, ResumePoint};
 use crate::sources::{self, CachedInput, FetchEvent, FetchMode, SupplementalDataset};
+use crate::split_extract::SplitExtract;
 use crate::{ArchiveCenter, CompileBounds, OutputFormat, archive::ArchiveOptions};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -35,7 +36,10 @@ pub enum SourcesPolicy {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct BasemapRequest {
-    /// The `.osm.pbf` extract, read in place.
+    /// The `.osm.pbf` extract, read in place, or the directory of a split
+    /// extract ([`crate::run_pbf_split`]). A split extract compiles an area
+    /// (bounds or a polygon), reading only the parts near it, and gives the
+    /// tiles that [`ReadScope::NearArea`] gives from the whole extract.
     pub input_pbf: PathBuf,
     /// More extracts to compile together with `input_pbf`, for an area that
     /// crosses an extract's edge (the Tatras lie in Poland and Slovakia)
@@ -177,6 +181,26 @@ impl BasemapRequest {
         std::iter::once(self.input_pbf.as_path())
             .chain(self.extra_inputs.iter().map(PathBuf::as_path))
             .collect()
+    }
+
+    /// The bytes of OSM data the compile reads: its inputs' sizes, or for a
+    /// split extract what the area takes of it.
+    pub(crate) fn input_bytes(&self) -> u64 {
+        let area = if self.input_pbf.is_dir() {
+            let polygon = self.area.polygon.as_ref().and_then(|p| p.load().ok());
+            let bounds = self.area.bounds.map(CompileBounds::normalized);
+            match (bounds, polygon.map(|polygon| polygon.bounds())) {
+                (Some(bounds), Some(polygon)) => bounds.intersection(polygon),
+                (bounds, polygon) => bounds.or(polygon),
+            }
+        } else {
+            None
+        }
+        .map(|bounds| omt::input_area::InputArea::new(bounds, self.zoom.max()));
+        self.inputs()
+            .into_iter()
+            .filter_map(|input| omt::input_bytes(input, area.as_ref()))
+            .sum()
     }
 
     /// A full compile at zooms 0 to 14 on every core, with the supplemental
@@ -342,6 +366,24 @@ impl BasemapRequest {
             return Err(invalid(
                 "reading only near the area needs bounds or a polygon".into(),
             ));
+        }
+        let split = |input: &&Path| input.is_dir();
+        if let Some(split) = self.inputs().into_iter().find(split) {
+            SplitExtract::open(split).map_err(invalid)?;
+            if !self.extra_inputs.is_empty() {
+                return Err(invalid(format!(
+                    "{} is a split extract, which cannot be compiled together with other \
+                     extracts; merge them first and split the result",
+                    split.display()
+                )));
+            }
+            if !self.area.is_limited() {
+                return Err(invalid(format!(
+                    "{} is a split extract, for compiling areas: give bounds or a polygon, or \
+                     compile the extract it was split from",
+                    split.display()
+                )));
+            }
         }
         let levels = building_levels_path(&self.output);
         let search = crate::search_index_path(&self.output);
@@ -521,6 +563,9 @@ pub fn pbf_bounds(input: &Path) -> Result<CompileBounds, CompileError> {
 }
 
 fn read_pbf_bounds(input: &Path) -> Result<CompileBounds, String> {
+    if let Some(split) = SplitExtract::open(input)? {
+        return split.bounds();
+    }
     let index = osm_pbf_ingest::blob_index::PbfBlobIndex::scan(input)
         .map_err(|e| format!("Failed to inspect {}: {e}", input.display()))?;
     let b = index.header().bounds.ok_or_else(|| {
@@ -605,7 +650,7 @@ fn compile(
         layers,
         languages: request.languages.clone(),
         omit_sources: request.omit_sources.clone(),
-        area_only: request.area.read == ReadScope::NearArea,
+        area_only: request.area.read == ReadScope::NearArea || request.input_pbf.is_dir(),
         sort_memory: request.sort_memory,
         memory_budget: None,
         format: request.output_format(),
@@ -682,12 +727,7 @@ fn compile(
         if compile_request.sort_memory.is_none() {
             compile_request.sort_memory = plan.sort;
         }
-        let pbf_bytes = std::iter::once(&request.input_pbf)
-            .chain(&request.extra_inputs)
-            .filter_map(|path| std::fs::metadata(path).ok())
-            .map(|metadata| metadata.len())
-            .sum();
-        compile_request.memory_budget = plan.budget(pbf_bytes);
+        compile_request.memory_budget = plan.budget(request.input_bytes());
     }
     if !request.extra_inputs.is_empty() && matches!(resumed, None | Some(ResumePoint::ReadSources))
     {

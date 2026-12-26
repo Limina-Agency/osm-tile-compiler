@@ -1,4 +1,4 @@
-//! `pbf-info`, `pbf-merge`, `pbf-clip` and `changed-area`: thin layers over
+//! `pbf-info`, `pbf-merge`, `pbf-clip`, `pbf-split` and `changed-area`: thin layers over
 //! the library's `run_pbf_*` and `run_changed_area`.
 use super::Command;
 use super::args::{number, option, parse_bounds, print_json, value};
@@ -6,7 +6,7 @@ use super::status::{Status, megabytes};
 use crate::interrupt;
 use osm_tile_compiler::{
     ChangedAreaRequest, PbfClipRequest, PbfInfoRequest, PbfMergeRequest, PbfReferences,
-    run_changed_area, run_pbf_clip, run_pbf_info, run_pbf_merge,
+    PbfSplitRequest, run_changed_area, run_pbf_clip, run_pbf_info, run_pbf_merge, run_pbf_split,
 };
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -23,6 +23,10 @@ pub(super) enum PbfCommand {
     },
     Clip {
         request: Box<PbfClipRequest>,
+        json: bool,
+    },
+    Split {
+        request: PbfSplitRequest,
         json: bool,
     },
     ChangedArea {
@@ -148,6 +152,41 @@ pub(super) fn parse_pbf_clip(args: &[OsString]) -> Result<Command, String> {
     request.threads = thread_count;
     Ok(Command::Pbf(PbfCommand::Clip {
         request: Box::new(request),
+        json,
+    }))
+}
+
+pub(super) fn parse_pbf_split(args: &[OsString]) -> Result<Command, String> {
+    let mut input = None;
+    let mut output = None;
+    let mut parts = None;
+    let mut thread_count = None;
+    let mut json = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let Some(flag) = option(arg) else {
+            if input.is_some() {
+                return Err("pbf-split takes one PBF".into());
+            }
+            input = Some(PathBuf::from(arg));
+            continue;
+        };
+        match flag.as_str() {
+            "--help" | "-h" => return Ok(Command::Help),
+            "--output" | "-o" => output = Some(PathBuf::from(value(&mut args, &flag)?)),
+            "--parts" => parts = Some(number(value(&mut args, &flag)?, &flag)?),
+            "--threads" => thread_count = Some(threads(value(&mut args, &flag)?, &flag)?),
+            "--json" => json = true,
+            _ => return Err(format!("unknown pbf-split option '{flag}'")),
+        }
+    }
+    Ok(Command::Pbf(PbfCommand::Split {
+        request: PbfSplitRequest {
+            input: input.ok_or("pbf-split needs a PBF")?,
+            output: output.ok_or("pbf-split needs --output <DIR>")?,
+            parts,
+            threads: thread_count,
+        },
         json,
     }))
 }
@@ -305,6 +344,20 @@ pub(super) fn run(command: PbfCommand) -> Result<(), String> {
                 report.ways,
                 report.relations,
                 megabytes(report.output_bytes)
+            ));
+            if json { print_json(&report) } else { Ok(()) }
+        }
+        PbfCommand::Split { request, json } => {
+            let report = run_pbf_split(&request, &mut progress, &cancelled)?;
+            status.line(&format!(
+                "Wrote {} in {:.1} s: {} parts and {} objects that reach across them, {}. \
+                 Compile an area from it with `compile {} ... --bounds W S E N`",
+                report.output.display(),
+                report.seconds,
+                report.parts,
+                report.wide_objects,
+                megabytes(report.output_bytes),
+                report.output.display(),
             ));
             if json { print_json(&report) } else { Ok(()) }
         }

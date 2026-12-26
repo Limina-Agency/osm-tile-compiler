@@ -3,9 +3,12 @@
 //! as interchangeable with Planetiler. No Java or external GIS process is used.
 mod float_repair;
 mod ingest;
-pub(crate) use ingest::{profile_relation_tags_eligible, profile_route_relation};
+pub(crate) use ingest::{
+    global_membership_keys, is_area_relation, profile_relation_tags_eligible,
+    profile_route_relation, read_stage_relation, route_order,
+};
 pub(crate) use store::GENERATOR;
-mod input_area;
+pub(crate) mod input_area;
 mod interior_point;
 mod java_hashmap;
 mod jts_buffer;
@@ -898,9 +901,10 @@ fn render<P: profile::Profile>(
             request.threads,
             request.sort_memory,
             shard_input_bytes().or_else(|| {
-                std::fs::metadata(&request.input_pbf)
-                    .ok()
-                    .map(|metadata| metadata.len())
+                input_bytes(
+                    &request.input_pbf,
+                    Some(&input_area::InputArea::new(bounds, request.max_zoom)),
+                )
             }),
         ),
         region,
@@ -1032,7 +1036,18 @@ fn render<P: profile::Profile>(
             },
         )
         .transpose()?;
+    let split = crate::split_extract::SplitExtract::open(&request.input_pbf)?;
     let osm_header = match shards {
+        None if let Some(split) = &split => read_split(
+            request,
+            split,
+            &input_area::InputArea::new(bounds, request.max_zoom),
+            &mut pipeline,
+            &profile,
+            control,
+            &mut progress,
+            warnings,
+        )?,
         None => ingest::read_osm(
             &request.input_pbf,
             &request.temp_dir,
@@ -1056,7 +1071,7 @@ fn render<P: profile::Profile>(
                 .ok()
                 .map(|path| ingest::global_membership_keys(path.as_ref(), &request.temp_dir))
                 .transpose()?
-                .map(Arc::new);
+                .map(|keys| ingest::GlobalOrder::Keys(Arc::new(keys)));
             let size = |path: &PathBuf| std::fs::metadata(path).map_or(0, |m| m.len());
             let total: u64 = shards.iter().map(|(path, _)| size(path)).sum();
             // OTC_SHARDS_DELETE=1: each shard is deleted once it has been
@@ -1138,7 +1153,7 @@ fn render<P: profile::Profile>(
                             control,
                             None,
                             budget.as_ref(),
-                            Some(own.clone()),
+                            Some(ingest::Share::Shard(own.clone())),
                             global.clone(),
                             &mut progress,
                             &mut || {
@@ -1241,6 +1256,90 @@ fn render<P: profile::Profile>(
         data_layers,
         features,
     })
+}
+
+/// The bytes a compile reads of `input`: a file's size, or what an area takes
+/// of a split extract, all of it when the area is not known. `None` when it
+/// cannot be read.
+pub(crate) fn input_bytes(
+    input: &std::path::Path,
+    area: Option<&input_area::InputArea>,
+) -> Option<u64> {
+    match crate::split_extract::SplitExtract::open(input).ok()? {
+        Some(split) => Some(split.bytes(area)),
+        None => Some(std::fs::metadata(input).ok()?.len()),
+    }
+}
+
+/// Reads what `area` needs of a split extract: the parts that touch it, then
+/// the objects that reach over one of them without a node there. Each object
+/// is rendered from one of the files, with the ordinal its OSM ID gives it,
+/// so the tiles are those of an area-only read of the whole extract.
+#[allow(clippy::too_many_arguments)]
+fn read_split<P: profile::Profile>(
+    request: &OpenMapTilesRequest,
+    split: &crate::split_extract::SplitExtract,
+    area: &input_area::InputArea,
+    pipeline: &mut pipeline::Pipeline<P>,
+    profile: &Arc<P>,
+    control: &Control,
+    progress: &mut dyn FnMut(&str),
+    warnings: &mut Vec<String>,
+) -> Result<Option<osm_pbf_ingest::blob_index::PbfFileHeader>, String> {
+    let order = ingest::GlobalOrder::Hits(Arc::new(split.route_order()?));
+    let (mut files, boxes): (Vec<_>, Vec<_>) = split.parts(area).into_iter().unzip();
+    files.push(split.wide());
+    let boxes = Arc::new(boxes);
+    let relations = Arc::default();
+    let incomplete = Arc::new(std::sync::Mutex::new(ingest::Incomplete::default()));
+    let size = |path: &PathBuf| std::fs::metadata(path).map_or(0, |m| m.len());
+    let total = files.iter().map(size).sum::<u64>();
+    let mut header = None;
+    for (number, file) in files.iter().enumerate() {
+        control.stage(
+            CompileStage::IndexOsm,
+            format!(
+                "Indexing part {} of {} near the area",
+                number + 1,
+                files.len()
+            ),
+        )?;
+        let own = ingest::PartOwnership {
+            boxes: Arc::clone(&boxes),
+            number,
+            relations: Arc::clone(&relations),
+            incomplete: Arc::clone(&incomplete),
+        };
+        let budget = request
+            .memory_budget
+            .map(|budget| budget.for_shard(size(file), total));
+        let found = ingest::read_osm(
+            file,
+            &request.temp_dir,
+            request.threads,
+            pipeline,
+            profile,
+            control,
+            Some(area.clone()),
+            budget.as_ref(),
+            Some(ingest::Share::Part(own)),
+            Some(order.clone()),
+            progress,
+            warnings,
+        )
+        .map_err(|error| {
+            if control.is_cancelled() {
+                error
+            } else {
+                format!("{}: {error}", file.display())
+            }
+        })?;
+        pipeline.sync()?;
+        header = header.or(found);
+    }
+    let incomplete = *incomplete.lock().unwrap_or_else(|e| e.into_inner());
+    warnings.extend(incomplete.warning());
+    Ok(header)
 }
 
 /// Experiment (spatial sharding): the shards' bytes together, which the sort

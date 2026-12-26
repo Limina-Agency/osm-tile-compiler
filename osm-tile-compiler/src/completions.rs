@@ -366,6 +366,17 @@ pub(crate) const COMMANDS: &[Command] = &[
         ],
     },
     Command {
+        name: "pbf-split",
+        about: "Split a PBF into parts that small areas compile from",
+        arguments: File,
+        options: &[
+            ("--output", File),
+            ("--parts", Text),
+            ("--threads", Text),
+            ("--json", Flag),
+        ],
+    },
+    Command {
         name: "changed-area",
         about: "Write where change files change the map",
         arguments: File,

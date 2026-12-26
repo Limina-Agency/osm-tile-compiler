@@ -108,6 +108,7 @@ fn mvt_geometry(commands: &[u64]) -> String {
 
 /// One decoded feature: its identity and attributes, and its geometry, each
 /// as canonical text.
+#[derive(Debug)]
 pub struct Feature {
     pub attributes: String,
     pub geometry: String,

@@ -2,7 +2,8 @@
 //! that have no PBF tools of their own: [`run_pbf_info`] reads a file's
 //! header, [`run_pbf_merge`] merges extracts, [`run_pbf_clip`] cuts a box or
 //! polygon out of one, optionally keeping only what a tag filter accepts,
-//! and [`run_changed_area`] says where a set of change files changes the map.
+//! [`run_pbf_split`] cuts one into parts that small areas compile from, and
+//! [`run_changed_area`] says where a set of change files changes the map.
 //!
 //! Each takes a request that deserializes from the worker's JSON, reports
 //! progress as (stage, message, fraction of the stage) and stops with
@@ -13,6 +14,7 @@ mod changed_area;
 mod clip;
 mod info;
 mod merge;
+mod split;
 
 pub use changed_area::{
     ChangedAreaReport, ChangedAreaRequest, ChangedTilesSummary, run_changed_area,
@@ -20,6 +22,7 @@ pub use changed_area::{
 pub use clip::{PbfClipReport, PbfClipRequest, PbfReferences, run_pbf_clip};
 pub use info::{PbfInfoReport, PbfInfoRequest, run_pbf_info};
 pub use merge::{PbfMergeReport, PbfMergeRequest, run_pbf_merge};
+pub use split::{PbfSplitReport, PbfSplitRequest, run_pbf_split};
 
 use crate::CompileError;
 use crate::control::RemoveOnDrop;

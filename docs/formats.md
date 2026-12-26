@@ -85,7 +85,7 @@ returns the same:
 New kinds and formats are added to its lists without a version change.
 
 The command line's `--json` output (`compile`, `inspect`, `verify`,
-`osm-layers`, `osm-tags`, `pbf-info`, `pbf-merge`, `pbf-clip`, `changed-area`,
+`osm-layers`, `osm-tags`, `pbf-info`, `pbf-merge`, `pbf-clip`, `pbf-split`, `changed-area`,
 `data-tiles`, `tile-sizes`, `style`, `capabilities`) carries no version. It follows the crate's semantic versioning.
 
 Scratch directories (`.osm-tile-compiler-scratch`) are removed after every

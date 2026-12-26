@@ -98,11 +98,16 @@ pub(crate) fn profile_route_relation<T: TagLookup + ?Sized>(tags: &T) -> bool {
 /// assembles, or one whose memberships the profile reads. Pass 1 drops the
 /// rest (in Poland 40% of the relations and two thirds of their members:
 /// bus and bicycle routes, restrictions, public transport).
-fn read_stage_relation(tags: &TagsRef<'_>) -> bool {
+pub(crate) fn read_stage_relation(tags: &TagsRef<'_>) -> bool {
+    is_area_relation(tags) || profile_relation_tags_eligible(tags)
+}
+
+/// Whether the read stage joins the relation's member ways into an area.
+pub(crate) fn is_area_relation<T: TagLookup + ?Sized>(tags: &T) -> bool {
     matches!(
-        tags.get("type"),
+        tags.tag("type"),
         Some("multipolygon" | "boundary" | "land_area")
-    ) || profile_relation_tags_eligible(tags)
+    )
 }
 
 pub(super) fn java_parse_round_int(value: &str) -> Option<i32> {
@@ -138,11 +143,22 @@ struct ProfileMembershipIndex {
     /// search for a way, which most ways end empty-handed, reads less.
     way_ids: Vec<i64>,
     entries: Vec<ProfileMembership>,
+    /// Where Java's binary search lands in the whole input's array, when this
+    /// read holds only some of its relations.
+    global: Option<GlobalOrder>,
+}
+
+/// What a read of part of an input knows of the whole input's membership
+/// array. Java's binary search lands on a position in the whole array, so a
+/// part holding fewer relations would order a way's memberships differently
+/// without it.
+#[derive(Debug, Clone)]
+pub(crate) enum GlobalOrder {
     /// Experiment (spatial sharding): the way IDs of every profile membership
-    /// in the whole input, sorted. Java's binary search lands on a position
-    /// in the whole array, so a shard holding fewer relations would order a
-    /// way's memberships differently without it.
-    global: Option<Arc<Vec<i64>>>,
+    /// in the whole input, sorted.
+    Keys(Arc<Vec<i64>>),
+    /// A split extract's: where the search lands, for each way.
+    Hits(Arc<crate::split_extract::RouteOrder>),
 }
 
 // Java Arrays.binarySearch returns the first midpoint it hits in the full
@@ -233,7 +249,10 @@ impl ProfileMembershipIndex {
         let hit = match &self.global {
             // The run of this way's memberships is the same in the shard as in
             // the whole input; only its position in the array differs.
-            Some(global) if upper > lower => {
+            Some(GlobalOrder::Hits(order)) => {
+                (upper > lower).then(|| lower + order.hit(way_id).min(upper - lower - 1))
+            }
+            Some(GlobalOrder::Keys(global)) if upper > lower => {
                 let global_lower = global.partition_point(|id| *id < way_id);
                 let global_upper = global.partition_point(|id| *id <= way_id);
                 if global_upper - global_lower != upper - lower {
@@ -396,6 +415,70 @@ pub(crate) struct Ownership {
     pub deferred: Arc<Mutex<HashSet<i64>>>,
 }
 
+/// Which objects one file of a split extract renders, of those that several
+/// of the files read hold: see [`crate::split_extract`].
+#[derive(Debug, Clone)]
+pub(crate) struct PartOwnership {
+    /// The boxes of the parts this compile reads, in the order read.
+    pub boxes: Arc<Vec<crate::split_extract::PartBox>>,
+    /// The part's position among them; for the wide file, read last, their
+    /// number.
+    pub number: usize,
+    /// The area relations rendered so far. Each file that holds one holds it
+    /// complete, so the first renders it.
+    pub relations: Arc<Mutex<HashSet<i64>>>,
+    /// The ways and relations skipped so far, for one warning at the end.
+    pub incomplete: Arc<Mutex<Incomplete>>,
+}
+
+/// How many objects a read skipped because the extract lacks parts of them.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Incomplete {
+    pub ways: usize,
+    pub relations: usize,
+}
+
+impl Incomplete {
+    pub(crate) fn warning(self) -> Option<String> {
+        let Self { ways, relations } = self;
+        (ways > 0 || relations > 0).then(|| {
+            format!(
+                "skipped incomplete source geometries: {ways} ways with nodes missing \
+                 from the extract, {relations} relations whose rings could not be assembled"
+            )
+        })
+    }
+}
+
+impl PartOwnership {
+    /// A node belongs to the part whose box it is in: only there are all the
+    /// ways through it.
+    fn owns_node(&self, lat: f64, lng: f64) -> bool {
+        self.boxes
+            .get(self.number)
+            .is_some_and(|area| crate::split_extract::box_holds(area, lat, lng))
+    }
+
+    /// A way belongs to the first part read that has one of its nodes, or
+    /// else to the wide file. A file can hold a way without either, to
+    /// complete an area relation, but not all of the way's relations then.
+    fn owns_way(&self, coords: &[Coord<f64>]) -> bool {
+        let first = self.boxes.iter().position(|area| {
+            coords
+                .iter()
+                .any(|c| crate::split_extract::box_holds(area, c.y, c.x))
+        });
+        first.unwrap_or(self.boxes.len()) == self.number
+    }
+}
+
+/// The share of the input's objects a read renders.
+#[derive(Debug, Clone)]
+pub(crate) enum Share {
+    Shard(Ownership),
+    Part(PartOwnership),
+}
+
 impl Ownership {
     fn owns(&self, lat: f64, lng: f64) -> bool {
         match &self.polygon {
@@ -508,9 +591,9 @@ pub(super) struct Index {
     area: Option<InputArea>,
     /// `area` rounded outwards to whole 1e-7 degrees, for the node store.
     area_boxes: Vec<DecimicroBox>,
-    /// Experiment: the shard this read renders, or every object.
-    own: Option<Ownership>,
-    /// Experiment: sources not rendered because another shard owns them.
+    /// The share of the objects this read renders, or `None` for all.
+    own: Option<Share>,
+    /// Sources not rendered because they are in another read's share.
     foreign: AtomicUsize,
 }
 
@@ -637,8 +720,8 @@ pub fn read_osm<P: Profile>(
     control: &Control,
     area: Option<InputArea>,
     budget: Option<&crate::resources::Budget>,
-    own: Option<Ownership>,
-    global_memberships: Option<Arc<Vec<i64>>>,
+    own: Option<Share>,
+    global_memberships: Option<GlobalOrder>,
     progress: &mut dyn FnMut(&str),
     warnings: &mut Vec<String>,
 ) -> Result<Option<PbfFileHeader>, String> {
@@ -673,8 +756,8 @@ pub(crate) fn render_osm<P: Profile>(
     control: &Control,
     area: Option<InputArea>,
     budget: Option<&crate::resources::Budget>,
-    own: Option<Ownership>,
-    global_memberships: Option<Arc<Vec<i64>>>,
+    own: Option<Share>,
+    global_memberships: Option<GlobalOrder>,
     progress: &mut dyn FnMut(&str),
     on_tail: &mut dyn FnMut(),
     warnings: &mut Vec<String>,
@@ -817,25 +900,29 @@ pub(crate) fn render_osm<P: Profile>(
         "outside_ways":index.outside_ways.load(Ordering::Relaxed),
         "skipped_node_references":index.skipped_node_references.load(Ordering::Relaxed)})
     );
-    if index.own.is_some() {
+    if matches!(index.own, Some(Share::Shard(_))) {
         eprintln!(
             "{}",
             serde_json::json!({"shard_foreign_sources": index.foreign.load(Ordering::Relaxed)})
         );
     }
-    let missing_ways = index.missing_ways.load(Ordering::Relaxed);
-    let missing_relations = index.missing_relations.load(Ordering::Relaxed);
+    let incomplete = Incomplete {
+        ways: index.missing_ways.load(Ordering::Relaxed),
+        relations: index.missing_relations.load(Ordering::Relaxed),
+    };
+    match &index.own {
+        Some(Share::Part(own)) => {
+            let mut all = lock(&own.incomplete);
+            all.ways += incomplete.ways;
+            all.relations += incomplete.relations;
+        }
+        _ => warnings.extend(incomplete.warning()),
+    }
     // Every job has finished, so this was the last reference: the node store
     // goes now, not when the compile ends. It is the extract's biggest scratch
     // file (about 2× the extract) and nothing after this stage reads it.
     drop(index);
     drop(node_store_dir);
-    if missing_ways > 0 || missing_relations > 0 {
-        warnings.push(format!(
-            "skipped incomplete source geometries: {missing_ways} ways with nodes missing \
-             from the extract, {missing_relations} relations whose rings could not be assembled"
-        ));
-    }
     Ok(header)
 }
 
@@ -853,6 +940,25 @@ pub(crate) fn global_membership_keys(pbf: &Path, temp: &Path) -> Result<Vec<i64>
     Ok(ProfileMembershipIndex::keys(
         prepared.supported_relations.iter(),
     ))
+}
+
+/// Where Java's binary search over the sorted `keys` of
+/// [`global_membership_keys`] lands among each way's memberships, for the
+/// ways with several.
+pub(crate) fn route_order(keys: &[i64]) -> crate::split_extract::RouteOrder {
+    let mut hits = Vec::new();
+    let mut lower = 0;
+    for run in keys.chunk_by(|a, b| a == b) {
+        let upper = lower + run.len();
+        if run.len() > 1
+            && let Some(hit) = java_duplicate_key_hit(keys.len(), lower, upper)
+        {
+            let hit = u32::try_from(hit - lower).expect("a way's memberships fit u32");
+            hits.push((run[0], hit));
+        }
+        lower = upper;
+    }
+    crate::split_extract::RouteOrder::new(hits)
 }
 
 /// The directory under the scratch directory where `osm_pbf_ingest` keeps a
@@ -1034,22 +1140,45 @@ impl<P> Job<P> {
 }
 
 impl Index {
-    /// Experiment: whether this read renders an object anchored here.
+    /// Whether this read renders a node here, or for a shard, any object
+    /// anchored here.
     fn owns(&self, lat: f64, lng: f64) -> bool {
-        let owned = self.own.as_ref().is_none_or(|own| own.owns(lat, lng));
+        self.tally(match &self.own {
+            None => true,
+            Some(Share::Shard(own)) => own.owns(lat, lng),
+            Some(Share::Part(own)) => own.owns_node(lat, lng),
+        })
+    }
+
+    /// Whether this read renders a way.
+    fn owns_way(&self, coords: &[Coord<f64>]) -> bool {
+        match &self.own {
+            Some(Share::Part(own)) => self.tally(own.owns_way(coords)),
+            _ => self.owns(coords[0].y, coords[0].x),
+        }
+    }
+
+    fn tally(&self, owned: bool) -> bool {
         if !owned {
             self.foreign.fetch_add(1, Ordering::Relaxed);
         }
         owned
     }
 
-    /// Experiment: whether this read renders `relation`, anchored at the first
-    /// node of its first member way this read holds. A shard extract holds
-    /// area relations complete, so every shard that holds one finds the same
-    /// anchor.
+    /// Whether this read renders `relation`. A part renders what no file read
+    /// before it did. A shard goes by the first node of the relation's first
+    /// member way this read holds: a shard extract holds area relations
+    /// complete, so every shard that holds one finds the same anchor.
     fn owns_relation(&self, relation: &NormalizedRelation, member_ways: &MemberWays) -> bool {
-        let Some(own) = &self.own else {
-            return true;
+        let own = match &self.own {
+            None => return true,
+            Some(Share::Part(own)) => {
+                return self.relation_way_ids(relation).is_some_and(|way_ids| {
+                    self.relation_in_area(&way_ids, member_ways)
+                        && self.tally(lock(&own.relations).insert(relation.relation_id))
+                });
+            }
+            Some(Share::Shard(own)) => own,
         };
         let area = relation
             .tags
@@ -1267,7 +1396,7 @@ impl Index {
             {
                 continue;
             }
-            if !self.owns(coords[0].y, coords[0].x) {
+            if !self.owns_way(&coords) {
                 continue;
             }
             let source = Source {
@@ -1306,15 +1435,11 @@ impl Index {
         Ok(())
     }
 
-    /// Joins and nests the relation's member rings, if it is an area relation.
-    fn relation(
-        &self,
-        relation: &NormalizedRelation,
-        member_ways: &MemberWays,
-    ) -> Result<Option<Source>, String> {
-        let kind = relation.tags.get("type").unwrap_or("");
-        if !matches!(kind, "multipolygon" | "boundary" | "land_area") {
-            return Ok(None);
+    /// An area relation's member ways, in member order; `None` for another
+    /// relation or one without ways.
+    fn relation_way_ids(&self, relation: &NormalizedRelation) -> Option<Vec<i64>> {
+        if !is_area_relation(&relation.tags) {
+            return None;
         }
         let way_ids = relation
             .members
@@ -1322,9 +1447,21 @@ impl Index {
             .filter(|m| m.member_type == RelationMemberType::Way)
             .map(|m| m.member_id)
             .collect::<Vec<_>>();
-        if way_ids.is_empty() || !self.relation_in_area(&way_ids, member_ways) {
+        (!way_ids.is_empty()).then_some(way_ids)
+    }
+
+    /// Joins and nests the relation's member rings, if it is an area relation.
+    fn relation(
+        &self,
+        relation: &NormalizedRelation,
+        member_ways: &MemberWays,
+    ) -> Result<Option<Source>, String> {
+        let Some(way_ids) = self
+            .relation_way_ids(relation)
+            .filter(|way_ids| self.relation_in_area(way_ids, member_ways))
+        else {
             return Ok(None);
-        }
+        };
         let Some(geometry) = assemble_area(
             way_ids,
             |id| member_ways.nodes(id),
