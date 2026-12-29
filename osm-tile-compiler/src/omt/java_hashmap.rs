@@ -42,11 +42,11 @@ fn java_long_spread_hash(value: i64) -> i32 {
 /// Return indices of first occurrences in the order Java 21's default
 /// `HashMap.values()` would visit their partitions after `computeIfAbsent`,
 /// as `Collectors.groupingBy` fills it.
-pub(super) fn grouping_by_partition_order(partitions: &[String]) -> Vec<usize> {
+pub(super) fn grouping_by_partition_order<S: AsRef<str>>(partitions: &[S]) -> Vec<usize> {
     let mut map = JavaHashMap::new(
         partitions,
-        |key: &String| java_spread_hash(key),
-        |a: &String, b: &String| java_string_compare(a, b),
+        |key: &S| java_spread_hash(key.as_ref()),
+        |a: &S, b: &S| java_string_compare(a.as_ref(), b.as_ref()),
         0,
     );
     for index in 0..partitions.len() {

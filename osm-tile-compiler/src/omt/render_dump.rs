@@ -289,14 +289,16 @@ impl Reader<'_> {
     }
     fn feature(&mut self) -> Feature {
         let id = self.u64();
-        let layer = self.str();
+        let layer = self.str().into();
         let geometry = self.geometry();
         let osm_outline_projection = self.u8() != 0;
         let world_point = (self.u8() != 0).then(|| self.coords()[0]);
         let attrs = (0..self.u64())
-            .map(|_| (self.str(), self.value()))
+            .map(|_| (self.str().into(), self.value()))
             .collect();
-        let attr_minzoom = (0..self.u64()).map(|_| (self.str(), self.u8())).collect();
+        let attr_minzoom = (0..self.u64())
+            .map(|_| (self.str().into(), self.u8()))
+            .collect();
         let (min_zoom, max_zoom) = (self.u8(), self.u8());
         let (buffer_pixels, min_size, min_size_at_max_zoom) = (self.f64(), self.f64(), self.f64());
         let min_size_source_geometry = (self.u8() != 0).then(|| self.geometry());

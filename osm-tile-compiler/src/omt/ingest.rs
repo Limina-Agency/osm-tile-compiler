@@ -371,6 +371,17 @@ fn junction_ordinal(id: i64) -> u64 {
 fn relation_ordinal(id: i64) -> u64 {
     (4 << RANK_SHIFT) | ((id as u64) << 1)
 }
+/// The ordinal of the source whose features have ID `id` (`encoded_id`), but
+/// for a way's second view and a node's junction. None for a supplement's.
+pub(super) fn ordinal_of_feature_id(id: u64) -> Option<u64> {
+    let object = (id / 10) as i64;
+    match id % 10 {
+        1 => Some(node_ordinal(object)),
+        2 => Some(way_ordinal(object)),
+        3 => Some(relation_ordinal(object)),
+        _ => None,
+    }
+}
 
 /// Experiment (spatial sharding): the part of the world whose objects this
 /// read renders, west and south inclusive, east and north exclusive. An

@@ -18,11 +18,12 @@
 //! gives the rings in the order and with the start `build` gives them:
 //! `OverlayOp`'s edge order, or `BufferBuilder`'s subgraphs from the lowest
 //! node. Anything else (segments that touch, overlap, share a vertex, a
-//! crossing that falls on a vertex, a star that does not alternate) returns
-//! `None`, and the caller runs `node_float` and `build`.
+//! crossing that falls on a vertex, a star that does not alternate) is refused,
+//! and the caller runs `node_at` with the nodes found here, then `build`.
 
+use super::super::polygon_validity::sweep_order;
 use super::graph::{edge_end_order, place_free_holes};
-use super::noding::{along, intersections, key};
+use super::noding::{Nodes, along, intersections, key};
 use super::*;
 
 struct Segment {
@@ -158,7 +159,12 @@ struct Scratch {
     sweep_boxes: Vec<[f64; 4]>,
     near: Vec<u32>,
     first_segment: Vec<u32>,
-    sweep: Vec<u32>,
+    /// `sweep_order` of the segments.
+    sweep: Vec<u128>,
+    /// The nodes of the pairs that meet in any other way than a crossing.
+    touches: Vec<(u32, Point)>,
+    /// Whether every pair of segments has been looked at.
+    swept: bool,
     crossings: Vec<Crossing>,
     keys: Vec<(u64, u64)>,
     on_segment: Vec<(u32, u32)>,
@@ -180,8 +186,30 @@ thread_local! {
     static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::default();
 }
 
-pub(super) fn trace(curves: &[Curve], mode: Mode) -> Option<MultiPolygon<f64>> {
-    trace_counted(curves, mode, false)
+/// The traced polygons, or else the nodes of the curves' segments, as
+/// `node_float` would find them, if the search for them came to its end.
+pub(super) fn trace(curves: &[Curve], mode: Mode) -> Result<MultiPolygon<f64>, Option<Nodes>> {
+    trace_counted(curves, mode, false).ok_or_else(|| {
+        SCRATCH.with_borrow(|scratch| {
+            if !scratch.swept {
+                return None;
+            }
+            let crossings = scratch.crossings.iter();
+            let crossed = crossings.flat_map(|c| c.segments.map(|segment| (segment, c.point)));
+            let nodes = scratch.touches.iter().copied().chain(crossed);
+            let nodes = nodes.collect::<Vec<_>>();
+            // They are not in the order `node_float` finds them, which only
+            // tells between equal points with zeros of either sign.
+            let negative_zero = |v: f64| v == 0.0 && v.is_sign_negative();
+            if nodes
+                .iter()
+                .any(|(_, p)| p.iter().any(|&v| negative_zero(v)))
+            {
+                return None;
+            }
+            Some(Nodes::new(nodes))
+        })
+    })
 }
 
 /// [`trace`] for curves that never meet, and `None` for any that cross:
@@ -313,6 +341,7 @@ fn trace_inner(
     apart_only: bool,
     scratch: &mut Scratch,
 ) -> Option<MultiPolygon<f64>> {
+    scratch.swept = false;
     if curves.is_empty() {
         return None;
     }
@@ -323,6 +352,8 @@ fn trace_inner(
         near,
         first_segment,
         sweep,
+        touches,
+        swept,
         crossings,
         keys,
         on_segment,
@@ -347,6 +378,7 @@ fn trace_inner(
     segment_boxes.clear();
     first_segment.clear();
     boxes.clear();
+    touches.clear();
     for (c, curve) in curves.iter().enumerate() {
         let points = &curve.points;
         if points.len() < 4 || points.first() != points.last() || curve.delta.abs() != 1 {
@@ -366,8 +398,16 @@ fn trace_inner(
                 Orientation::CounterClockwise => left_turns += 1,
                 Orientation::Clockwise => right_turns += 1,
                 Orientation::Collinear => {
-                    if intersections(previous, a, a, b).len() > 1 {
-                        return refuse(1);
+                    let found = intersections(previous, a, a, b);
+                    if found.len() > 1 {
+                        if apart_only {
+                            return refuse(1);
+                        }
+                        let of = segments.len();
+                        let before = if index == 0 { of + n - 1 } else { of - 1 };
+                        for segment in [before, of] {
+                            touches.extend(found.iter().map(|&p| (segment as u32, p)));
+                        }
                     }
                 }
             }
@@ -397,9 +437,10 @@ fn trace_inner(
     let (segments, first_segment, boxes) = (&*segments, &*first_segment, &*boxes);
     let segment_boxes = &*segment_boxes;
     crossings.clear();
+    let mut touching = !touches.is_empty();
     // Every pair of segments whose boxes meet, the one `node_float` sorts
     // first as the first.
-    let pair = |i: usize, j: usize, crossings: &mut Vec<Crossing>| -> Option<()> {
+    let mut pair = |i: usize, j: usize, crossings: &mut Vec<Crossing>| -> Option<()> {
         let (s, t) = (&segments[i], &segments[j]);
         if s.curve == t.curve {
             let (lo, hi) = (s.index.min(t.index), s.index.max(t.index));
@@ -411,8 +452,16 @@ fn trace_inner(
         }
         match meet(s.a, s.b, t.a, t.b) {
             Meeting::Apart => Some(()),
-            Meeting::Touching => refuse(2),
-            Meeting::Degenerate => refuse(3),
+            Meeting::Touching | Meeting::Degenerate if apart_only => refuse(2),
+            // The rest of the pairs only for the nodes.
+            Meeting::Touching | Meeting::Degenerate => {
+                touching = true;
+                let found = intersections(s.a, s.b, t.a, t.b);
+                for segment in [i, j] {
+                    touches.extend(found.iter().map(|&p| (segment as u32, p)));
+                }
+                Some(())
+            }
             Meeting::Proper(point, leftwards) => {
                 crossings.push(Crossing {
                     point,
@@ -456,21 +505,28 @@ fn trace_inner(
         }
     } else {
         sweep.clear();
-        sweep.extend(0..segments.len() as u32);
-        sweep.sort_by(|&i, &j| {
-            segment_boxes[i as usize][0].total_cmp(&segment_boxes[j as usize][0])
-        });
+        sweep.extend(
+            segment_boxes
+                .iter()
+                .zip(0..)
+                .map(|(b, i)| sweep_order(b[0], i)),
+        );
+        sweep.sort_unstable();
         sweep_boxes.clear();
-        sweep_boxes.extend(sweep.iter().map(|&i| segment_boxes[i as usize]));
+        sweep_boxes.extend(sweep.iter().map(|&k| segment_boxes[k as u32 as usize]));
         for (position, of) in sweep_boxes.iter().enumerate() {
             let rest = &sweep_boxes[position + 1..];
             let reach = rest.iter().position(|b| b[0] > of[1]).unwrap_or(rest.len());
             let count = gather(of, &rest[..reach], near);
             for &offset in &near[..count] {
-                let j = sweep[position + 1 + offset as usize];
-                pair(sweep[position] as usize, j as usize, crossings)?;
+                let j = sweep[position + 1 + offset as usize] as u32;
+                pair(sweep[position] as u32 as usize, j as usize, crossings)?;
             }
         }
+    }
+    *swept = true;
+    if touching {
+        return refuse(3);
     }
     if crossings.is_empty() {
         return trace_apart(curves, mode, boxes);

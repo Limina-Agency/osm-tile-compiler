@@ -130,7 +130,7 @@ impl Selection {
         if self.dropped_names.is_empty() {
             return;
         }
-        let keep = |key: &String| !key.starts_with("name:") || !self.dropped_names.contains(key);
+        let keep = |key: &str| !key.starts_with("name:") || !self.dropped_names.contains(key);
         feature.attrs.retain(|key, _| keep(key));
         feature.attr_minzoom.retain(|key, _| keep(key));
     }

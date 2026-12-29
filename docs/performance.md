@@ -186,8 +186,8 @@ some 30,000 runs, and those used to be merged twice in full (30,000 to 235
 to 2) before the final merge.
 
 The buffers grow only as far as the compile needs to end with about 288
-runs (96 before). The compile expects to spill three times its input PBF's size (2.5 to
-2.9 for the extracts measured here); once the workers have spilled 16 runs
+runs (96 before). The compile expects to spill twice its input PBF's size (1.7 to
+1.9 for the extracts measured here, 2.5 to 2.9 before "Sorting and merging by feature and tile" below); once the workers have spilled 16 runs
 between them, each worker's next buffer holds the bytes still expected,
 spread over the runs left to 288. Near and past the estimate, a quarter of
 what was spilled is taken to be still to come. A buffer at most doubles at
@@ -464,6 +464,37 @@ directory, sampled every 0.1 s.
 - What is left is mostly coordinates, which zstd barely shrinks (138 MiB of
   varints to 118 MiB, before closing points were left out). Splitting x from y, or low from high bytes, saved under 2%;
   256 KiB blocks save 2.5% and cost each open reader four times the memory.
+
+### Sorting and merging by feature and tile
+
+Since 2026-12-23. A feature that falls in several tiles gives each of them a
+record, and the records differ only in their geometry. Three changes use that:
+
+- A sort buffer holds what a feature's records share (layer, sort key, IDs and
+  attributes) once, and each record points back to it. A record's frame takes
+  about 42 bytes instead of 65, so a buffer holds more records and the sort
+  spills fewer runs. Coordinates are encoded straight into the buffer.
+- A run names the tile and layer once for each group of records, and leaves
+  out the source ordinals that follow from the OSM IDs. A record's place in
+  the sort takes about 1.9 bytes of a run instead of 3.8.
+- The final merge hands each encoder thread a whole tile, as pieces of the
+  runs' decoded blocks, and the thread merges the tile's records. The one
+  thread that merged every record used to be 12 s of Poland's CPU time.
+
+Measured on 2026-12-23 in a cloud container (4 vCPU, 15 GiB, Linux), 4
+threads, `--omit-sources all`. Every archive is byte-identical to main's.
+
+| Compile | Build | CPU | Sort and spill | Run decoding | Merging | Encoding | Raw frames |
+|---|---|---|---|---|---|---|---|
+| Poland (2.45 GB) | before | 588 s | 31.7 s | 22.5 s | 12.2 s | 229 s | 6.7 GB |
+| | after | 513 s | 28.0 s | 13.5 s | 3.2 s | 187 s | 4.3 GB |
+| Małopolskie, Europe's buffers | before | 53.2 s | 3.3 s | 2.1 s | 0.8 s | 18.0 s | 604 MB |
+| | after | 49.1 s | 1.9 s | 1.3 s | 0.1 s | 16.8 s | 387 MB |
+
+- Poland is one run each; Małopolskie is the median of five, interleaved.
+- With Europe's buffers (250 MB a worker) Małopolskie's peak RSS went from
+  1425 to 975 MiB.
+- The runs take 162 MB on disk for Małopolskie instead of 178.
 
 ## Building levels
 

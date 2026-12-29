@@ -3,12 +3,12 @@
 
 use geo::Orientation;
 
-use super::super::polygon_validity::total_order;
+use super::super::polygon_validity::{sweep_order, total_order};
 use super::java_math::java_round;
 use super::{MAX_SEGMENTS, PIXEL, Point, distance, orientation, point_to_segment};
 
 /// A point as an integer that orders by x, then y.
-fn point_order(p: Point) -> u128 {
+pub(super) fn point_order(p: Point) -> u128 {
     u128::from(total_order(p[0])) << 64 | u128::from(total_order(p[1]))
 }
 
@@ -23,10 +23,11 @@ fn point_of_order(order: u128) -> Point {
 
 /// Points to insert into segments: `(segment, point)`, by segment, those of
 /// one segment in the order they were found.
-struct Insertions(Vec<(u32, Point)>);
+#[cfg_attr(test, derive(Clone))]
+pub(super) struct Nodes(Vec<(u32, Point)>);
 
-impl Insertions {
-    fn new(mut found: Vec<(u32, Point)>) -> Self {
+impl Nodes {
+    pub(super) fn new(mut found: Vec<(u32, Point)>) -> Self {
         found.sort_by_key(|&(segment, _)| segment);
         Self(found)
     }
@@ -69,10 +70,10 @@ impl Sweep {
         let mut keyed = unsorted
             .iter()
             .zip(0..)
-            .map(|(b, i)| (total_order(b[0]), i))
-            .collect::<Vec<(u64, u32)>>();
+            .map(|(b, i)| sweep_order(b[0], i))
+            .collect::<Vec<_>>();
         keyed.sort_unstable();
-        let order = keyed.into_iter().map(|(_, i)| i).collect::<Vec<_>>();
+        let order = keyed.into_iter().map(|k| k as u32).collect::<Vec<_>>();
         let boxes = order.iter().map(|&i| unsorted[i as usize]).collect();
         Self { boxes, order }
     }
@@ -80,20 +81,24 @@ impl Sweep {
     /// `visit(i, j)` for every pair of segments whose boxes are within
     /// `tolerance` of each other, until it returns false.
     fn pairs(&self, tolerance: f64, mut visit: impl FnMut(usize, usize) -> bool) {
+        // The segments near the one at `position`: few of those the sweep
+        // passes are, so they are gathered without branching on each.
+        let mut near = vec![0u32; self.boxes.len()];
         for (position, first) in self.boxes.iter().enumerate() {
             let max_x = first[1] + tolerance;
             let (lo_y, hi_y) = (first[2] - tolerance, first[3] + tolerance);
-            for (offset, second) in self.boxes[position + 1..].iter().enumerate() {
+            let rest = position + 1..;
+            let mut count = 0;
+            for (second, &j) in self.boxes[rest.clone()].iter().zip(&self.order[rest]) {
                 if second[0] > max_x {
                     break;
                 }
-                if second[3] < lo_y || second[2] > hi_y {
-                    continue;
-                }
-                let (i, j) = (self.order[position], self.order[position + 1 + offset]);
-                if !visit(i as usize, j as usize) {
-                    return;
-                }
+                near[count] = j;
+                count += usize::from(!((second[3] < lo_y) | (second[2] > hi_y)));
+            }
+            let i = self.order[position] as usize;
+            if !near[..count].iter().all(|&j| visit(i, j as usize)) {
+                return;
             }
         }
     }
@@ -104,7 +109,7 @@ impl Sweep {
 /// and two segments that are not adjacent in one string may share a vertex
 /// only where it ends both strings. `None` beyond the size bound.
 ///
-/// `split` is given for the output of [`node_float`]: the segments, as
+/// `split` is given for the output of [`node_float_split`]: the segments, as
 /// `(string, index)`, that are not whole segments of the curves. Two whole
 /// segments cannot make the noding invalid, so only pairs with one of `split`
 /// are tested. The noder saw the two in the same order, with the same result:
@@ -259,6 +264,20 @@ pub(super) fn intersections(p1: Point, p2: Point, q1: Point, q2: Point) -> Hits 
     {
         return Hits::NONE;
     }
+    // Neighbours on a curve, most of the pairs a sweep finds: where they turn
+    // at the end they share, that is their one point.
+    let shared = if p2 == q1 {
+        Some((p2, q2))
+    } else if p1 == q2 {
+        Some((p1, q1))
+    } else {
+        None
+    };
+    if let Some((point, other)) = shared
+        && orientation(p1, p2, other) != Orientation::Collinear
+    {
+        return Hits::one(point);
+    }
     let same = |a: Orientation, b: Orientation| a != Orientation::Collinear && a == b;
     let pq1 = orientation(p1, p2, q1);
     let pq2 = orientation(p1, p2, q2);
@@ -364,22 +383,44 @@ pub(super) struct Curve {
 }
 
 /// A noded edge: the coordinates from one node to the next.
+#[cfg_attr(test, derive(Clone, PartialEq))]
 pub(super) struct Noded {
     pub(super) points: Vec<Point>,
     pub(super) delta: i64,
 }
 
 /// MCIndexNoder with IntersectionAdder: the noded substrings of each curve.
+#[cfg(test)]
 pub(super) fn node_float(curves: &[Curve]) -> Option<Vec<Noded>> {
-    node_float_split(curves).map(|(noded, _)| noded)
+    node_float_split(curves, None).map(|(noded, _)| noded)
 }
 
 /// Segments of noded strings, as `(string, index)`.
 pub(super) type SegmentIds = Vec<(u32, u32)>;
 
-/// [`node_float`], and which segments of the substrings, as `(string, index)`,
+/// `node_float`, and which segments of the substrings, as `(string, index)`,
 /// are only part of a segment of the curves.
-pub(super) fn node_float_split(curves: &[Curve]) -> Option<(Vec<Noded>, SegmentIds)> {
+///
+/// `known` are the nodes, where the tracer has found them.
+pub(super) fn node_float_split(
+    curves: &[Curve],
+    known: Option<Nodes>,
+) -> Option<(Vec<Noded>, SegmentIds)> {
+    let nodes = match known {
+        Some(nodes) => nodes,
+        None => find_nodes(curves)?,
+    };
+    Some(split_curves(curves, nodes))
+}
+
+/// Whether a curve has segments to node.
+fn is_ring(curve: &Curve) -> bool {
+    curve.points.len() >= 4 && curve.points.first() == curve.points.last()
+}
+
+/// Where the segments of the curves meet. They are numbered through all
+/// curves that are rings.
+fn find_nodes(curves: &[Curve]) -> Option<Nodes> {
     struct Segment {
         a: Point,
         b: Point,
@@ -392,15 +433,7 @@ pub(super) fn node_float_split(curves: &[Curve]) -> Option<(Vec<Noded>, SegmentI
             .map(|c| c.points.len().saturating_sub(1))
             .sum(),
     );
-    let mut curve_len = Vec::with_capacity(curves.len());
-    let mut first_segment = Vec::with_capacity(curves.len());
-    for (c, curve) in curves.iter().enumerate() {
-        first_segment.push(segments.len());
-        if curve.points.first() != curve.points.last() || curve.points.len() < 4 {
-            curve_len.push(0);
-            continue;
-        }
-        curve_len.push(curve.points.len() - 1);
+    for (c, curve) in curves.iter().enumerate().filter(|(_, c)| is_ring(c)) {
         for (index, pair) in curve.points.windows(2).enumerate() {
             segments.push(Segment {
                 a: pair[0],
@@ -423,7 +456,7 @@ pub(super) fn node_float_split(curves: &[Curve]) -> Option<(Vec<Noded>, SegmentI
         // IntersectionAdder.isTrivialIntersection
         if found.len() == 1 && s.curve == t.curve {
             let (lo, hi) = (s.index.min(t.index), s.index.max(t.index));
-            let last = curve_len[s.curve] - 1;
+            let last = curves[s.curve].points.len() - 2;
             if hi - lo == 1 || (lo == 0 && hi == last) {
                 return true;
             }
@@ -433,17 +466,20 @@ pub(super) fn node_float_split(curves: &[Curve]) -> Option<(Vec<Noded>, SegmentI
         }
         true
     });
-    let nodes = Insertions::new(nodes);
+    Some(Nodes::new(nodes))
+}
+
+/// The curves split at the nodes, and which segments of the substrings are
+/// only part of a segment of the curves.
+fn split_curves(curves: &[Curve], nodes: Nodes) -> (Vec<Noded>, SegmentIds) {
     let mut taken = 0;
+    let mut first_segment = 0;
     let mut split = Vec::new();
     let mut inner = Vec::<Point>::new();
     let mut output = Vec::with_capacity(curves.len());
-    for (c, curve) in curves.iter().enumerate() {
-        let n = curve_len[c];
-        if n == 0 {
-            continue;
-        }
+    for curve in curves.iter().filter(|curve| is_ring(curve)) {
         let points = &curve.points;
+        let n = points.len() - 1;
         // A vertex is a node where an intersection falls on it, besides the
         // two ends of the string.
         let mut node_vertex = vec![false; n + 1];
@@ -451,7 +487,7 @@ pub(super) fn node_float_split(curves: &[Curve]) -> Option<(Vec<Noded>, SegmentI
         node_vertex[n] = true;
         let from = taken;
         for i in 0..n {
-            for &(_, p) in nodes.take(first_segment[c] + i, &mut taken) {
+            for &(_, p) in nodes.take(first_segment + i, &mut taken) {
                 if p == points[i] {
                     node_vertex[i] = true;
                 } else if p == points[i + 1] {
@@ -464,7 +500,7 @@ pub(super) fn node_float_split(curves: &[Curve]) -> Option<(Vec<Noded>, SegmentI
         let mut again = from;
         for i in 0..n {
             let (a, b) = (points[i], points[i + 1]);
-            let found = nodes.take(first_segment[c] + i, &mut again);
+            let found = nodes.take(first_segment + i, &mut again);
             if !found.is_empty() {
                 inner.clear();
                 inner.extend(found.iter().map(|&(_, p)| p).filter(|&p| p != a && p != b));
@@ -475,8 +511,9 @@ pub(super) fn node_float_split(curves: &[Curve]) -> Option<(Vec<Noded>, SegmentI
             sequence.push((b, node_vertex[i + 1], true));
         }
         split_at_nodes(&sequence, curve.delta, &mut output, Some(&mut split));
+        first_segment += n;
     }
-    Some((output, split))
+    (output, split)
 }
 
 /// `SegmentNodeList.addCollapsedNodes`: the vertices that become nodes
@@ -660,126 +697,226 @@ pub(super) fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> 
         near(q1, i, p0, p1);
         true
     });
-    let round = |p: Point| p.map(java_round);
     // HotPixelIndex: every rounded vertex and intersection is a pixel, and
-    // one added more than once, or for an intersection, is a node. `hot` is
-    // the pixels by x, then y; `hot_node` says which are nodes. Rounding never
-    // gives a negative zero, so equal pixels have equal keys.
-    let vertices = strings.iter().flat_map(|(points, _)| points);
-    let mut added = Vec::with_capacity(2 * nodes.len() + segments.len() + strings.len());
-    added.extend(vertices.map(|&p| point_order(round(p))));
-    for &(_, p) in &nodes {
-        // Twice: a node.
-        added.extend([point_order(round(p)); 2]);
-    }
-    added.sort_unstable();
-    let mut hot = Vec::<Point>::with_capacity(added.len());
-    let mut hot_node = Vec::<bool>::with_capacity(added.len());
-    for same in added.chunk_by(|a, b| a == b) {
-        hot.push(point_of_order(same[0]));
-        hot_node.push(same.len() > 1);
-    }
+    // one added more than once, or for an intersection, is a node.
+    let vertex_count = strings.iter().map(|(points, _)| points.len()).sum();
+    let mut added = Vec::with_capacity(vertex_count + nodes.len());
+    added.extend(strings.iter().flat_map(|(points, _)| points));
+    let nodes = Nodes::new(nodes);
+    added.extend(nodes.0.iter().map(|(_, p)| p));
+    let mut hot = HotPixels::new(&added, vertex_count);
     // computeSegmentSnaps
-    let nodes = Insertions::new(nodes);
-    let (mut taken, mut segment) = (0, 0);
+    let (mut taken, mut segment, mut vertex) = (0, 0, 0);
     // (point, node, vertex): the rounded noded coordinates are the vertices
     // of the snapped strings, hot pixels their inserted nodes. The strings
     // one after another, each up to its entry in `string_ends`.
     let mut snapped = Vec::<(Point, bool, bool)>::with_capacity(segments.len() + strings.len());
+    // The pixel of each entry of `snapped`.
+    let mut pixels = Vec::<u32>::with_capacity(snapped.capacity());
     let mut string_ends = Vec::with_capacity(strings.len());
-    let mut noded = Vec::<Point>::new();
-    let mut extra = Vec::<Point>::new();
-    let mut through = Vec::<Point>::new();
+    // Points with their pixels.
+    let mut noded = Vec::<(Point, u32)>::new();
+    let mut extra = Vec::<(Point, u32)>::new();
+    let mut through = Vec::<u32>::new();
     for (points, _) in &strings {
         // getNodedCoordinates
         noded.clear();
         for pair in points.windows(2) {
+            let first_node = vertex_count + taken;
             let found = nodes.take(segment, &mut taken);
             segment += 1;
             extra.clear();
-            extra.extend(found.iter().map(|&(_, p)| p));
-            extra.extend_from_slice(pair);
+            extra.extend(
+                found
+                    .iter()
+                    .zip(&hot.pixel_of[first_node..])
+                    .map(|(&(_, p), &pixel)| (p, pixel)),
+            );
+            extra.push((pair[0], hot.pixel_of[vertex]));
+            extra.push((pair[1], hot.pixel_of[vertex + 1]));
+            vertex += 1;
             if !found.is_empty() {
-                extra.sort_by(|p, q| along(pair[0], pair[1], *p, *q));
+                extra.sort_by(|p, q| along(pair[0], pair[1], p.0, q.0));
             }
-            for &p in &extra {
-                if noded.last() != Some(&p) {
-                    noded.push(p);
+            for &(p, pixel) in &extra {
+                if noded.last().is_none_or(|last| last.0 != p) {
+                    noded.push((p, pixel));
                 }
             }
         }
-        let mut current = round(noded[0]);
-        snapped.push((current, true, true));
-        let mut r0 = current;
+        // The last vertex starts no segment.
+        vertex += 1;
+        let mut current = noded[0].1;
+        snapped.push((hot.points[current as usize], true, true));
+        pixels.push(current);
         for pair in noded.windows(2) {
-            let (p0, p1) = (pair[0], pair[1]);
-            let r1 = round(p1);
-            let from_rounded = std::mem::replace(&mut r0, r1);
+            let ((p0, from), (p1, to)) = (pair[0], pair[1]);
             // The segment collapsed onto the current vertex.
-            if r1 == current {
+            if to == current {
                 continue;
             }
             // snapSegment: hot pixels the unrounded segment passes through
             // become nodes.
             through.clear();
-            let lo = p0[0].min(p1[0]) - 1.0;
-            let hi = p0[0].max(p1[0]) + 1.0;
-            let (bottom, top) = (p0[1].min(p1[1]) - 1.0, p0[1].max(p1[1]) + 1.0);
-            let first = hot.partition_point(|h| h[0] < lo);
-            for (offset, &pixel) in hot[first..].iter().enumerate() {
-                if pixel[0] > hi {
-                    break;
-                }
-                if pixel[1] >= bottom
-                    && pixel[1] <= top
-                    && pixel != from_rounded
-                    && pixel != r1
-                    && hot_pixel_intersects(pixel, p0, p1)
-                {
+            hot.for_each_near((p0, from), (p1, to), |pixel, centre| {
+                if hot_pixel_intersects(centre, p0, p1) {
                     through.push(pixel);
-                    hot_node[first + offset] = true;
+                }
+            });
+            let r1 = hot.points[to as usize];
+            if !through.is_empty() {
+                let start = hot.points[current as usize];
+                through.sort_by(|&p, &q| {
+                    along(start, r1, hot.points[p as usize], hot.points[q as usize])
+                });
+                for &pixel in &through {
+                    hot.node[pixel as usize] = true;
+                    if pixels.last() != Some(&pixel) {
+                        snapped.push((hot.points[pixel as usize], true, false));
+                        pixels.push(pixel);
+                    }
                 }
             }
-            through.sort_by(|p, q| along(current, r1, *p, *q));
-            through.dedup();
-            for &pixel in &through {
-                if snapped.last().map(|e| e.0) != Some(pixel) {
-                    snapped.push((pixel, true, false));
-                }
-            }
-            match snapped.last_mut() {
+            if pixels.last() == Some(&to) {
                 // A node at the next vertex lies on that vertex.
-                Some(last) if last.0 == r1 => last.2 = true,
-                _ => snapped.push((r1, false, true)),
+                if let Some(last) = snapped.last_mut() {
+                    last.2 = true;
+                }
+            } else {
+                snapped.push((r1, false, true));
+                pixels.push(to);
             }
-            current = r1;
+            current = to;
         }
         string_ends.push(snapped.len());
     }
-    let node_pixels = hot
-        .iter()
-        .zip(&hot_node)
-        .filter(|&(_, &node)| node)
-        .map(|(&pixel, _)| point_order(pixel))
-        .collect::<Vec<_>>();
     let mut output = Vec::new();
     let mut start = 0;
     for (end, (_, delta)) in string_ends.into_iter().zip(&strings) {
-        let sequence = &mut snapped[start..end];
+        let (sequence, pixels) = (&mut snapped[start..end], &pixels[start..end]);
         start = end;
         if sequence.len() < 2 {
             continue;
         }
         // addVertexNodeSnaps, and the string's own end.
         let last = sequence.len() - 1;
-        for (i, entry) in sequence.iter_mut().enumerate() {
-            entry.1 =
-                entry.1 || i == last || node_pixels.binary_search(&point_order(entry.0)).is_ok();
+        for (i, (entry, &pixel)) in sequence.iter_mut().zip(pixels).enumerate() {
+            entry.1 = entry.1 || i == last || hot.node[pixel as usize];
             entry.0 = entry.0.map(|v| v / scale * PIXEL);
         }
         split_at_nodes(sequence, *delta, &mut output, None);
     }
     Some(output)
+}
+
+/// `HotPixelIndex`: the unit pixels centred on rounded points, by x, then y.
+/// An index into `points` stands for a pixel elsewhere.
+struct HotPixels {
+    points: Vec<Point>,
+    /// Which pixels are nodes.
+    node: Vec<bool>,
+    /// The first pixel with the same x as each.
+    column: Vec<u32>,
+    /// The pixel of each point added.
+    pixel_of: Vec<u32>,
+}
+
+impl HotPixels {
+    /// The pixels of `added`. One added more than once is a node, and so is
+    /// that of every point from `first_node` on.
+    fn new(added: &[Point], first_node: usize) -> Self {
+        let mut pixels = Self {
+            points: Vec::with_capacity(added.len()),
+            node: Vec::with_capacity(added.len()),
+            column: Vec::with_capacity(added.len()),
+            pixel_of: vec![0; added.len()],
+        };
+        let rounded = |p: &Point| p.map(java_round);
+        // Tile coordinates are small: such a pixel and an index sort as one
+        // integer. Rounding never gives a negative zero, so equal pixels have
+        // equal keys either way.
+        const BIAS: f64 = 32768.0;
+        let small = |p: &Point| rounded(p).iter().all(|v| (-BIAS..BIAS).contains(v));
+        if added.iter().all(small) {
+            let mut keys = (0u64..)
+                .zip(added)
+                .map(|(i, p)| {
+                    let [x, y] = rounded(p).map(|v| (v + BIAS) as u64);
+                    x << 48 | y << 32 | i
+                })
+                .collect::<Vec<_>>();
+            keys.sort_unstable();
+            for key in keys {
+                let coordinate = |bits: u64| (bits & 0xffff) as f64 - BIAS;
+                let point = [coordinate(key >> 48), coordinate(key >> 32)];
+                pixels.push(point, key as u32 as usize, first_node);
+            }
+        } else {
+            let mut keys = (0usize..)
+                .zip(added)
+                .map(|(i, p)| (point_order(rounded(p)), i))
+                .collect::<Vec<_>>();
+            keys.sort_unstable();
+            for (order, i) in keys {
+                pixels.push(point_of_order(order), i, first_node);
+            }
+        }
+        pixels
+    }
+
+    /// Adds the point `added`, whose pixel is none before the last one.
+    fn push(&mut self, point: Point, added: usize, first_node: usize) {
+        let next = self.points.len() as u32;
+        match self.points.last() {
+            Some(last) if *last == point => {
+                self.node[next as usize - 1] = true;
+                self.pixel_of[added] = next - 1;
+                return;
+            }
+            Some(last) if last[0] == point[0] => {
+                self.column.push(self.column[next as usize - 1]);
+            }
+            _ => self.column.push(next),
+        }
+        self.points.push(point);
+        self.node.push(added >= first_node);
+        self.pixel_of[added] = next;
+    }
+
+    /// `visit` for the pixels, other than its ends' own, that the segment
+    /// between two points, given with their pixels, may pass through: all
+    /// whose x range meets the segment's.
+    fn for_each_near(
+        &self,
+        (a, a_pixel): (Point, u32),
+        (b, b_pixel): (Point, u32),
+        mut visit: impl FnMut(u32, Point),
+    ) {
+        let (left, left_pixel, right) = if a[0] <= b[0] {
+            (a[0], a_pixel, b[0])
+        } else {
+            (b[0], b_pixel, a[0])
+        };
+        let (bottom, top) = (a[1].min(b[1]), a[1].max(b[1]));
+        // The leftmost column that reaches past `left` is that of its own
+        // pixel, or the one before where rounding `left + 0.5` went up to it.
+        let mut first = self.column[left_pixel as usize];
+        while first > 0 && self.points[first as usize - 1][0] + 0.5 > left {
+            first = self.column[first as usize - 1];
+        }
+        for (pixel, &centre) in (first..).zip(&self.points[first as usize..]) {
+            if centre[0] - 0.5 > right {
+                break;
+            }
+            if (centre[1] + 0.5 > bottom)
+                & (centre[1] - 0.5 <= top)
+                & (pixel != a_pixel)
+                & (pixel != b_pixel)
+            {
+                visit(pixel, centre);
+            }
+        }
+    }
 }
 
 /// `HotPixel.intersects` for a unit pixel centred on an integer point; its
@@ -860,7 +997,7 @@ mod tests {
                     Curve { points, delta: 1 }
                 })
                 .collect::<Vec<_>>();
-            let (noded, split) = node_float_split(&curves).unwrap();
+            let (noded, split) = node_float_split(&curves, None).unwrap();
             let all = noding_valid(&noded, None);
             assert_eq!(noding_valid(&noded, Some(&split)), all, "round {round}");
             if all == Some(true) {

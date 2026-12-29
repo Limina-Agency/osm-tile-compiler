@@ -293,8 +293,11 @@ fn zorder(source: &Source) -> i64 {
     if (-9999..=9999).contains(&z) { z } else { 0 }
 }
 fn structural(source: &Source, f: &mut Feature, brunnel_zoom: u8, layer_zoom: u8) {
-    set_str(f, "brunnel", brunnel(source));
-    f.attr_minzoom.insert("brunnel".into(), brunnel_zoom);
+    let brunnel = brunnel(source);
+    if !brunnel.is_empty() {
+        set_str(f, "brunnel", brunnel);
+        f.attr_minzoom.insert("brunnel".into(), brunnel_zoom);
+    }
     let l = layer(source);
     if l != 0 {
         f.attrs.insert("layer".into(), json!(l));
@@ -571,15 +574,30 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
             set_str(&mut f, "network", network);
         }
         structural(source, &mut f, 4, 9);
-        let length = world_length(source);
-        f.attr_minzoom
-            .insert("brunnel".into(), size_minzoom(length, 4.0, 4, 12));
-        f.attr_minzoom
-            .insert("layer".into(), size_minzoom(length, 4.0, 9, 12));
+        // The length takes projecting every point, so only for a road that has
+        // either attribute.
+        let (brunnel, layer) = (
+            f.attrs.contains_key("brunnel"),
+            f.attrs.contains_key("layer"),
+        );
+        if brunnel || layer {
+            let length = world_length(source);
+            if brunnel {
+                f.attr_minzoom
+                    .insert("brunnel".into(), size_minzoom(length, 4.0, 4, 12));
+            }
+            if layer {
+                f.attr_minzoom
+                    .insert("layer".into(), size_minzoom(length, 4.0, 9, 12));
+            }
+        }
         for key in ["bicycle", "foot", "horse", "mtb:scale"] {
             let dest = if key == "mtb:scale" { "mtb_scale" } else { key };
-            set_str(&mut f, dest, source.tag(key));
-            f.attr_minzoom.insert(dest.into(), 9);
+            let value = source.tag(key);
+            if !value.is_empty() {
+                set_str(&mut f, dest, value);
+                f.attr_minzoom.insert(dest.into(), 9);
+            }
         }
         if listed!(source.tag("access"), "private" | "no") {
             set_str(&mut f, "access", "no");
@@ -619,8 +637,11 @@ pub fn evaluate(source: &Source, out: &mut Vec<Feature>, contribution: &mut Cont
             f.attrs.insert("oneway".into(), json!(oneway));
             f.attr_minzoom.insert("oneway".into(), 12);
         }
-        set_str(&mut f, "surface", surface(source));
-        f.attr_minzoom.insert("surface".into(), 12);
+        let surface = surface(source);
+        if !surface.is_empty() {
+            set_str(&mut f, "surface", surface);
+            f.attr_minzoom.insert("surface".into(), 12);
+        }
         if listed!(h, "footway" | "steps") {
             if let Some(value) = level(source) {
                 f.attrs.insert("level".into(), json!(value));
@@ -836,7 +857,7 @@ fn road_name(
         }
         for key in ["network", "ref", "name", "colour"] {
             if let Some(v) = r.get(key).filter(|v| !v.is_empty()) {
-                set_str(&mut f, &format!("route_{}_{}", seen_routes.len(), key), v);
+                set_str(&mut f, format!("route_{}_{}", seen_routes.len(), key), v);
             }
         }
     }
@@ -895,7 +916,7 @@ fn edit_name(name: &str) -> String {
 }
 fn boundary(source: &Source, out: &mut Vec<Feature>, contribution: &mut Contribution) {
     if source.source_layer.starts_with("ne_") {
-        let info = match source.source_layer.as_str() {
+        let info = match &*source.source_layer {
             "ne_110m_admin_0_boundary_lines_land" => Some((2, 0, 0)),
             "ne_50m_admin_0_boundary_lines_land" => Some((2, 1, 3)),
             "ne_10m_admin_0_boundary_lines_land" if source.tag("featurecla") != "Lease limit" => {
@@ -1699,7 +1720,7 @@ mod tests {
             id: 1_392_250_432,
             osm_id: 139_225_043,
             kind: SourceKind::Way,
-            source_layer: String::new(),
+            source_layer: "".into(),
             tags: BTreeMap::new().into(),
             geometry: geo_types::LineString::from(vec![(19., 50.), (20., 50.)]).into(),
             relations: vec![relation("2", Some("POL")).into()],
@@ -1748,7 +1769,7 @@ mod tests {
                 id: 12,
                 osm_id: 1,
                 kind: SourceKind::Way,
-                source_layer: String::new(),
+                source_layer: "".into(),
                 tags: BTreeMap::new().into(),
                 geometry: geo_types::LineString::from(vec![(19., 50.), (20., 50.)]).into(),
                 relations: vec![relation(raw).into()],
@@ -1897,7 +1918,7 @@ mod tests {
             id: 11,
             osm_id: 1,
             kind: SourceKind::Way,
-            source_layer: String::new(),
+            source_layer: "".into(),
             tags: BTreeMap::from([
                 ("highway".into(), "primary".into()),
                 ("name".into(), "Main".into()),
