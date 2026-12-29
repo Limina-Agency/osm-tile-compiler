@@ -52,6 +52,7 @@ pub const KINDS: &[&str] = &[
     "pbf_info",
     "pbf_merge",
     "pbf_clip",
+    "pbf_split",
     "changed_area",
     "compile_data_layers",
     "style",
@@ -128,6 +129,10 @@ pub fn parse(json: &str) -> Result<(&'static str, Work), JobError> {
         "pbf_clip" => Ok((
             "pbf_clip",
             super::convention_work("pbf_clip", envelope.request, crate::run_pbf_clip)?,
+        )),
+        "pbf_split" => Ok((
+            "pbf_split",
+            super::convention_work("pbf_split", envelope.request, crate::run_pbf_split)?,
         )),
         "changed_area" => Ok((
             "changed_area",

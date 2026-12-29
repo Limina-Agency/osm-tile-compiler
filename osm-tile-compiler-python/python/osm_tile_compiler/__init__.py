@@ -13,8 +13,8 @@ output. Reports are dicts, as the command line prints them with ``--json``.
 
 ``osm_layers`` writes the OSM objects that match tag filters as GeoPackage
 layers, ``osm_tag_census`` counts tags, ``osm_edits`` applies GeoPackage
-edits back to the extract, and ``pbf_info``, ``pbf_clip``, ``pbf_merge`` and
-``changed_area`` work on PBFs. ``data_info`` reads a data file as a data
+edits back to the extract, and ``pbf_info``, ``pbf_clip``, ``pbf_merge``,
+``pbf_split`` and ``changed_area`` work on PBFs. ``data_info`` reads a data file as a data
 layer would; ``compile_data_layers`` and ``append_layers`` tile data layers
 on their own or into an archive. ``run_job`` runs any C ABI request.
 
@@ -70,6 +70,7 @@ from ._native import (
     pbf_clip,
     pbf_info,
     pbf_merge,
+    pbf_split,
     point_to_tile,
     read_delta_manifest,
     read_features,
@@ -176,6 +177,7 @@ __all__ = [
     "pbf_clip",
     "pbf_info",
     "pbf_merge",
+    "pbf_split",
     "point_to_tile",
     "read_delta_manifest",
     "read_features",

@@ -1971,7 +1971,6 @@ dependencies = [
  "crs-definitions",
  "fast-mvt",
  "flate2",
- "geo-types",
  "geotiff-core",
  "geotiff-writer",
  "image-webp",

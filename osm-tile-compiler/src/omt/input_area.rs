@@ -62,6 +62,16 @@ impl Extent {
         extent
     }
 
+    /// Whether the extent touches a box: west, south, east, north. An empty
+    /// extent touches nothing.
+    pub(crate) fn touches(&self, &[west, south, east, north]: &[f64; 4]) -> bool {
+        !self.is_empty()
+            && self.west <= east
+            && self.east >= west
+            && self.south <= north
+            && self.north >= south
+    }
+
     fn is_empty(&self) -> bool {
         !(self.west <= self.east && self.south <= self.north)
     }
@@ -114,6 +124,16 @@ impl InputArea {
             .iter()
             .map(|&(west, east)| DecimicroBox::around_degrees(self.south, west, self.north, east))
             .collect()
+    }
+
+    /// Whether the area touches a box: west, south, east, north.
+    pub(crate) fn touches_box(&self, [west, south, east, north]: [f64; 4]) -> bool {
+        self.intersects(&Extent {
+            west,
+            east,
+            south,
+            north,
+        })
     }
 
     pub(crate) fn contains(&self, latitude: f64, longitude: f64) -> bool {

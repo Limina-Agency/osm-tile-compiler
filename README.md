@@ -287,6 +287,19 @@ in the Tatras takes 2.5 s from the Małopolskie extract instead of 9.9 s
 zoom are the same as from a full read, byte for byte; lower zooms show only
 what lies near the area, besides the supplemental datasets.
 
+To compile many small areas from one large extract, split it first:
+
+```sh
+osm-tile-compiler pbf-split poland.osm.pbf --output poland-parts   # once
+osm-tile-compiler compile poland-parts --output krakow.pmtiles --sources sources/ \
+  --bounds 19.90 50.04 19.98 50.08
+```
+
+`compile` takes the directory as its input and reads only the parts near the
+area, always as `--area-only` does, and the tiles are the same. This box of
+central Kraków takes 2.3 s and 250 MiB of memory instead of 27 s and 2.1 GiB.
+See [docs/pbf-tools.md](docs/pbf-tools.md#pbf-split).
+
 Viewers open the archive at the middle of the area, zoomed to show all of
 it, unless you pass `--center LON LAT ZOOM`. `--min-zoom` and `--max-zoom`
 choose the zooms, 0 to 14 by default.
@@ -703,7 +716,7 @@ a 153 MB archive.
 
 ## Inspecting, merging and cutting PBFs
 
-Four commands do what would otherwise need osmium (`docs/pbf-tools.md`):
+Five commands do what would otherwise need osmium (`docs/pbf-tools.md`):
 
 ```sh
 # The header: bounds, data timestamp, replication sequence and server, features
@@ -714,6 +727,8 @@ osm-tile-compiler pbf-merge malopolskie.osm.pbf slaskie.osm.pbf --output south.o
 osm-tile-compiler pbf-clip malopolskie.osm.pbf --output krakow.osm.pbf --bounds 19.80 49.97 20.08 50.15
 # Only roads and huts, as osmium tags-filter keeps them
 osm-tile-compiler pbf-clip malopolskie.osm.pbf --output roads.osm.pbf --filter highway --filter 'amenity=hut|shelter'
+# Parts by place, which small areas compile from in seconds
+osm-tile-compiler pbf-split poland.osm.pbf --output poland-parts
 # Where change files change the map, as GeoJSON boxes and a z/x/y list
 osm-tile-compiler changed-area malopolskie.osm.pbf --changes 124335.osc.gz --output changed.geojson \
   --tiles changed-tiles.txt --zoom 14
@@ -729,8 +744,8 @@ Cutting a 20 by 20 km box around Kraków out of Małopolskie takes 3.4 s on 4
 threads, against 5.8 s for osmium, which writes the same objects.
 `changed-area` reads and clips change files as `update` does and writes the
 boxes `update --changed-tiles` turns into tiles, without updating the PBF.
-From Rust, the same are `run_pbf_info`, `run_pbf_merge`, `run_pbf_clip` and
-`run_changed_area`.
+From Rust, the same are `run_pbf_info`, `run_pbf_merge`, `run_pbf_clip`,
+`run_pbf_split` and `run_changed_area`.
 
 ## Updating archives in the field (experimental)
 
@@ -862,7 +877,7 @@ every command for Python 3.10 and later as abi3 wheels built with maturin:
 `compile`, `extract`, `update`, `diff`, `apply`, `inspect`, `verify`, the
 downloads, search, building levels, styles, Martin config and the tile
 server; the OSM and PBF tools (`osm_layers`, `osm_tag_census`, `osm_edits`,
-`pbf_info`, `pbf_clip`, `pbf_merge`, `changed_area`); data-only archives and
+`pbf_info`, `pbf_clip`, `pbf_merge`, `pbf_split`, `changed_area`); data-only archives and
 appended layers (`compile_data_layers`, `append_layers`, `data_info`,
 `tile_size_grid`); schemas, signing, raster and reprojection; and `run_job`
 for any C ABI request. Long calls take progress callbacks, a `CancelToken`
