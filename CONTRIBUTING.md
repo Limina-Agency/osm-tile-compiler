@@ -46,9 +46,12 @@ workspace of its own and needs a nightly toolchain:
 ```sh
 cargo install cargo-fuzz
 cd fuzz
-cargo +nightly fuzz run polygon_poly corpus/polygon_poly seeds/polygon_poly -- -max_total_time=300
-cargo +nightly fuzz run pmtiles_inspect corpus/pmtiles_inspect seeds/pmtiles -- -max_len=65536
+cargo +nightly fuzz run --release polygon_poly corpus/polygon_poly seeds/polygon_poly -- -max_total_time=300
+cargo +nightly fuzz run --release pmtiles_inspect corpus/pmtiles_inspect seeds/pmtiles -- -max_len=65536
 ```
+
+`--release` leaves debug assertions to `fuzz/Cargo.toml`, which turns them on
+for every crate but geo.
 
 `seeds/` holds small valid inputs to start from; `corpus/` and `artifacts/`
 are left untracked. `pmtiles_building_levels` starts a thread pool per
