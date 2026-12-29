@@ -205,9 +205,12 @@ pub(super) fn inspect(path: &Path) -> Result<ArchiveReport, String> {
             .map(|(layer, size)| (layer.as_str(), *size))
             .collect::<Vec<_>>();
         // A run is the same tile repeated: count each copy.
-        for i in 0..u64::from(entry.run_length) {
-            stats.add(entry.tile_id + i, stored.len() as u64, &layers);
-        }
+        stats.add_run(
+            entry.tile_id,
+            u64::from(entry.run_length),
+            stored.len() as u64,
+            &layers,
+        );
         Ok(())
     });
     if let Err(e) = walk {
@@ -777,6 +780,37 @@ mod tests {
         });
         assert!(walked.unwrap_err().contains("beyond the leaf section"));
         assert_eq!(leaves, 1);
+    }
+
+    /// Found by the pmtiles_inspect fuzz target: a run length is only a
+    /// number in the directory, and one entry claiming billions of tiles
+    /// took a size for each of them until memory ran out.
+    #[test]
+    fn runs_of_billions_of_tiles_are_counted_without_listing_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.pmtiles");
+        let mut root = Vec::new();
+        // One entry: tile ID 0, the longest run, one byte at offset 0.
+        for value in [1, 0, u64::from(u32::MAX), 1, 1] {
+            varint(&mut root, value);
+        }
+        let end = 127 + root.len() as u64;
+        let mut bytes = b"PMTiles\x03".to_vec();
+        for field in [127, root.len() as u64, end, 0, end, 0, end, 1] {
+            bytes.extend(field.to_le_bytes());
+        }
+        bytes.resize(127, 0);
+        bytes[97] = 1; // directories and tiles stored without compression
+        bytes[98] = 1;
+        bytes[99] = 1;
+        bytes.extend(&root);
+        bytes.push(0);
+        std::fs::write(&path, bytes).unwrap();
+        let report = inspect(&path).unwrap();
+        assert_eq!(report.tile_stats.tiles(), u64::from(u32::MAX));
+        assert_eq!(report.tile_stats.zooms[0].tiles, 1);
+        assert_eq!(report.tile_stats.largest.len(), 10);
+        assert!(report.problem_count > 0);
     }
 
     #[test]
