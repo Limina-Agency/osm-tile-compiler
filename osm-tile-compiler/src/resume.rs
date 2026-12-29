@@ -493,7 +493,7 @@ pub(crate) fn fingerprint(
     add(crate::omt::PROFILE_REVISION);
     add(&format!("{options:?}"));
     add(&format!("building_levels={}", request.building_levels));
-    let files = std::iter::once(request.input_pbf.clone())
+    let files = std::iter::once(crate::split_extract::identity(&request.input_pbf))
         .chain(request.extra_inputs.iter().cloned())
         .chain(
             used.iter()

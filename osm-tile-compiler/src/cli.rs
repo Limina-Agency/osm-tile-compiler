@@ -1,7 +1,7 @@
 //! The human command line: `compile`, `building-levels`, `search-index`,
 //! `search`, `fetch-sources`, `style`, `data-tiles`, `append-layers`, `tile-sizes`, `features`,
 //! `inspect`, `verify`, `extract`, `diff`, `apply`, `update`, `pbf-info`, `pbf-merge`, `pbf-clip`,
-//! `changed-area`, `serve`, `martin-config`, `osm-layers`, `osm-edits`, `osm-tags`, `dem`,
+//! `pbf-split`, `changed-area`, `serve`, `martin-config`, `osm-layers`, `osm-edits`, `osm-tags`, `dem`,
 //! `contours`, `reproject`, `keygen`, `sign`, `verify-signature`, `capabilities`, `completions`,
 //! `help`, `--version`.
 //! Progress goes to stderr; stdout carries only what was asked for (help,
@@ -245,6 +245,7 @@ fn parse(args: &[OsString]) -> Result<Command, String> {
         Some("update") => parse_update(rest),
         Some("pbf-info") => pbf_tools::parse_pbf_info(rest),
         Some("pbf-merge") => pbf_tools::parse_pbf_merge(rest),
+        Some("pbf-split") => pbf_tools::parse_pbf_split(rest),
         Some("pbf-clip") => pbf_tools::parse_pbf_clip(rest),
         Some("changed-area") => pbf_tools::parse_changed_area(rest),
         Some("serve") => serve::parse(rest),

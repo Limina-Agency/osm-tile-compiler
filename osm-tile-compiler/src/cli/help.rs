@@ -28,6 +28,7 @@ Usage:
   osm-tile-compiler pbf-info <INPUT.pbf> [--json]
   osm-tile-compiler pbf-merge <A.pbf> <B.pbf>... --output <OUT.pbf> [--overwrite] [--threads <N>] [--json]
   osm-tile-compiler pbf-clip <INPUT.pbf> --output <OUT.pbf> (--bounds <W S E N> | --polygon <FILE>) [--filter <EXPR>]... [OPTIONS]
+  osm-tile-compiler pbf-split <INPUT.pbf> --output <DIR> [--parts <N>] [--threads <N>] [--json]
   osm-tile-compiler changed-area <INPUT.pbf> --changes <CHANGES.osc>... --output <BOXES.geojson> [OPTIONS]
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>] [--mlt-as-mvt]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
@@ -79,6 +80,7 @@ Usage:
   osm-tile-compiler pbf-info <INPUT.pbf> [--json]
   osm-tile-compiler pbf-merge <A.pbf> <B.pbf>... --output <OUT.pbf> [--overwrite] [--threads <N>] [--json]
   osm-tile-compiler pbf-clip <INPUT.pbf> --output <OUT.pbf> (--bounds <W S E N> | --polygon <FILE>) [--filter <EXPR>]... [OPTIONS]
+  osm-tile-compiler pbf-split <INPUT.pbf> --output <DIR> [--parts <N>] [--threads <N>] [--json]
   osm-tile-compiler changed-area <INPUT.pbf> --changes <CHANGES.osc>... --output <BOXES.geojson> [OPTIONS]
   osm-tile-compiler serve <ARCHIVE>... [--style-pack <DIR>] [--host <ADDR>] [--port <N>] [--mlt-as-mvt]
   osm-tile-compiler martin-config <ARCHIVE|DIR>... --output <DIR> [--fonts <DIR>] [--sprites <DIR>] [--json]
@@ -165,6 +167,9 @@ Commands:
   pbf-clip         Cut a box or polygon out of a PBF, and with --filter keep
                    only the objects whose tags match, as osmium extract's
                    complete_ways strategy and osmium tags-filter do
+  pbf-split        Split a PBF once into parts by place, a directory that
+                   compile takes as its INPUT.pbf: a small area then reads
+                   only the parts near it, in seconds from any extract
   changed-area     Write where change files (or a replication server's diffs)
                    change the map, as GeoJSON boxes and optionally a z/x/y
                    tile list, without writing the updated PBF
@@ -240,7 +245,8 @@ Compile options:
   --area-only           Read only the OSM data in and near the area: a small
                         area compiles from a country extract in seconds. The
                         highest zoom's tiles are as in a full read; lower
-                        zooms show only the area's surroundings
+                        zooms show only the area's surroundings. Always so
+                        when INPUT.pbf is a directory pbf-split wrote
   --center <LON LAT Z>  Where viewers start [default: the middle of the area,
                         at the highest zoom that shows all of it]
   --min-zoom <N>        Lowest zoom, 0-16 [default: 0]
@@ -502,6 +508,10 @@ PBF tool options:
                         kept multipolygon, with its nodes) [default: way-nodes]
   The output is sorted by type then id, with the region's box in its header
   and the input's replication timestamp, sequence and server.
+  pbf-split:
+  --output <DIR>        The directory to write; must not exist yet. It takes
+                        about the room of the PBF, and twice that meanwhile
+  --parts <N>           Parts, 1 to 64 [default: one per 32 MiB of the PBF]
   changed-area:
   --changes <FILE>      A change file (.osc or .osc.gz); repeat it, oldest first
   --replication <SOURCE>, --until <SEQ>, --max-diffs <N>, --no-clip

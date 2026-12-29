@@ -29,6 +29,8 @@ pub mod encode;
 #[cfg(feature = "raster")]
 mod http;
 #[cfg(feature = "raster")]
+mod isolines;
+#[cfg(feature = "raster")]
 pub mod mercator;
 #[cfg(feature = "raster")]
 pub mod reproject;
