@@ -39,14 +39,14 @@ const PER_THREAD: u64 = 96 * MIB;
 const MIN_SORT_PER_THREAD: u64 = 64 * MIB;
 /// The sort's floor per worker (`pipeline::WORKER_SORT_BYTES`).
 const SORT_FLOOR_PER_THREAD: u64 = 8 * MIB;
-/// The sort spills about three bytes per input byte (`pipeline::SPILL_PER_INPUT_BYTE`)
+/// The sort spills about two bytes per input byte (`pipeline::SPILL_PER_INPUT_BYTE`)
 /// and aims for 288 runs in all (`store::target_runs`): past the final merge's
 /// fan-in of 384 the runs take an extra merge pass, which cost 31 to 48 s on
-/// Germany. A worker's buffer holds a run's frames and their sort entries,
-/// about a sixth as much again.
-const SPILL_PER_PBF: u64 = 3;
+/// Germany. A worker's buffer holds a run's frames, about 42 bytes a record,
+/// and room for a quarter more sort entries of 12 bytes than those need.
+const SPILL_PER_PBF: u64 = 2;
 const SORT_RUNS: u64 = 288;
-const SORT_BUFFER_PER_FRAME: (u64, u64) = (5, 4);
+const SORT_BUFFER_PER_FRAME: (u64, u64) = (7, 5);
 /// Memory kept back from the budget for everything the plan does not count.
 const HEADROOM_MIN: u64 = 512 * MIB;
 
@@ -134,11 +134,7 @@ impl ResourcePlan {
     /// The plan for `request`. With `threads` the compile runs that many;
     /// without, as many as the cores allow and memory supports.
     pub fn for_request(request: &BasemapRequest, threads: Option<usize>) -> Self {
-        let inputs = std::iter::once(&request.input_pbf).chain(&request.extra_inputs);
-        let pbf_bytes = inputs
-            .filter_map(|path| std::fs::metadata(path).ok())
-            .map(|metadata| metadata.len())
-            .sum();
+        let pbf_bytes = request.input_bytes();
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         let (memory, memory_requested) = match request.memory {
             Some(bytes) => (Some(bytes), true),
@@ -717,13 +713,13 @@ mod tests {
         assert!(sort > left / 2, "{sort} of {left}");
         assert!(plan.node_store_cache.unwrap() >= left / 4);
         // Short of what it needs, it stops at three quarters.
-        assert_eq!(sort_ceiling(2 * GIB, 16 * GIB, 8 * GIB, 8), 3 * GIB / 2);
+        assert_eq!(sort_ceiling(2 * GIB, 24 * GIB, 8 * GIB, 8), 3 * GIB / 2);
         // With room to spare it takes only what it needs.
         assert_eq!(sort_ceiling(64 * GIB, 4 * GIB, 3 * GIB, 4), 32 * GIB);
-        // Runs of 171 MiB need 213 MiB a worker; the node store keeps its
+        // Runs of 114 MiB need 159 MiB a worker; the node store keeps its
         // quarter.
         let run = 16 * GIB * SPILL_PER_PBF / SORT_RUNS;
-        assert_eq!(sort_ceiling(2 * GIB, 16 * GIB, GIB / 4, 8), run / 4 * 5 * 8);
+        assert_eq!(sort_ceiling(2 * GIB, 16 * GIB, GIB / 4, 8), run / 5 * 7 * 8);
     }
 
     #[test]

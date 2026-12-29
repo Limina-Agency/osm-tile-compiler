@@ -15,8 +15,18 @@ osm-tile-compiler = { path = "../osm-tile-compiler", default-features = false, f
 # the nightly toolchain cargo-fuzz runs with.
 [workspace]
 
+# `cargo fuzz run --release` keeps cargo-fuzz from passing -Cdebug-assertions
+# for every crate, which no profile can take back; they are turned on here.
 [profile.release]
 debug = 1
+debug-assertions = true
+overflow-checks = true
+
+# geo's sweep debug-asserts on some input rings that its release builds
+# handle. Users' builds compile the assertion out, and so do the main
+# workspace's tests (../Cargo.toml).
+[profile.release.package.geo]
+debug-assertions = false
 
 [[bin]]
 name = "polygon_geojson"

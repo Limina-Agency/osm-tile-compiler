@@ -177,13 +177,13 @@ fn set_attribute(feature: &mut Feature, def: &AttributeDef, source: &Source, sco
             }
         };
     }
-    feature.attrs.insert(def.key.clone(), attribute);
+    feature.attrs.insert(def.key.clone().into(), attribute);
     match min_zoom {
         Some(zoom) if zoom > 0 => {
-            feature.attr_minzoom.insert(def.key.clone(), zoom);
+            feature.attr_minzoom.insert(def.key.clone().into(), zoom);
         }
         _ => {
-            feature.attr_minzoom.remove(&def.key);
+            feature.attr_minzoom.remove(&*def.key);
         }
     }
 }
@@ -289,10 +289,17 @@ fn make_geometry(
     packed: bool,
 ) -> Option<Feature> {
     use GeometryKind as G;
+    let layer = || layer.to_string();
     let osm_outline = packed && matches!(source.kind, SourceKind::Way | SourceKind::Relation);
     let point_feature = |world: Option<Coord<f64>>, latlon: Option<Point<f64>>| match world {
-        Some(world) => Some(Feature::new_world_point(source, layer, world, 0, max_zoom)),
-        None => latlon.map(|p| Feature::new(source, layer, Geometry::Point(p), 0, max_zoom)),
+        Some(world) => Some(Feature::new_world_point(
+            source,
+            layer(),
+            world,
+            0,
+            max_zoom,
+        )),
+        None => latlon.map(|p| Feature::new(source, layer(), Geometry::Point(p), 0, max_zoom)),
     };
     // Planetiler reads a node's location from its node store, packed into
     // 31-bit world coordinates, as it does the nodes of ways.
@@ -300,14 +307,18 @@ fn make_geometry(
         (SourceKind::Node, Geometry::Point(_)) if packed => {
             match interior_point::projected_osm(&source.geometry) {
                 Geometry::Point(world) => Some(Feature::new_world_point(
-                    source, layer, world.0, 0, max_zoom,
+                    source,
+                    layer(),
+                    world.0,
+                    0,
+                    max_zoom,
                 )),
                 _ => unreachable!("projecting a point preserves its geometry type"),
             }
         }
         _ => Some(Feature::new(
             source,
-            layer,
+            layer(),
             source.geometry.clone(),
             0,
             max_zoom,
@@ -317,7 +328,7 @@ fn make_geometry(
         G::Point => node_point(),
         G::Line | G::Polygon => Some(Feature::new_original_geometry(
             source,
-            layer,
+            layer(),
             source.geometry.clone(),
             0,
             max_zoom,
@@ -328,7 +339,7 @@ fn make_geometry(
             } else {
                 Some(Feature::new_original_geometry(
                     source,
-                    layer,
+                    layer(),
                     source.geometry.clone(),
                     0,
                     max_zoom,
@@ -603,7 +614,7 @@ impl super::expr::Scope for FeatureScope<'_> {
                 if osm {
                     Val::Null
                 } else {
-                    Val::Str(source.source_layer.clone())
+                    Val::Str(source.source_layer.to_string())
                 }
             }
             "osm_type" => match source.kind {
@@ -760,7 +771,7 @@ impl LayerFilter {
 
 impl FeatureFilter for LayerFilter {
     fn keep(&self, feature: &mut Feature) -> bool {
-        self.layers.contains(&feature.layer)
+        self.layers.contains(&*feature.layer)
     }
 }
 
