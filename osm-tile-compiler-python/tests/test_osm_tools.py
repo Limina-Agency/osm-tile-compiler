@@ -49,6 +49,14 @@ def test_pbf_clip_and_merge_round_trip(tmp_path):
     otc.pbf_clip(MONACO, tmp_path / "west.osm.pbf", bounds=WEST, overwrite=True)
 
 
+def test_pbf_split_writes_parts(tmp_path):
+    report = otc.pbf_split(MONACO, tmp_path / "parts", parts=4)
+    assert report["parts"] == 4
+    assert (tmp_path / "parts" / "split.json").is_file()
+    with pytest.raises(otc.Error):
+        otc.pbf_split(MONACO, tmp_path / "parts")
+
+
 def test_pbf_clip_keeps_tag_filtered_objects(tmp_path):
     report = otc.pbf_clip(MONACO, tmp_path / "parks.osm.pbf", filters=["leisure=park"], references="multipolygons")
     assert 0 < report["ways"] < 500

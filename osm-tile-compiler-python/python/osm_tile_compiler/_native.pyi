@@ -366,6 +366,15 @@ def pbf_clip(
     progress: _ProgressCallback = None,
     cancel: _Cancel = None,
 ) -> _Report: ...
+def pbf_split(
+    input: _Path,
+    output: _Path,
+    *,
+    parts: int | None = None,
+    threads: int | None = None,
+    progress: _ProgressCallback = None,
+    cancel: _Cancel = None,
+) -> _Report: ...
 def changed_area(
     input: _Path,
     output: _Path,

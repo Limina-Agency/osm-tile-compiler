@@ -26,7 +26,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo test --locked -p osm-tile-compiler --test area_download -- --ignored --nocapture
+      # A runner sometimes cannot reach the server for a moment ("Network is
+      # unreachable"). What Geofabrik changed fails all three times.
+      - run: |
+          for attempt in 1 2 3; do
+            if [ "$attempt" != 1 ]; then sleep 60; fi
+            if cargo test --locked -p osm-tile-compiler --test area_download -- --ignored --nocapture; then
+              exit 0
+            fi
+          done
+          exit 1
 
   # The MLT decoder against the MapLibre Tile specification's main branch:
   # every v1 synthetic fixture in an encoding it reads must decode to its
@@ -41,8 +50,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: scripts/check-mlt-spec.sh
 
-  # The PR job's macOS leg waits on GitHub's few free macOS runners and is
-  # often cancelled; this runs it once a day when they are idle.
+  # Clippy and the tests on macOS, against the dependencies and runner image
+  # of the day.
   macos:
     runs-on: macos-15
     timeout-minutes: 60
@@ -90,7 +99,8 @@ jobs:
 
   # Ten minutes of each cargo-fuzz target (fuzz/, CONTRIBUTING.md), from the
   # seeds. A crash fails the job and its input is kept as an artifact, to
-  # become a unit test beside the code it fixes.
+  # become a unit test beside the code it fixes. `--release` leaves debug
+  # assertions to fuzz/Cargo.toml, which turns them on for all but geo.
   fuzz:
     strategy:
       fail-fast: false
@@ -113,7 +123,7 @@ jobs:
       - working-directory: fuzz
         run: |
           mkdir -p corpus/${{ matrix.target }}
-          cargo +nightly fuzz run ${{ matrix.target }} corpus/${{ matrix.target }} \
+          cargo +nightly fuzz run --release ${{ matrix.target }} corpus/${{ matrix.target }} \
             seeds/${{ matrix.seeds }} -- -max_total_time=600 ${{ matrix.args }}
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

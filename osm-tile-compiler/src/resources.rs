@@ -134,11 +134,7 @@ impl ResourcePlan {
     /// The plan for `request`. With `threads` the compile runs that many;
     /// without, as many as the cores allow and memory supports.
     pub fn for_request(request: &BasemapRequest, threads: Option<usize>) -> Self {
-        let inputs = std::iter::once(&request.input_pbf).chain(&request.extra_inputs);
-        let pbf_bytes = inputs
-            .filter_map(|path| std::fs::metadata(path).ok())
-            .map(|metadata| metadata.len())
-            .sum();
+        let pbf_bytes = request.input_bytes();
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         let (memory, memory_requested) = match request.memory {
             Some(bytes) => (Some(bytes), true),

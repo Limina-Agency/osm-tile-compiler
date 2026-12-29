@@ -21,15 +21,11 @@ jobs:
           python-version: "3.12"
       - run: scripts/check.sh
 
-  # Clippy and the Rust tests on the other platforms the release builds for.
+  # Clippy and the Rust tests on Windows; `macos` runs them on macOS.
   # Formatting and the benchmark harness do not depend on the platform and
   # stay in `test`.
-  platforms:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, macos-15]
-    runs-on: ${{ matrix.os }}
+  windows:
+    runs-on: windows-2025
     defaults:
       run:
         shell: bash
@@ -47,7 +43,7 @@ jobs:
   # current one too, with the GIS libraries the Arrow tests use. The wheels
   # are kept as artifacts; nothing is published. The Linux wheel is tagged
   # for the runner's glibc; the release workflow builds the manylinux wheels
-  # PyPI takes.
+  # PyPI takes. The macOS wheel is built and tested in `macos`.
   python:
     strategy:
       fail-fast: false
@@ -56,7 +52,6 @@ jobs:
           - { os: ubuntu-24.04, python: "3.10", wheel: linux-x86_64 }
           # With GeoPandas, PyArrow, Polars and DuckDB, for the Arrow tests.
           - { os: ubuntu-24.04, python: "3.13", gis: "1" }
-          - { os: macos-15, python: "3.10", wheel: macos-arm64 }
           - { os: windows-2025, python: "3.10", wheel: windows-x86_64 }
     runs-on: ${{ matrix.os }}
     defaults:
@@ -125,21 +120,44 @@ jobs:
         with:
           command: check
 
-  # The C ABI as an iOS app links it (a static library): device and
-  # simulator, with the library built without the binary's allocator.
-  ios:
+  # Everything that needs macOS, in one job: GitHub has few macOS runners, and
+  # a job that gets none within about 15 minutes is cancelled, so each job
+  # more is another chance for the whole run to fail. rerun-without-runner.yml
+  # tries again when it happens.
+  macos:
     runs-on: macos-15
-    env:
-      # Rust links for iOS 10 by default, but the C build scripts compile for
-      # the SDK's newest iOS and call ___chkstk_darwin (iOS 13 and later).
-      IPHONEOS_DEPLOYMENT_TARGET: "13.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: |
           rustup toolchain install
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: |
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      # The Python bindings, as in `python`. A failure above does not hide
+      # what this and the iOS build find.
+      - if: "!cancelled()"
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: python
+        with:
+          python-version: "3.10"
+      - if: "!cancelled()"
+        run: scripts/check-python.sh "${{ steps.python.outputs.python-path }}"
+      - if: "!cancelled()"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-wheel-macos-arm64
+          path: target/wheels/osm_tile_compiler-*.whl
+          if-no-files-found: error
+      # The C ABI as an iOS app links it (a static library): device and
+      # simulator, with the library built without the binary's allocator.
+      - if: "!cancelled()"
+        env:
+          # Rust links for iOS 10 by default, but the C build scripts compile
+          # for the SDK's newest iOS and call ___chkstk_darwin (iOS 13 and
+          # later).
+          IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+        run: |
           for target in aarch64-apple-ios aarch64-apple-ios-sim; do
             cargo build --locked --lib -p osm-tile-compiler-ffi --target "$target"
           done

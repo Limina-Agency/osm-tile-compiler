@@ -30,8 +30,6 @@ raster = [
     "dep:image-webp",
     "dep:pmtiles",
     "dep:rusqlite",
-    "dep:contour",
-    "dep:geo-types",
     "dep:fast-mvt",
     "dep:flate2",
 ]
@@ -52,12 +50,12 @@ png = { version = "0.18", optional = true }
 image-webp = { version = "0.2.5", optional = true }
 pmtiles = { workspace = true, features = ["write"], optional = true }
 rusqlite = { version = "0.44", features = ["bundled"], optional = true }
-contour = { version = "0.13.1", default-features = false, optional = true }
-geo-types = { workspace = true, optional = true }
 fast-mvt = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The tracer that src/isolines.rs follows, to compare with.
+contour = { version = "0.13.1", default-features = false }
 geotiff-writer = { version = "0.11.1", default-features = false }
 ndarray = { version = "0.17", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
