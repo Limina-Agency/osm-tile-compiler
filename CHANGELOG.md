@@ -6,6 +6,16 @@ The library's API takes no breaking change. It is a new minor version
 because older builds cannot apply the deltas it writes, and because every
 archive's stored bytes change.
 
+### New
+
+- `pbf-split` splits an extract once into a directory of parts, and `compile`
+  takes that directory as its input for small areas: central Kraków out of
+  Poland takes 2.3 s and 250 MiB instead of 26.7 s and 2.1 GiB, for the same
+  tiles. The split takes 99 s and 2.1 GB of disk. A split extract compiles
+  areas only: without bounds or a polygon, or together with other extracts,
+  it is refused. The library has it as `run_pbf_split`, the Python package as
+  `pbf_split`.
+
 ### Performance
 
 Large compiles hold less than half the memory and take about a quarter less
@@ -46,6 +56,9 @@ change and do not add up.
   full one kept for the few angles where that could round differently.
 - An object's tags pass from the reader to the profile without a string for
   every key and value, and encoding a tile allocates less: about 3% less CPU.
+- Contour lines take less than half the CPU, 145 s instead of 340 on four
+  Copernicus GLO-30 tiles at zooms 9 to 14, with the same tiles: a level
+  passes over the parts of a tile's heights that it does not cross.
 - With osm-pbf-ingest 0.9.0, a node store that fits in memory stays in the
   page cache on Linux. Other files read during the compile used to push it
   out, and lookups then waited for the disk.
