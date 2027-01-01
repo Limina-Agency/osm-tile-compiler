@@ -164,6 +164,10 @@ def test_style_is_the_maplibre_style_for_an_archive():
     assert any(layer.get("source-layer") == "sar" for layer in mlt["layers"])
     with pytest.raises(otc.InvalidRequest, match="tile_format"):
         otc.style("monaco.pmtiles", tile_format="png")
+    shortbread = json.loads(otc.style("monaco.pmtiles", schema="shortbread"))
+    assert shortbread["sources"]["shortbread"]["url"] == "pmtiles://monaco.pmtiles"
+    with pytest.raises(otc.InvalidRequest, match="schema"):
+        otc.style("monaco.pmtiles", schema="mine")
 
 
 def test_write_style_pack_from_a_local_mirror(monaco, tmp_path):

@@ -210,7 +210,8 @@ serde support with these names (roadmap item A9), the mapping goes away.
   "glyphs": "https://demotiles.maplibre.org/font/{fontstack}/{range}.pbf",
   "sprite": "https://openmaptiles.github.io/osm-bright-gl-style/sprite",
   "baseUrl": "file:///…/maps/berlin-style",
-  "tileFormat": "mvt"
+  "tileFormat": "mvt",
+  "schema": "openmaptiles"
 }
 ```
 
@@ -223,7 +224,9 @@ the glyph ranges beyond Latin; `languages` adds their scripts. `glyphs` and
 default to the servers above; `baseUrl` goes before the style's glyph and
 sprite paths, which MapLibre Native needs; `sar: true` also draws the
 opt-in `sar` layer, for an archive compiled with it; `tileFormat: "mlt"`
-marks the source `"encoding": "mlt"`, for an archive compiled with MLT tiles. Progress reports `Fetched N of M
+marks the source `"encoding": "mlt"`, for an archive compiled with MLT tiles;
+`schema` is `"openmaptiles"` or `"shortbread"`, by default `archiveFile`'s,
+else `"openmaptiles"`. Progress reports `Fetched N of M
 files` with a fraction and no stage. The result is the `StylePackReport`:
 
 ```json

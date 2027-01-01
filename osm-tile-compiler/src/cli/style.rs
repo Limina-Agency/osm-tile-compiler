@@ -165,7 +165,6 @@ pub(super) fn parse_style(args: &[OsString]) -> Result<Command, String> {
         for (given, flag) in [
             (format == StyleFormat::Qml, "--format qml"),
             (output.is_some(), "--output"),
-            (schema.is_some(), "--schema"),
             (json, "--json"),
             (schema_file.is_some(), "--schema-file"),
             (layer_styles.is_some(), "--layer-styles"),
@@ -371,6 +370,7 @@ pub(super) fn style(args: StyleArgs) -> Result<(), String> {
     request.base_url = args.base_url;
     request.sar = args.sar;
     request.tile_format = args.tile_format;
+    request.schema = args.schema;
     request.relief = args.relief;
     if let Some(glyphs) = args.glyphs {
         request.glyphs = glyphs;

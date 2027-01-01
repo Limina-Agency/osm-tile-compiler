@@ -21,7 +21,8 @@ osm-tile-compiler apply live/berlin.pmtiles update.delta --in-place --trusted-ke
   `mbtiles.paths`), which Martin watches, so archives added to it, replaced in
   it or removed from it are served at once. A file given is listed under
   `sources`, named by its file name without the extension.
-- `styles/<NAME>.json`: OSM Bright for each archive found, with its source
+- `styles/<NAME>.json`: OSM Bright for each archive found (over Shortbread's
+  layers when the archive has them), with its source
   pointing at Martin's TileJSON (`/<NAME>`), `"encoding": "mlt"` for MapLibre
   Tiles, the `sar` layers when the archive has the `sar` layer, and the
   archive's center. The URLs are relative; Martin makes them absolute for

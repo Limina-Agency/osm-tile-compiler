@@ -259,12 +259,12 @@ fn refused(summary: &ArchiveSummary) -> Option<String> {
     })
 }
 
-/// OSM Bright for one archive served by Martin. URLs are relative to
+/// OSM Bright for one archive (for its schema, OpenMapTiles or Shortbread) served by Martin. URLs are relative to
 /// Martin's root; Martin makes them absolute for each client, from the
 /// address the client reached it at.
 fn style(summary: &ArchiveSummary, request: &MartinConfigRequest) -> Value {
-    let mut style = crate::maplibre_style("unused", None, None);
-    if summary.sar {
+    let mut style = crate::maplibre_style_for(summary.schema, "unused", None, None);
+    if summary.sar && summary.schema == crate::StyleSchema::Openmaptiles {
         style = crate::with_sar_layers(&style);
     }
     let mut style: Value = serde_json::from_str(&style).expect("the bundled style is JSON");
@@ -471,6 +471,20 @@ mod tests {
 
         // Written once: the output must not exist.
         assert!(write_martin_config(&request).is_err());
+
+        // A Shortbread archive gets the Shortbread style.
+        let shortbread = dir.path().join("shortbread.pmtiles");
+        archive(
+            &shortbread,
+            TileType::Mvt,
+            r#"{"vector_layers":[{"id":"streets"},{"id":"water_polygons"}]}"#,
+        );
+        let request = MartinConfigRequest::new(vec![shortbread], dir.path().join("s"));
+        let report = write_martin_config(&request).unwrap();
+        let style: Value =
+            serde_json::from_str(&std::fs::read_to_string(&report.sources[0].style).unwrap())
+                .unwrap();
+        assert_eq!(style["sources"]["shortbread"]["url"], "/shortbread");
     }
 
     #[test]

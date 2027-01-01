@@ -17,7 +17,7 @@
 //! from a local mirror); the result needs nothing more.
 
 use crate::control::CANCELLED;
-use crate::{CompileError, OMT_LANGUAGES};
+use crate::{CompileError, OMT_LANGUAGES, StyleSchema};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
@@ -29,6 +29,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// OSM Bright, adapted to the archives `compile` writes. Its three URLs are
 /// each one JSON string in the template, which [`maplibre_style`] replaces.
 const STYLE: &str = include_str!("../style/osm-bright.json");
+/// OSM Bright's look for the layers of the Shortbread schema, with the same
+/// three URLs. Its source is named `shortbread`.
+const SHORTBREAD_STYLE: &str = include_str!("../style/shortbread.json");
 const STYLE_LICENSE: &str = include_str!("../style/LICENSE.md");
 const STYLE_ARCHIVE: &str = "pmtiles://basemap.pmtiles";
 /// The style layers that draw the opt-in `sar` layer (docs/sar.md), which
@@ -58,6 +61,35 @@ const WORKERS: usize = 8;
 /// unless present), with its glyphs and sprite from the given URLs or the
 /// defaults. The template's layout is kept: only its URLs change.
 pub fn maplibre_style(archive_url: &str, glyphs: Option<&str>, sprite: Option<&str>) -> String {
+    maplibre_style_for(StyleSchema::Openmaptiles, archive_url, glyphs, sprite)
+}
+
+/// The bundled style template for archives of `schema`.
+fn template(schema: StyleSchema) -> &'static str {
+    match schema {
+        StyleSchema::Openmaptiles => STYLE,
+        StyleSchema::Shortbread => SHORTBREAD_STYLE,
+    }
+}
+
+/// The name of the basemap's source in a bundled style: `shortbread` in the
+/// Shortbread one, else `openmaptiles`.
+pub(crate) fn basemap_source(style: &serde_json::Value) -> &'static str {
+    if style["sources"]["shortbread"].is_object() {
+        "shortbread"
+    } else {
+        "openmaptiles"
+    }
+}
+
+/// [`maplibre_style`] for an archive of `schema`: OSM Bright for
+/// OpenMapTiles, and for Shortbread the same look over its layers.
+pub fn maplibre_style_for(
+    schema: StyleSchema,
+    archive_url: &str,
+    glyphs: Option<&str>,
+    sprite: Option<&str>,
+) -> String {
     let archive = if archive_url.starts_with("pmtiles://") {
         archive_url.to_owned()
     } else {
@@ -70,15 +102,18 @@ pub fn maplibre_style(archive_url: &str, glyphs: Option<&str>, sprite: Option<&s
         (DEFAULT_SPRITE_URL, sprite),
     ]
     .into_iter()
-    .fold(STYLE.to_owned(), |style, (default, url)| match url {
-        Some(url) => style.replacen(&quoted(default), &quoted(url), 1),
-        None => style,
-    })
+    .fold(
+        template(schema).to_owned(),
+        |style, (default, url)| match url {
+            Some(url) => style.replacen(&quoted(default), &quoted(url), 1),
+            None => style,
+        },
+    )
 }
 
 /// `style` with the layers that draw the opt-in `sar` layer appended after
-/// the basemap's, so that they draw above it: the style for an archive
-/// compiled with `sar`. The result is pretty-printed JSON.
+/// the basemap's, so that they draw above it: the style for an OpenMapTiles
+/// archive compiled with `sar`. The result is pretty-printed JSON.
 pub fn with_sar_layers(style: &str) -> String {
     let mut style: serde_json::Value = serde_json::from_str(style).expect("the style is JSON");
     let sar: Vec<serde_json::Value> =
@@ -96,7 +131,8 @@ pub fn with_sar_layers(style: &str) -> String {
 pub fn with_tile_format(style: &str, format: crate::TileFormat) -> String {
     let mut style: serde_json::Value = serde_json::from_str(style).expect("the style is JSON");
     if format == crate::TileFormat::Mlt {
-        style["sources"]["openmaptiles"]["encoding"] = "mlt".into();
+        let source = basemap_source(&style);
+        style["sources"][source]["encoding"] = "mlt".into();
     }
     serde_json::to_string_pretty(&style).expect("a style serializes")
 }
@@ -177,8 +213,10 @@ pub fn with_relief(style: &str, relief: &Relief) -> String {
         layer.get("source").is_none()
             || matches!(
                 layer["source-layer"].as_str(),
-                Some("landcover" | "landuse" | "park")
+                Some("landcover" | "landuse" | "park" | "land" | "sites")
             )
+            // Shortbread has glaciers among the water.
+            || layer["id"] == "water-glacier"
     };
     let below_water = layers
         .iter()
@@ -311,6 +349,9 @@ pub struct StylePackRequest {
     pub sar: bool,
     /// The encoding of the archive's tiles (see [`with_tile_format`]).
     pub tile_format: crate::TileFormat,
+    /// The archive's schema. `None` reads it from `archive_file`'s layers,
+    /// and without one takes OpenMapTiles.
+    pub schema: Option<StyleSchema>,
     /// Hillshade, terrain and contour lines to add (see [`with_relief`]).
     pub relief: Relief,
 }
@@ -329,6 +370,7 @@ impl StylePackRequest {
             base_url: None,
             sar: false,
             tile_format: crate::TileFormat::Mvt,
+            schema: None,
             relief: Relief::default(),
         }
     }
@@ -425,11 +467,20 @@ pub fn write_style_pack(
 ) -> Result<StylePackReport, CompileError> {
     request.validate()?;
     let mut ranges = glyph_ranges(request.languages.as_deref())?;
+    let schema = request
+        .schema
+        .unwrap_or_else(|| match &request.archive_file {
+            Some(file) => StyleSchema::of_layers(&crate::style::archive_layers(file)),
+            None => StyleSchema::Openmaptiles,
+        });
+    if request.sar && schema != StyleSchema::Openmaptiles {
+        return Err(CompileError::InvalidRequest(crate::style::NO_SAR.into()));
+    }
     let partial = partial_directory(&request.directory);
     let result = match &request.archive_file {
         Some(file) => {
             on_event(StylePackEvent::ReadingArchive);
-            crate::archive::glyph_ranges_used(file, &label_keys(), &should_cancel)
+            crate::archive::glyph_ranges_used(file, &label_keys(schema), &should_cancel)
                 .map_err(|e| format!("Could not read {}: {e}", file.display()))
         }
         None => Ok(Default::default()),
@@ -438,7 +489,14 @@ pub fn write_style_pack(
         ranges.extend(used);
         ranges.sort_unstable();
         ranges.dedup();
-        write_pack(request, &ranges, &partial, &mut on_event, &should_cancel)
+        write_pack(
+            request,
+            schema,
+            &ranges,
+            &partial,
+            &mut on_event,
+            &should_cancel,
+        )
     });
     let result = result.and_then(|mut report| {
         fs::rename(&partial, &request.directory).map_err(|e| {
@@ -482,6 +540,7 @@ struct Fetch {
 
 fn write_pack(
     request: &StylePackRequest,
+    schema: StyleSchema,
     ranges: &[u32],
     partial: &Path,
     on_event: &mut dyn FnMut(StylePackEvent),
@@ -585,7 +644,8 @@ fn write_pack(
             format!("{base}/")
         }
     });
-    let style = maplibre_style(
+    let style = maplibre_style_for(
+        schema,
         &request.archive_url,
         Some(&format!("{base}{PACK_GLYPHS}")),
         Some(&format!("{base}{PACK_SPRITE}")),
@@ -705,20 +765,29 @@ fn local_path(source: &str) -> PathBuf {
     }
 }
 
-/// The tag keys whose values the style's labels show: the `{key}` tokens
-/// of its `text-field`s.
-fn label_keys() -> Vec<String> {
-    let style: serde_json::Value = serde_json::from_str(STYLE).expect("the style is JSON");
-    let mut keys = BTreeSet::new();
-    for layer in style["layers"].as_array().into_iter().flatten() {
-        let Some(field) = layer["layout"]["text-field"].as_str() else {
-            continue;
-        };
-        for token in field.split('{').skip(1) {
-            if let Some((key, _)) = token.split_once('}') {
-                keys.insert(key.to_owned());
+/// The tag keys whose values the labels of `schema`'s style show: the
+/// `{key}` tokens of its `text-field`s, and the keys they `get`.
+fn label_keys(schema: StyleSchema) -> Vec<String> {
+    fn collect(field: &serde_json::Value, keys: &mut BTreeSet<String>) {
+        if let Some(text) = field.as_str() {
+            for token in text.split('{').skip(1) {
+                if let Some((key, _)) = token.split_once('}') {
+                    keys.insert(key.to_owned());
+                }
             }
         }
+        if let (Some("get"), Some(key)) = (field[0].as_str(), field[1].as_str()) {
+            keys.insert(key.to_owned());
+        }
+        for part in field.as_array().into_iter().flatten() {
+            collect(part, keys);
+        }
+    }
+    let style: serde_json::Value =
+        serde_json::from_str(template(schema)).expect("the style is JSON");
+    let mut keys = BTreeSet::new();
+    for layer in style["layers"].as_array().into_iter().flatten() {
+        collect(&layer["layout"]["text-field"], &mut keys);
     }
     keys.into_iter().collect()
 }
@@ -875,6 +944,84 @@ mod tests {
         );
     }
 
+    /// The Shortbread style draws every layer of the schema and no other,
+    /// with unique ids, from its one source, in the fonts a pack has.
+    #[test]
+    fn the_shortbread_style_draws_the_layers_of_the_schema() {
+        let text = maplibre_style_for(
+            StyleSchema::Shortbread,
+            "region.pmtiles",
+            Some("glyphs"),
+            Some("sprite"),
+        );
+        let style: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(basemap_source(&style), "shortbread");
+        let source = &style["sources"]["shortbread"];
+        assert_eq!(source["url"], "pmtiles://region.pmtiles");
+        assert_eq!(style["glyphs"], "glyphs");
+        assert_eq!(style["sprite"], "sprite");
+        let layers = style["layers"].as_array().unwrap();
+        let ids: BTreeSet<_> = layers.iter().map(|l| l["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), layers.len());
+        let drawn: BTreeSet<_> = layers
+            .iter()
+            .filter(|l| l["id"] != "background")
+            .map(|l| {
+                assert_eq!(l["source"], "shortbread", "{l}");
+                l["source-layer"].as_str().unwrap()
+            })
+            .collect();
+        let schema = crate::omt::schema::shortbread();
+        assert_eq!(drawn, schema.layers().into_iter().collect());
+        for font in layers
+            .iter()
+            .filter_map(|l| l["layout"]["text-font"].as_array())
+            .flatten()
+        {
+            assert!(STYLE_FONTSTACKS.contains(&font.as_str().unwrap()), "{font}");
+        }
+
+        // Relief goes above the land and below the water.
+        let relief = Relief {
+            dem_url: Some("terrain.pmtiles".into()),
+            ..Relief::default()
+        };
+        let with: serde_json::Value = serde_json::from_str(&with_relief(&text, &relief)).unwrap();
+        let with = with["layers"].as_array().unwrap();
+        let at = with.iter().position(|l| l["id"] == "hillshade").unwrap();
+        assert_eq!(with[at - 1]["id"], "water-glacier");
+        assert!(with[..at - 1].iter().all(|l| l["source-layer"] != "ocean"));
+        let first_water = &with[at + 1]["source-layer"];
+        assert_eq!(first_water, "water_lines");
+
+        let mlt: serde_json::Value =
+            serde_json::from_str(&with_tile_format(&text, crate::TileFormat::Mlt)).unwrap();
+        assert_eq!(mlt["sources"]["shortbread"]["encoding"], "mlt");
+        assert_eq!(mlt["sources"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_shortbread_pack_has_the_shortbread_style_and_no_sar() {
+        let temp = tempfile::tempdir().unwrap();
+        let (glyphs, sprite) = mirror(&temp.path().join("mirror"));
+        let mut request = StylePackRequest::new(temp.path().join("pack"), "berlin.pmtiles");
+        request.glyphs = glyphs;
+        request.sprite = sprite;
+        request.schema = Some(StyleSchema::Shortbread);
+        request.sar = true;
+        let error = write_style_pack(&request, |_| {}, || false).unwrap_err();
+        assert_eq!(error.kind(), "invalid_request", "{error}");
+        request.sar = false;
+        write_style_pack(&request, |_| {}, || false).unwrap();
+        let style: serde_json::Value =
+            serde_json::from_slice(&fs::read(temp.path().join("pack/style.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            style["sources"]["shortbread"]["url"],
+            "pmtiles://berlin.pmtiles"
+        );
+    }
+
     #[test]
     fn sar_layers_go_after_the_basemap_layers() {
         let style = maplibre_style("region.pmtiles", None, None);
@@ -915,7 +1062,14 @@ mod tests {
 
     #[test]
     fn labels_show_these_keys() {
-        assert_eq!(label_keys(), ["name:latin", "name:nonlatin", "ref"]);
+        assert_eq!(
+            label_keys(StyleSchema::Openmaptiles),
+            ["name:latin", "name:nonlatin", "ref"]
+        );
+        assert_eq!(
+            label_keys(StyleSchema::Shortbread),
+            ["housenumber", "name", "ref"]
+        );
     }
 
     #[test]

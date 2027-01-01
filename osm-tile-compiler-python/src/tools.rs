@@ -393,11 +393,23 @@ fn tile_format(id: &str) -> Result<osm_tile_compiler::TileFormat, CompileError> 
         .ok_or_else(|| invalid(format!("unknown tile_format '{id}': it is mvt or mlt")))
 }
 
+fn style_schema(id: &str) -> Result<osm_tile_compiler::StyleSchema, CompileError> {
+    osm_tile_compiler::StyleSchema::from_id(id).ok_or_else(|| {
+        invalid(format!(
+            "unknown schema '{id}': it is openmaptiles or shortbread"
+        ))
+    })
+}
+
 /// The MapLibre style (OSM Bright, adapted to the compiler's layers) for the
 /// archive at `archive_url`, as JSON text: what the command line's `style`
-/// prints. A URL without a scheme gets `pmtiles://`.
+/// prints. A URL without a scheme gets `pmtiles://`. `schema` is the
+/// archive's, by default a local archive's own, else `"openmaptiles"`.
 #[pyfunction]
-#[pyo3(signature = (archive_url, *, glyphs = None, sprite = None, sar = false, tile_format = "mvt".to_string()))]
+#[pyo3(signature = (
+    archive_url, *, glyphs = None, sprite = None, sar = false,
+    tile_format = "mvt".to_string(), schema = None,
+))]
 pub(crate) fn style(
     py: Python<'_>,
     archive_url: String,
@@ -405,26 +417,29 @@ pub(crate) fn style(
     sprite: Option<String>,
     sar: bool,
     tile_format: String,
+    schema: Option<String>,
 ) -> PyResult<String> {
-    let format = self::tile_format(&tile_format).map_err(|error| to_py_err(py, &error))?;
-    let mut style =
-        osm_tile_compiler::maplibre_style(&archive_url, glyphs.as_deref(), sprite.as_deref());
-    if sar {
-        style = osm_tile_compiler::with_sar_layers(&style);
-    }
-    if format != osm_tile_compiler::TileFormat::Mvt {
-        style = osm_tile_compiler::with_tile_format(&style, format);
-    }
-    Ok(style)
+    let mut request = osm_tile_compiler::StyleRequest::new(archive_url);
+    request.glyphs = glyphs;
+    request.sprite = sprite;
+    request.sar = sar;
+    let report = (|| {
+        request.tile_format = self::tile_format(&tile_format)?;
+        request.schema = schema.as_deref().map(style_schema).transpose()?;
+        osm_tile_compiler::run_style(&request, &mut |_, _, _| {}, &|| false)
+    })()
+    .map_err(|error| to_py_err(py, &error))?;
+    Ok(report.style.unwrap_or_default())
 }
 
 /// Writes an offline style pack (style, glyphs, sprite) for the archive at
-/// `archive_url` into `directory`, which must not exist yet.
+/// `archive_url` into `directory`, which must not exist yet. `schema` is the
+/// archive's, by default `archive_file`'s own, else `"openmaptiles"`.
 #[pyfunction]
 #[pyo3(signature = (
     directory, archive_url, *, archive_file = None, languages = None, glyphs = None,
     sprite = None, base_url = None, sar = false, tile_format = "mvt".to_string(),
-    progress = None, cancel = None,
+    schema = None, progress = None, cancel = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_style_pack(
@@ -438,6 +453,7 @@ pub(crate) fn write_style_pack(
     base_url: Option<String>,
     sar: bool,
     tile_format: String,
+    schema: Option<String>,
     progress: Option<Bound<'_, PyAny>>,
     cancel: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
@@ -448,6 +464,7 @@ pub(crate) fn write_style_pack(
     request.sar = sar;
     let setup = (|| {
         request.tile_format = self::tile_format(&tile_format)?;
+        request.schema = schema.as_deref().map(style_schema).transpose()?;
         if let Some(glyphs) = glyphs {
             request.glyphs = glyphs;
         }

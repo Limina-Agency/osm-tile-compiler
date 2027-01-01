@@ -2,7 +2,11 @@
 (commit 563b249f7ae71528b1f1e327cb9c019d0dda4c50), modified by Limina: the
 `openmaptiles` source points at a PMTiles archive and credits OpenMapTiles and
 OpenStreetMap, and the glyphs come from demotiles.maplibre.org instead of
-MapTiler. Its license follows, unchanged.
+MapTiler. `shortbread.json` is derived from it by Limina: its layers draw the
+Shortbread schema's instead of OpenMapTiles', with new filters, and layers for
+what OSM Bright does not draw. Shortbread tiles are not in the OpenMapTiles
+schema, so it credits OSM Bright for the design and OpenStreetMap for the
+data. OSM Bright's license follows, unchanged.
 
 ---
 

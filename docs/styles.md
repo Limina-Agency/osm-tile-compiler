@@ -120,7 +120,7 @@ The `style` job (`run_style`, `StyleRequest`) takes:
 
 | Field | CLI | |
 | --- | --- | --- |
-| `customSchema` | `--schema-file FILE` | The archive's YAML schema. Its layers' blocks follow the basemap's. Without OpenMapTiles' `transportation` layer (or, for QML, Shortbread's `streets`), the archive is not a basemap and the style holds only the blocks. |
+| `customSchema` | `--schema-file FILE` | The archive's YAML schema. Its layers' blocks follow the basemap's. Without OpenMapTiles' `transportation` layer or Shortbread's `streets`, the archive is not a basemap and the style holds only the blocks. |
 | `layerStyles` | `--layer-styles FILE` | A layer styles file, drawn after everything else. For a local archive whose metadata lists no basemap roads layer (an archive of data layers alone), the style holds only these. |
 | `layerStylesArchive` | `--layer-styles-archive URL` | MapLibre only: the archive the layer styles' layers are in, when it is not `archive`, such as an overlay beside the basemap. Its layers get a source of their own, `layer-styles`. A QML styles one archive, so write the overlay's QML with the overlay as the archive. |
 

@@ -507,6 +507,9 @@ struct StylePackJson {
     sar: bool,
     /// The archive's tiles: "mvt" or "mlt" [default: mvt].
     tile_format: Option<String>,
+    /// "openmaptiles" or "shortbread" [default: `archiveFile`'s, else
+    /// openmaptiles].
+    schema: Option<crate::StyleSchema>,
 }
 
 fn style_pack_request(request: Value) -> Result<StylePackRequest, JobError> {
@@ -517,6 +520,7 @@ fn style_pack_request(request: Value) -> Result<StylePackRequest, JobError> {
     request.languages = json.languages;
     request.base_url = json.base_url;
     request.sar = json.sar;
+    request.schema = json.schema;
     if let Some(id) = json.tile_format {
         request.tile_format = tile_format(&id)?;
     }
@@ -702,9 +706,11 @@ mod tests {
             "glyphs": "https://example.com/{fontstack}/{range}.pbf",
             "baseUrl": "asset://pack",
             "tileFormat": "mlt",
+            "schema": "shortbread",
         }))
         .unwrap();
         assert_eq!(request.tile_format, crate::TileFormat::Mlt);
+        assert_eq!(request.schema, Some(crate::StyleSchema::Shortbread));
         assert_eq!(request.directory, PathBuf::from("/nowhere/pack"));
         assert_eq!(request.languages, Some(vec!["uk".to_string()]));
         assert_eq!(request.base_url.as_deref(), Some("asset://pack"));

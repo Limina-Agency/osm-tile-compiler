@@ -64,10 +64,33 @@ fn serves_an_archive_until_stopped() {
         .add_tile(TileCoord::new(14, 9100, 5550).unwrap(), &tile)
         .unwrap();
     writer.finalize().unwrap();
+    // A Shortbread archive beside it, and a pack with the OpenMapTiles style.
+    let shortbread = dir.path().join("shortbread.pmtiles");
+    let mut writer = PmTilesWriter::new(TileType::Mvt)
+        .precompressed(Compression::Gzip)
+        .min_zoom(14)
+        .max_zoom(14)
+        .metadata(r#"{"vector_layers":[{"id":"streets"},{"id":"water_polygons"}]}"#)
+        .create(File::create(&shortbread).unwrap())
+        .unwrap();
+    writer
+        .add_tile(TileCoord::new(14, 9100, 5550).unwrap(), &tile)
+        .unwrap();
+    writer.finalize().unwrap();
+    let pack = dir.path().join("pack");
+    std::fs::create_dir_all(pack.join("fonts")).unwrap();
+    std::fs::write(pack.join("sprite.json"), "{}").unwrap();
+    std::fs::write(
+        pack.join("style.json"),
+        osm_tile_compiler::maplibre_style("x", None, Some("sprite")),
+    )
+    .unwrap();
 
     let mut server = Command::new(BIN)
         .arg("serve")
-        .arg(&archive)
+        .args([&archive, &shortbread])
+        .arg("--style-pack")
+        .arg(&pack)
         .args(["--port", "0"])
         .stderr(Stdio::piped())
         .spawn()
@@ -108,6 +131,15 @@ fn serves_an_archive_until_stopped() {
         style["sources"]["openmaptiles"]["url"],
         format!("http://{address}/tiles/krakow.json")
     );
+    // The pack's style draws nothing of Shortbread: the bundled one does,
+    // with the pack's icons.
+    let (_, body) = get("/styles/shortbread.json");
+    let style: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        style["sources"]["shortbread"]["url"],
+        format!("http://{address}/tiles/shortbread.json")
+    );
+    assert_eq!(style["sprite"], format!("http://{address}/sprite"));
     let (_, body) = get("/tiles/krakow.json");
     let tilejson: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(tilejson["name"], "Kraków");

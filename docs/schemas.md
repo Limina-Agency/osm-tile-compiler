@@ -83,6 +83,12 @@ Three things to know when comparing with other Shortbread tiles:
 - `way_area` of `boundary_labels` is in hectares on the ground.
 - Where a region's extract lacks a border's relation, the border is missing.
 
+`style` draws a Shortbread archive in MapLibre and in QGIS as it draws an
+OpenMapTiles one: in OSM Bright's look, every layer of the schema included.
+It knows the schema from a local archive's metadata, or from `--schema
+shortbread` for a remote one. `serve`, `martin-config` and offline style packs
+do the same, except that the opt-in `sar` layer is OpenMapTiles only.
+
 Shortbread reads only the water polygons dataset, for its `ocean` layer, so
 `--sources` needs only `water-polygons-split-3857.zip`.
 

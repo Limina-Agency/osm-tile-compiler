@@ -129,8 +129,8 @@ Commands:
   schema           Check a tile schema (docs/schemas.md): 'verify' runs the
                    examples it lists and exits with 1 if any fails; 'layers'
                    lists its layers
-  style            Print a MapLibre style (OSM Bright) for an archive that
-                   MapLibre loads from ARCHIVE_URL through the PMTiles protocol;
+  style            Print a MapLibre style (OSM Bright) for an OpenMapTiles or
+                   Shortbread archive that MapLibre loads from ARCHIVE_URL through the PMTiles protocol;
                    'pmtiles://' is prepended unless present. With --offline,
                    write it to a directory with its fonts and icons instead;
                    with --format qml, write a QGIS style for the archive's
@@ -771,9 +771,10 @@ Style options:
                         icons; not with --offline) [default: maplibre]
   --output <FILE>       Write the style to FILE instead of stdout; one already
                         there is replaced
-  --schema <S>          With --format qml: openmaptiles or shortbread
-                        [default: a local archive's, else openmaptiles]. A
-                        local archive with a sar layer gets its styles too
+  --schema <S>          The archive's schema: openmaptiles or shortbread
+                        [default: a local archive's, else openmaptiles]. With
+                        --format qml, a local archive with a sar layer gets
+                        its styles too
   --json                Print what was written as JSON on stdout (with the
                         style itself when there is no --output)
   --schema-file <FILE>  The archive's YAML schema: draw the style blocks of

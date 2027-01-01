@@ -1873,7 +1873,7 @@ fn shortbread_rules() -> Vec<Rule> {
         fill(
             "land-residential",
             "land",
-            &kind("'residential', 'garages'"),
+            &kind("'residential'"),
             0,
             "#eae6e166",
         ),
@@ -1887,7 +1887,10 @@ fn shortbread_rules() -> Vec<Rule> {
         fill(
             "land-industrial",
             "land",
-            &kind("'industrial', 'railway', 'quarry', 'landfill', 'brownfield'"),
+            &kind(
+                "'industrial', 'garages', 'railway', 'quarry', 'landfill', 'brownfield', \
+                 'greenfield'",
+            ),
             0,
             "#fff4c257",
         ),
@@ -1912,23 +1915,17 @@ fn shortbread_rules() -> Vec<Rule> {
             "land",
             &kind(
                 "'grass', 'grassland', 'meadow', 'park', 'village_green', 'recreation_ground', \
-                 'garden', 'golf_course', 'playground', 'allotments', 'heath', 'scrub', \
-                 'pitch', 'dog_park'",
+                 'garden', 'golf_course', 'miniature_golf', 'playground', 'allotments', \
+                 'heath', 'scrub'",
             ),
             0,
             "#d8e8c8",
         ),
-        fill(
-            "land-forest",
-            "land",
-            &kind("'forest', 'wood'"),
-            0,
-            "#66aa4433",
-        ),
+        fill("land-forest", "land", &kind("'forest'"), 0, "#66aa4433"),
         fill(
             "land-wetland",
             "land",
-            &kind("'wetland', 'marsh', 'swamp', 'bog'"),
+            &kind("'swamp', 'bog', 'string_bog', 'wet_meadow', 'marsh'"),
             0,
             "#d6e8e4",
         ),
@@ -1940,7 +1937,6 @@ fn shortbread_rules() -> Vec<Rule> {
             0,
             "#e0dcd6",
         ),
-        fill("land-glacier", "land", &kind("'glacier'"), 0, "#ffffff99"),
         fill("sites-hospital", "sites", &kind("'hospital'"), 0, "#ffddee"),
         fill(
             "sites-school",
@@ -1965,7 +1961,20 @@ fn shortbread_rules() -> Vec<Rule> {
             "#a0c8f0",
             &[(13.0, 0.5), (20.0, 2.0)],
         ),
-        fill("water-polygons", "water_polygons", "", 0, "#bfd9f2"),
+        fill(
+            "water-polygons",
+            "water_polygons",
+            "\"kind\" <> 'glacier'",
+            0,
+            "#bfd9f2",
+        ),
+        fill(
+            "water-glacier",
+            "water_polygons",
+            &kind("'glacier'"),
+            0,
+            "#ffffff99",
+        ),
         fill("dam-polygons", "dam_polygons", "", 0, "#f0ece8"),
         line(
             "dam-lines",

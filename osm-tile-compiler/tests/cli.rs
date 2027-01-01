@@ -1560,7 +1560,7 @@ fn style_writes_a_qgis_style_with_format_qml() {
 
     for (args, expected) in [
         (&["--format", "svg"][..], "--format must be maplibre or qml"),
-        (&["--schema", "shortbread"], "OpenMapTiles"),
+        (&["--schema", "shortbread", "--sar"], "Shortbread has none"),
         (
             &["--format", "qml", "--offline", "pack"],
             "does not go with --offline",

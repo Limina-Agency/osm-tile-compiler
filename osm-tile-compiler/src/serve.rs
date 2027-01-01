@@ -30,8 +30,8 @@
 //! asked for, so a phone that loads `http://192.168.1.20:8080/styles/x.json`
 //! gets URLs it can reach. Every response allows any origin (CORS).
 
-use crate::CompileError;
 use crate::archive::{ArchiveReader, Entry};
+use crate::{CompileError, StyleSchema};
 use pmtiles::{TileCoord, TileId};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -143,6 +143,8 @@ struct Archive {
     encoding: Option<&'static str>,
     /// Whether the archive holds the `sar` layer.
     sar: bool,
+    /// The schema its layers are of, which the bundled style is for.
+    schema: StyleSchema,
     source: Source,
     /// MLT tiles served as MVT, with the tiles transcoded so far.
     transcode: Option<Mutex<TranscodedTiles>>,
@@ -272,6 +274,8 @@ pub(crate) struct ArchiveSummary {
     pub encoding: Option<&'static str>,
     /// Whether the archive holds the `sar` layer.
     pub sar: bool,
+    /// The schema its layers are of, which the bundled style is for.
+    pub schema: StyleSchema,
 }
 
 /// Opens the archive at `path` as `serve` does and describes it.
@@ -281,6 +285,7 @@ pub(crate) fn summarize(path: &Path) -> Result<ArchiveSummary, String> {
         mlt: archive.extension == "mlt",
         encoding: archive.encoding,
         sar: archive.sar,
+        schema: archive.schema,
         tilejson: archive.tilejson,
         info: archive.info,
     })
@@ -441,6 +446,7 @@ impl Archive {
         );
         Ok(Self {
             sar: has_sar(&tilejson),
+            schema: StyleSchema::of_layers(&vector_layers(&tilejson)),
             info: ServedArchive {
                 name,
                 path: path.to_owned(),
@@ -545,6 +551,7 @@ impl Archive {
         let tilejson = tilejson(&name, &metadata, min_zoom, max_zoom, bounds, center);
         Ok(Self {
             sar: has_sar(&tilejson),
+            schema: StyleSchema::of_layers(&vector_layers(&tilejson)),
             info: ServedArchive {
                 name,
                 path: path.to_owned(),
@@ -720,6 +727,29 @@ fn has_sar(tilejson: &Value) -> bool {
     tilejson["vector_layers"]
         .as_array()
         .is_some_and(|layers| layers.iter().any(|l| l["id"] == crate::SAR_LAYER))
+}
+
+/// The layers a TileJSON lists.
+fn vector_layers(tilejson: &Value) -> Vec<&str> {
+    let layers = tilejson["vector_layers"].as_array();
+    let ids = layers
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l["id"].as_str());
+    ids.collect()
+}
+
+/// Whether `style` draws any layer of the archive, or the archive lists
+/// none.
+fn draws(style: &Value, archive: &Archive) -> bool {
+    let held = vector_layers(&archive.tilejson);
+    let mut drawn = style["layers"].as_array().into_iter().flatten();
+    held.is_empty()
+        || drawn.any(|l| {
+            l["source-layer"]
+                .as_str()
+                .is_some_and(|layer| held.contains(&layer))
+        })
 }
 
 /// A request's method, path (percent-decoded segments) and the headers it
@@ -1173,7 +1203,8 @@ fn tile(archive: &Archive, z: u8, x: u32, y: u32, accepts_gzip: bool) -> Respons
     }
 }
 
-/// The archive's style: the pack's, or the bundled one, with its source
+/// The archive's style: the pack's when it draws the archive's layers, or
+/// the bundled one for the archive's schema, with its source
 /// pointing at the archive's TileJSON, glyphs and sprite at the pack's files
 /// when there is a pack, the `sar` layers added when the archive has that
 /// layer and the style lacks them, and the view starting at the archive's
@@ -1183,14 +1214,19 @@ fn style(state: &State, archive: &Archive, origin: &str) -> Value {
         return raster_style(archive, origin);
     }
     let mut style = match &state.style_pack {
-        Some(pack) => pack.style.clone(),
-        None => serde_json::from_str(&crate::maplibre_style("unused", None, None))
-            .expect("the bundled style is JSON"),
+        Some(pack) if draws(&pack.style, archive) => pack.style.clone(),
+        _ => serde_json::from_str(&crate::maplibre_style_for(
+            archive.schema,
+            "unused",
+            None,
+            None,
+        ))
+        .expect("the bundled style is JSON"),
     };
     let draws_sar = style["layers"]
         .as_array()
         .is_some_and(|layers| layers.iter().any(|l| l["source-layer"] == crate::SAR_LAYER));
-    if archive.sar && !draws_sar {
+    if archive.sar && !draws_sar && archive.schema == StyleSchema::Openmaptiles {
         style = serde_json::from_str(&crate::with_sar_layers(&style.to_string()))
             .expect("the style is JSON");
     }

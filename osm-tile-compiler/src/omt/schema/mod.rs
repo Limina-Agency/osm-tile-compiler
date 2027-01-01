@@ -32,7 +32,7 @@ use std::sync::Arc;
 use value::Val;
 use yaml::Node;
 
-/// Planetiler's Shortbread schema, as its v0.10.2 release ships it.
+/// Shortbread 1.1, from the Shortbread 1.0 schema of Planetiler v0.10.2.
 const SHORTBREAD_YAML: &str = include_str!("shortbread.yml");
 /// Its examples: the Shortbread specification as test cases.
 const SHORTBREAD_SPEC_YAML: &str = include_str!("shortbread.spec.yml");
@@ -204,7 +204,7 @@ pub enum TileSchema {
     /// The native port of OpenMapTiles 3.16 [default].
     #[default]
     OpenMapTiles,
-    /// Shortbread 1.0, the schema Planetiler ships.
+    /// Shortbread 1.1.
     Shortbread,
     /// A schema of the caller's.
     Custom(Arc<Schema>),

@@ -162,6 +162,8 @@ serve ranges):
 ```
 
 The style is OSM Bright from OpenMapTiles, adapted to this compiler's layers.
+A Shortbread archive gets the same look over Shortbread's layers (`style`
+reads a local archive's schema; give `--schema shortbread` for a remote one).
 It credits OpenMapTiles and OpenStreetMap in the map's corner, as their
 licenses require.
 
@@ -353,7 +355,8 @@ GeoJSON, GeoPackage, Shapefile, FlatGeobuf, GeoParquet or CSV files through
 the same feature rules, and a layer can say how it is drawn (`style`, see
 [docs/styles.md](docs/styles.md)), which `style --schema-file` turns into
 MapLibre layers or a QGIS style. Shortbread follows the 1.1 specification, the
-one openstreetmap.org's vector tiles follow. Schemas are data, not scripts, so they are
+one openstreetmap.org's vector tiles follow, and `style`, `serve`,
+`martin-config` and offline style packs draw it as they do OpenMapTiles. Schemas are data, not scripts, so they are
 as safe to load on a phone as any other input.
 
 ### Your own data beside the basemap

@@ -100,7 +100,7 @@ dicts, the same fields the command line prints with `--json`.
 | `write_search_index(archive, output, *, threads)` | Builds the offline search index of an archive | no | yes |
 | `SearchIndex(path)` | Opens an index, or the one beside an archive; `.search(text, *, near, within, layers, limit)` | no | no |
 | `write_building_levels(archive, output, *, threads)` | Writes the building-level archive of a basemap | no | yes |
-| `style(archive_url, *, glyphs, sprite, sar, tile_format)` | The MapLibre style for an archive, as JSON text | no | no |
+| `style(archive_url, *, glyphs, sprite, sar, tile_format, schema)` | The MapLibre style for an OpenMapTiles or Shortbread archive, as JSON text | no | no |
 | `write_style_pack(directory, archive_url, **options)` | Writes the style with its glyphs and sprite for offline use | yes | yes |
 | `write_martin_config(inputs, output, *, fonts, sprites)` | Writes a Martin tile server configuration | no | no |
 | `TileServer(archives, *, address, style_pack)` | Serves archives, TileJSON, styles and a map page on a background thread; a context manager | no | no |

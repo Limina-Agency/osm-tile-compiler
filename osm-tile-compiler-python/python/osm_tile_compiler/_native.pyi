@@ -168,6 +168,7 @@ def style(
     sprite: str | None = None,
     sar: bool = False,
     tile_format: Literal["mvt", "mlt"] = "mvt",
+    schema: Literal["openmaptiles", "shortbread"] | None = None,
 ) -> str: ...
 def write_style_pack(
     directory: _Path,
@@ -180,6 +181,7 @@ def write_style_pack(
     base_url: str | None = None,
     sar: bool = False,
     tile_format: Literal["mvt", "mlt"] = "mvt",
+    schema: Literal["openmaptiles", "shortbread"] | None = None,
     progress: Callable[[Progress], object] | None = None,
     cancel: _Cancel = None,
 ) -> _Report: ...
