@@ -342,9 +342,9 @@ one after the other, and writes one archive, the same byte for byte as an
 ordinary compile's. `auto` takes as many pieces as it needs for each to fit
 in memory, and reads an extract that fits whole without splitting it;
 `--shards 16` sets the number, from 2 to 64. `--plan` shows the number, the
-memory and the disk space before anything runs. In 1.5 GB of memory, Poland
-compiles in 168 s with it and in 232 s without
-([docs/performance.md](docs/performance.md#shard-mode)).
+memory and the disk space before anything runs. Europe (35.8 GB) compiles in
+56 minutes on 4 cores and 16 GB of memory, with 44 GiB of disk beside the
+extract ([docs/performance.md](docs/performance.md#shard-mode)).
 
 Each piece is removed once it is read. With `--resume` they stay until all
 are read, which takes about the extract's size more disk, and a compile that

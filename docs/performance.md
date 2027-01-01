@@ -401,6 +401,24 @@ byte-identical.
 - The shards' time hardly changes with the memory: each piece's node store
   fits either way.
 
+Europe on GitHub's `ubuntu-24.04` runners (4 vCPU, 16 GB, no limit set), from
+Geofabrik's extract of 2026-12-31 (35.8 GB), with the supplemental datasets
+and one command, `compile europe.osm.pbf --shards …`. One run each, on
+different runners, so the times don't compare.
+
+| Mode | CPU | Split | Read stage | Compile | Peak RSS | Disk beside the input |
+|---|---|---|---|---|---|---|
+| `auto`, 7 shards | EPYC 9V45 | 615 s | 1,677 s | 55 min 35 s | 8.7 GiB | 43.5 GiB |
+| 64 shards | EPYC 7763 | 716 s | 2,072 s | 71 min 28 s | 4.1 GiB | 38.2 GiB |
+
+- Both archives are the same 30.0 GB, byte for byte: 22.8 million tiles, which
+  `verify` decoded. Read whole, the read stage would need about 35 GiB.
+- The disk is the peak of the shards, the sort's runs, the datasets and the
+  archive together. `--resume` keeps the shards longer and needs up to 32 GiB
+  more.
+- The peak RSS counts mapped files, such as the node store's pages, which the
+  system can take back.
+
 ## Cost in an app's process
 
 Measured once on 2026-11-04 on a laptop: AMD Ryzen 7 5800H (8 cores, 16
