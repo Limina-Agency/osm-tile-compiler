@@ -19,6 +19,27 @@ pub(super) fn java_round(v: f64) -> f64 {
     }
 }
 
+/// Double-double arithmetic: `(hi, lo)` with |lo| <= ulp(hi) / 2.
+type Double = (f64, f64);
+
+fn two_sum(a: f64, b: f64) -> Double {
+    let s = a + b;
+    let v = s - a;
+    (s, (a - (s - v)) + (b - v))
+}
+
+fn add(a: Double, b: Double) -> Double {
+    let (s, e) = two_sum(a.0, b.0);
+    let (s, e) = two_sum(s, e + a.1 + b.1);
+    (s, e)
+}
+
+fn mul(a: Double, b: Double) -> Double {
+    let p = a.0 * b.0;
+    let e = a.0.mul_add(b.0, -p);
+    two_sum(p, e + a.0 * b.1 + a.1 * b.0)
+}
+
 /// Java's `Math.sin` and `Math.cos`, as nearly as can be had: HotSpot's
 /// intrinsics round almost all results correctly, so this returns the
 /// correctly rounded values, from a double-double evaluation (about 100 bits)
@@ -28,27 +49,6 @@ pub(super) fn java_round(v: f64) -> f64 {
 pub(super) fn java_sin_cos(x: f64) -> (f64, f64) {
     if !x.is_finite() || x.abs() > 1.0e6 {
         return (x.sin(), x.cos());
-    }
-    // Double-double arithmetic: (hi, lo) with |lo| <= ulp(hi) / 2.
-    fn two_sum(a: f64, b: f64) -> (f64, f64) {
-        let s = a + b;
-        let v = s - a;
-        (s, (a - (s - v)) + (b - v))
-    }
-    fn add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
-        let (s, e) = two_sum(a.0, b.0);
-        let (s, e) = two_sum(s, e + a.1 + b.1);
-        (s, e)
-    }
-    fn mul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
-        let p = a.0 * b.0;
-        let e = a.0.mul_add(b.0, -p);
-        two_sum(p, e + a.0 * b.1 + a.1 * b.0)
-    }
-    fn div(a: (f64, f64), b: f64) -> (f64, f64) {
-        let q = a.0 / b;
-        let r = add(a, (-(q * b), -(q.mul_add(b, -(q * b)))));
-        two_sum(q, r.0 / b)
     }
     // pi / 2 as the sum of three doubles.
     const P: [f64; 3] = [
@@ -62,29 +62,93 @@ pub(super) fn java_sin_cos(x: f64) -> (f64, f64) {
         let p = k * part;
         r = add(r, (-p, -(k.mul_add(part, -p))));
     }
-    let r2 = mul(r, r);
-    // Taylor series of sin and cos at r, |r| <= pi / 4 (plus rounding).
-    let (mut sin, mut term): ((f64, f64), (f64, f64)) = (r, r);
-    let mut n = 1.0;
-    while term.0.abs() > 1.0e-40 {
-        term = div(mul(term, r2), -((n + 1.0) * (n + 2.0)));
-        sin = add(sin, term);
-        n += 2.0;
-    }
-    let (mut cos, mut term): ((f64, f64), (f64, f64)) = ((1.0, 0.0), (1.0, 0.0));
-    let mut n = 0.0;
-    while term.0.abs() > 1.0e-40 {
-        term = div(mul(term, r2), -((n + 1.0) * (n + 2.0)));
-        cos = add(cos, term);
-        n += 2.0;
-    }
-    let (sin, cos) = (sin.0 + sin.1, cos.0 + cos.1);
+    let (sin, cos) = short_series(r).unwrap_or_else(|| full_series(r));
     match (k as i64).rem_euclid(4) {
         0 => (sin, cos),
         1 => (cos, -sin),
         2 => (-sin, -cos),
         _ => (-cos, sin),
     }
+}
+
+/// The sine and cosine of `r`, |r| <= pi / 4 (plus rounding), rounded from
+/// their Taylor series in double-double.
+fn full_series(r: Double) -> (f64, f64) {
+    let div = |a: Double, b: f64| {
+        let q = a.0 / b;
+        let r = add(a, (-(q * b), -(q.mul_add(b, -(q * b)))));
+        two_sum(q, r.0 / b)
+    };
+    let r2 = mul(r, r);
+    let (mut sin, mut term): (Double, Double) = (r, r);
+    let mut n = 1.0;
+    while term.0.abs() > 1.0e-40 {
+        term = div(mul(term, r2), -((n + 1.0) * (n + 2.0)));
+        sin = add(sin, term);
+        n += 2.0;
+    }
+    let (mut cos, mut term): (Double, Double) = ((1.0, 0.0), (1.0, 0.0));
+    let mut n = 0.0;
+    while term.0.abs() > 1.0e-40 {
+        term = div(mul(term, r2), -((n + 1.0) * (n + 2.0)));
+        cos = add(cos, term);
+        n += 2.0;
+    }
+    (sin.0 + sin.1, cos.0 + cos.1)
+}
+
+/// [`full_series`] with the small terms in plain doubles: the same values,
+/// or `None` where the error of that could change how one of them rounds,
+/// for one angle in some thousands.
+fn short_series(r: Double) -> Option<(f64, f64)> {
+    /// (-1)^(n / 2) / n! for n = 3, 5, 7 and n = 2, 4, 6.
+    const SIN: [Double; 3] = [
+        (-1.0 / 6.0, f64::from_bits(0xBC65_5555_5555_5555)),
+        (1.0 / 120.0, f64::from_bits(0x3C01_1111_1111_1111)),
+        (-1.0 / 5040.0, f64::from_bits(0xBB6A_01A0_1A01_A01A)),
+    ];
+    const COS: [Double; 3] = [
+        (-0.5, 0.0),
+        (1.0 / 24.0, f64::from_bits(0x3C45_5555_5555_5555)),
+        (-1.0 / 720.0, f64::from_bits(0x3BEF_49F4_9F49_F49F)),
+    ];
+    let r2 = mul(r, r);
+    /// The same for the seven terms from `n` on.
+    const fn rest(mut n: u32) -> [f64; 7] {
+        let mut terms = [1.0; 7];
+        let mut at = 0;
+        while at < terms.len() {
+            let mut factor = n;
+            while factor > 1 {
+                // Exact up to 22!.
+                terms[at] *= factor as f64;
+                factor -= 1;
+            }
+            terms[at] = if n % 4 < 2 { 1.0 } else { -1.0 } / terms[at];
+            at += 1;
+            n += 2;
+        }
+        terms
+    }
+    const SIN_REST: [f64; 7] = rest(9);
+    const COS_REST: [f64; 7] = rest(8);
+    // The rest is below 2^-17 of the result, and so it is 2^-70 of it off.
+    // The terms left out, from r^23 / 23! and r^22 / 22! on, are smaller.
+    let series = |[a, b, c]: [Double; 3], rest: [f64; 7]| {
+        let rest = rest.iter().rev().fold(0.0, |sum, term| sum * r2.0 + term);
+        let sum = two_sum(c.0, rest * r2.0);
+        let sum = add(b, mul((sum.0, sum.1 + c.1), r2));
+        mul(add(a, mul(sum, r2)), r2)
+    };
+    let sin = series(SIN, SIN_REST);
+    let sin = add(r, mul(sin, r));
+    let cos = add((1.0, 0.0), series(COS, COS_REST));
+    let rounded = |(hi, lo): Double| {
+        let error = hi.abs() * f64::from_bits((1023 - 66) << 52);
+        let value = hi + (lo - error);
+        (value == hi + (lo + error)).then_some(value)
+    };
+    Some((rounded(sin)?, rounded(cos)?))
 }
 
 /// Java's `Math.atan2`, which is `StrictMath.atan2`: fdlibm's `e_atan2.c`,
@@ -390,6 +454,40 @@ mod tests {
             let (s, c) = super::java_sin_cos(f64::from_bits(angle));
             assert_eq!((s.to_bits(), c.to_bits()), (sin, cos));
         }
+    }
+
+    #[test]
+    fn the_short_series_rounds_like_the_full_one() {
+        let mut state = 1u64;
+        let mut random = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut unsure = 0;
+        let mut check = |r: super::Double| {
+            let bits = |(sin, cos): (f64, f64)| (sin.to_bits(), cos.to_bits());
+            match super::short_series(r) {
+                Some(short) => assert_eq!(bits(short), bits(super::full_series(r)), "{r:?}"),
+                None => unsure += 1,
+            }
+        };
+        const COUNT: usize = 1_000_000;
+        // The reduction by pi / 2 leaves a little more, by rounding.
+        const LIMIT: f64 = std::f64::consts::FRAC_PI_4 * 1.000_001;
+        for i in 0..COUNT {
+            // Angles of every size, a third of them small.
+            let size = if i % 3 == 0 {
+                0.5f64.powi((i % 60) as i32)
+            } else {
+                1.0
+            };
+            let hi = (random() * 2.0 - 1.0) * size * LIMIT;
+            check((hi, hi * (random() - 0.5) * f64::EPSILON / 2.0));
+        }
+        check((0.0, 0.0));
+        assert!((1..COUNT / 500).contains(&unsure), "{unsure}");
     }
 
     #[test]

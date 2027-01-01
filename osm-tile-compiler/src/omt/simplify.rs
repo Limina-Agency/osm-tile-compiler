@@ -1,4 +1,4 @@
-//! Closed-ring simplification for the pinned OMT renderer.
+//! Ring and line simplification for the pinned OMT renderer.
 //!
 //! Adapted from Planetiler's JTS-derived DouglasPeuckerSimplifier, embedded
 //! in Planetiler 0.10.2 (core 0e5588c4). Copyright (c) 2016 Vivid Solutions.
@@ -7,12 +7,14 @@
 //! sequence, first-farthest ties and forced-point allocation of that algorithm.
 use super::render::ring_area;
 use crate::coordinate_groups::{WorldPoint, WorldRingGroup};
-use std::cell::RefCell;
+use crate::generalization::{approx_world_point, generalize_world_line_in_place};
+use std::{borrow::Cow, cell::RefCell};
 
-/// Per-thread buffers reused across rings: the scaled ring and the
-/// pending-range stack.
+/// Per-thread buffers reused across rings and lines: room for one scaled and
+/// the pending-range stack.
 #[derive(Default)]
 struct Scratch {
+    /// As long as the longest so far; `scale_kept` says how much of it is used.
     points: Vec<WorldPoint>,
     pending: Vec<Range>,
 }
@@ -26,7 +28,7 @@ struct Range {
     significance: f64,
 }
 
-/// Rings at most this many points long keep their buffers between calls; a
+/// Rings and lines at most this many points long keep their buffers between calls; a
 /// longer one (a coastline, a country border) gives them back afterwards.
 const SCRATCH_KEEP_POINTS: usize = 1 << 16;
 
@@ -120,21 +122,15 @@ impl<'a> SimplifiedPolygons<'a> {
         let mut num_points = 0;
         let mut groups = Vec::new();
         SCRATCH.with_borrow_mut(|scratch| {
-            let points = &mut scratch.points;
             // The ring simplified, `None` where nothing of it is left; its
             // points are only copied out of the buffer if it is large enough.
             let mut simplify = |unit: &[WorldPoint], significance: &[f64]| {
-                points.clear();
-                if always_kept(unit) {
-                    points.extend(unit.iter().map(|p| scale_point(p, scale)));
+                let threshold = if always_kept(unit) {
+                    f64::NEG_INFINITY
                 } else {
-                    points.extend(
-                        unit.iter()
-                            .zip(significance)
-                            .filter(|&(_, &significance)| significance > threshold)
-                            .map(|(p, _)| scale_point(p, scale)),
-                    );
-                }
+                    threshold
+                };
+                let points = scale_kept(unit, significance, threshold, scale, &mut scratch.points);
                 // The reference GeometryTransformer discards a ring that is no
                 // longer a LinearRing. Do not restore the original unsimplified
                 // polygon here.
@@ -142,7 +138,7 @@ impl<'a> SimplifiedPolygons<'a> {
                     return None;
                 }
                 num_points += points.len();
-                Some((ring_area(points) >= min_area).then(|| points.clone()))
+                Some((ring_area(points) >= min_area).then(|| points.to_vec()))
             };
             let mut start = 0;
             for group in self.groups {
@@ -164,12 +160,183 @@ impl<'a> SimplifiedPolygons<'a> {
                     groups.push(WorldRingGroup { exterior, holes });
                 }
             }
-            if scratch.points.capacity() > SCRATCH_KEEP_POINTS {
-                *scratch = Scratch::default();
-            }
+            scratch.give_back_large();
         });
         (groups, num_points)
     }
+}
+
+/// The lines of a unit world, ready to be simplified at any of several zooms
+/// as `SimplifiedPolygons` is, by the rules of `generalize_world_line`: there
+/// are no forced splits, and points closer than 1e-9 to the last one kept go
+/// first. That distance does not scale with the zoom, so only a line without
+/// such points, copies of a point aside, can share one pass; any other is
+/// simplified at each zoom.
+pub(super) struct SimplifiedLines<'a> {
+    lines: Vec<SimplifiedLine<'a>>,
+}
+
+struct SimplifiedLine<'a> {
+    /// Without points equal to the one before where `significance` is some.
+    points: Cow<'a, [WorldPoint]>,
+    significance: Option<Vec<f64>>,
+}
+
+impl<'a> SimplifiedLines<'a> {
+    /// For the zooms given as (2^zoom, tolerance). A tolerance of zero or
+    /// less keeps every point.
+    pub(super) fn new(
+        lines: &'a [Vec<WorldPoint>],
+        zooms: impl Iterator<Item = (f64, f64)>,
+    ) -> Self {
+        let (mut finest, mut smallest_scale) = (f64::INFINITY, f64::INFINITY);
+        for (scale, tolerance) in zooms {
+            smallest_scale = smallest_scale.min(scale);
+            if tolerance > 0. {
+                finest = finest.min(unit_tolerance_squared(scale, tolerance));
+            }
+        }
+        let lines = SCRATCH.with_borrow_mut(|scratch| {
+            lines
+                .iter()
+                .map(|line| SimplifiedLine::new(line, finest, smallest_scale, &mut scratch.pending))
+                .collect()
+        });
+        Self { lines }
+    }
+
+    /// The lines scaled by `scale` (2^zoom) and simplified with `tolerance`,
+    /// one of the pairs given to `new`, and how many points they have. Lines
+    /// shorter than `min_length` are left out, but their points count.
+    pub(super) fn at(
+        &self,
+        scale: f64,
+        tolerance: f64,
+        min_length: f64,
+    ) -> (Vec<Vec<WorldPoint>>, usize) {
+        let threshold = if tolerance > 0. {
+            unit_tolerance_squared(scale, tolerance)
+        } else {
+            f64::NEG_INFINITY
+        };
+        let mut num_points = 0;
+        let mut kept = Vec::new();
+        SCRATCH.with_borrow_mut(|scratch| {
+            for line in &self.lines {
+                let own;
+                let points = match &line.significance {
+                    Some(significance) => scale_kept(
+                        &line.points,
+                        significance,
+                        threshold,
+                        scale,
+                        &mut scratch.points,
+                    ),
+                    None => {
+                        let mut points = line
+                            .points
+                            .iter()
+                            .map(|p| scale_point(p, scale))
+                            .collect::<Vec<_>>();
+                        generalize_world_line_in_place(&mut points, tolerance, 0.);
+                        own = points;
+                        &own
+                    }
+                };
+                if points.len() < 2 {
+                    continue;
+                }
+                num_points += points.len();
+                if at_least_as_long(points, min_length) {
+                    kept.push(points.to_vec());
+                }
+            }
+            scratch.give_back_large();
+        });
+        (kept, num_points)
+    }
+}
+
+impl<'a> SimplifiedLine<'a> {
+    fn new(
+        line: &'a [WorldPoint],
+        finest: f64,
+        smallest_scale: f64,
+        pending: &mut Vec<Range>,
+    ) -> Self {
+        let (mut repeated, mut close) = (false, false);
+        for pair in line.windows(2) {
+            if pair[0] == pair[1] {
+                repeated = true;
+            } else {
+                let [a, b] = [pair[0], pair[1]].map(|p| scale_point(&p, smallest_scale));
+                close |= approx_world_point(a, b);
+            }
+        }
+        if close {
+            return Self {
+                points: Cow::Borrowed(line),
+                significance: None,
+            };
+        }
+        let mut points = Cow::Borrowed(line);
+        if repeated {
+            points.to_mut().dedup();
+        }
+        let mut significance = vec![-1.; points.len()];
+        if points.len() > 2 && finest < f64::INFINITY {
+            mark_line_significance(&points, finest, &mut significance, pending);
+        } else {
+            // The ends of a line are kept, and here it has no other points or
+            // every zoom keeps them all.
+            significance.fill(f64::INFINITY);
+        }
+        Self {
+            points,
+            significance: Some(significance),
+        }
+    }
+}
+
+/// Whether the segments of a line add up to `min_length` or more. The sum only
+/// grows, so it is as good as complete once it does.
+fn at_least_as_long(line: &[WorldPoint], min_length: f64) -> bool {
+    let mut length = 0.;
+    length >= min_length
+        || line.windows(2).any(|p| {
+            length += (p[0].x - p[1].x).hypot(p[0].y - p[1].y);
+            length >= min_length
+        })
+}
+
+impl Scratch {
+    fn give_back_large(&mut self) {
+        if self.points.capacity() > SCRATCH_KEEP_POINTS {
+            *self = Self::default();
+        }
+    }
+}
+
+/// Writes the points with a significance above `threshold`, scaled, to the
+/// start of `buffer`, and returns them.
+fn scale_kept<'b>(
+    unit: &[WorldPoint],
+    significance: &[f64],
+    threshold: f64,
+    scale: f64,
+    buffer: &'b mut Vec<WorldPoint>,
+) -> &'b [WorldPoint] {
+    if buffer.len() < unit.len() {
+        buffer.resize(unit.len(), WorldPoint::new(0., 0.));
+    }
+    let points = &mut buffer[..unit.len()];
+    let mut kept = 0;
+    // Every point is written, and the next one over it unless it is kept.
+    for (p, &significance) in unit.iter().zip(significance) {
+        points[kept] = scale_point(p, scale);
+        kept += usize::from(significance > threshold);
+    }
+    &points[..kept]
 }
 
 fn scale_point(p: &WorldPoint, scale: f64) -> WorldPoint {
@@ -202,9 +369,11 @@ fn mark_significance(
             ..
         } = range;
         let least = if forced > 0 { -1. } else { finest };
-        let Some((offset, distance)) =
-            farthest(&points[first + 1..last], points[first], points[last], least)
-        else {
+        let Some((offset, distance)) = farthest(
+            &points[first + 1..last],
+            least,
+            ring_distance_squared(points[first], points[last]),
+        ) else {
             continue;
         };
         let index = first + 1 + offset;
@@ -233,19 +402,57 @@ fn mark_significance(
     }
 }
 
-/// The first of `points` farthest from the segment `a`-`b`, with its squared
-/// distance, if that is more than `least`.
-fn farthest(
+/// `mark_significance` for a line of at least 3 points, none forced.
+fn mark_line_significance(
     points: &[WorldPoint],
-    a: WorldPoint,
-    b: WorldPoint,
-    least: f64,
-) -> Option<(usize, f64)> {
+    finest: f64,
+    significance: &mut [f64],
+    pending: &mut Vec<Range>,
+) {
+    let last = points.len() - 1;
+    significance[0] = f64::INFINITY;
+    significance[last] = f64::INFINITY;
+    pending.clear();
+    pending.push(Range {
+        first: 0,
+        last,
+        forced: 0,
+        significance: f64::INFINITY,
+    });
+    while let Some(range) = pending.pop() {
+        let Range { first, last, .. } = range;
+        let (a, b) = (points[first], points[last]);
+        let Some((offset, distance)) = farthest(
+            &points[first + 1..last],
+            finest,
+            line_distance_squared(a, b),
+        ) else {
+            continue;
+        };
+        let index = first + 1 + offset;
+        let own = range.significance.min(distance);
+        significance[index] = own;
+        for (first, last) in [(first, index), (index, last)] {
+            if last - first > 1 {
+                pending.push(Range {
+                    first,
+                    last,
+                    forced: 0,
+                    significance: own,
+                });
+            }
+        }
+    }
+}
+
+/// The squared distance of a point to the segment `a`-`b` as the rings of the
+/// reference measure it. Without branches on the point, so that it compiles
+/// to vector instructions.
+fn ring_distance_squared(a: WorldPoint, b: WorldPoint) -> impl Fn(&WorldPoint) -> f64 {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let length_squared = dx * dx + dy * dy;
-    let flat = dx == 0. && dy == 0.;
-    // Without branches, so that it compiles to vector instructions.
-    let squared_distance = |p: &WorldPoint| {
+    move |p| {
+        // Not a number, so neither, for a segment without length.
         let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / length_squared;
         let (inside, beyond) = (t > 0., t > 1.);
         let x = if inside { a.x + dx * t } else { a.x };
@@ -254,7 +461,30 @@ fn farthest(
         let y = if beyond { b.y } else { y };
         let (px, py) = (p.x - x, p.y - y);
         px * px + py * py
-    };
+    }
+}
+
+/// `perpendicular_distance_sq` of the line generalization, which rounds
+/// differently from `ring_distance_squared` beyond `b`.
+fn line_distance_squared(a: WorldPoint, b: WorldPoint) -> impl Fn(&WorldPoint) -> f64 {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let flat = dx == 0. && dy == 0.;
+    let length_squared = if flat { 1. } else { dx * dx + dy * dy };
+    move |p| {
+        let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / length_squared;
+        let t = t.clamp(0., 1.);
+        let (px, py) = (p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+        px * px + py * py
+    }
+}
+
+/// The first of `points` with the largest `squared_distance`, and that, if it
+/// is more than `least`.
+fn farthest(
+    points: &[WorldPoint],
+    least: f64,
+    squared_distance: impl Fn(&WorldPoint) -> f64,
+) -> Option<(usize, f64)> {
     let mut maximum = least;
     let mut selected = None;
     let mut take = |index: usize, distance: f64| {
@@ -263,13 +493,6 @@ fn farthest(
             selected = Some(index);
         }
     };
-    if flat {
-        for (index, p) in points.iter().enumerate() {
-            let (px, py) = (p.x - a.x, p.y - a.y);
-            take(index, px * px + py * py);
-        }
-        return selected.map(|index| (index, maximum));
-    }
     const LANES: usize = 8;
     let mut distances = [0.; LANES];
     let (chunks, tail) = points.as_chunks::<LANES>();
@@ -442,6 +665,102 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn one_pass_for_a_lines_zooms_matches_generalizing_each() {
+        use crate::coordinate_groups::WorldGeometry;
+        use crate::generalization::{GeometryPolicy, generalize_world_geometry_with_policy};
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let scale = |z: u8| f64::from(1u32 << z);
+        let (mut shared, mut each) = (0, 0);
+        for case in 0..900 {
+            // Wandering lines, some with repeated points, some with points
+            // closer than 1e-9 at the lower zooms only, some on a coarse grid.
+            let lines: Vec<Vec<WorldPoint>> = (0..1 + case % 3)
+                .map(|_| {
+                    let (mut x, mut y) = (next(), next());
+                    let step = [1e-4, 1e-6, 1e-9][case / 3 % 3];
+                    (0..(next() * 60.) as usize)
+                        .map(|_| {
+                            match (next() * 8.) as u32 {
+                                0 => {}
+                                1 if case % 5 == 0 => x += 3e-12,
+                                _ => (x, y) = (x + step * (next() - 0.3), y + step * next()),
+                            }
+                            if case % 7 == 0 {
+                                let grid = |v: f64| (v * 262_144.).round() / 262_144.;
+                                WorldPoint::new(grid(x), grid(y))
+                            } else {
+                                WorldPoint::new(x, y)
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let zooms = [
+                (0u8, 0.1),
+                (4, -1.),
+                (6, 0.5),
+                (11, 0.1),
+                (13, 0.),
+                (14, 0.0625),
+            ]
+            .map(|(z, t)| (z, t / 256.));
+            let zooms = &zooms[case % 4..];
+            let simplified =
+                SimplifiedLines::new(&lines, zooms.iter().map(|&(z, t)| (scale(z), t)));
+            for line in &simplified.lines {
+                *if line.significance.is_some() {
+                    &mut shared
+                } else {
+                    &mut each
+                } += 1;
+            }
+            for &(z, tolerance) in zooms {
+                let scaled = lines
+                    .iter()
+                    .map(|line| line.iter().map(|p| scale_point(p, scale(z))).collect())
+                    .collect();
+                let policy = GeometryPolicy {
+                    simplification_tolerance: tolerance * 4096.,
+                    min_line_length: 0.,
+                    min_polygon_area: 0.,
+                    min_hole_area_world: 0.,
+                };
+                let expected = match generalize_world_geometry_with_policy(
+                    policy,
+                    WorldGeometry::Line(scaled),
+                )
+                .geometry
+                {
+                    Some(WorldGeometry::Line(lines)) => lines,
+                    _ => Vec::new(),
+                };
+                for min_length in [0., 1. / 256., 0.01] {
+                    let num_points = expected.iter().map(Vec::len).sum::<usize>();
+                    let mut expected = expected.clone();
+                    expected.retain(|line| {
+                        line.windows(2)
+                            .map(|p| (p[0].x - p[1].x).hypot(p[0].y - p[1].y))
+                            .sum::<f64>()
+                            >= min_length
+                    });
+                    assert_eq!(
+                        simplified.at(scale(z), tolerance, min_length),
+                        (expected, num_points),
+                        "case {case} z {z} tolerance {tolerance} min length {min_length}"
+                    );
+                }
+            }
+        }
+        assert!(shared > 300 && each > 300, "{shared} {each}");
     }
 
     #[test]

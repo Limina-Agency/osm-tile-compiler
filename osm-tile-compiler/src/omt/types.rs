@@ -30,8 +30,19 @@ impl Tags {
         Self::default()
     }
 
-    /// Tags from pairs that are already sorted by key, each key once, as
-    /// [`osm_pbf_ingest::Tags`] hands them out.
+    /// Tags stored as the reader stores them
+    /// ([`osm_pbf_ingest::Tags::into_parts`]).
+    pub fn from_parts(text: String, ends: Vec<(u32, u32)>) -> Self {
+        let mut tags = Self {
+            text,
+            ends,
+            present: 0,
+        };
+        tags.present = tags.keys().fold(0, |bits, key| bits | Self::bit(key));
+        tags
+    }
+
+    /// Tags from pairs that are already sorted by key, each key once.
     pub fn from_sorted<'a>(
         pairs: impl ExactSizeIterator<Item = (&'a str, &'a str)> + Clone,
     ) -> Self {

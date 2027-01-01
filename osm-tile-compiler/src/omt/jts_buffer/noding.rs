@@ -3,7 +3,8 @@
 
 use geo::Orientation;
 
-use super::super::polygon_validity::{sweep_order, total_order};
+use super::super::box_sweep::{BoxSweep, segment_box};
+use super::super::polygon_validity::total_order;
 use super::java_math::java_round;
 use super::{MAX_SEGMENTS, PIXEL, Point, distance, orientation, point_to_segment};
 
@@ -41,66 +42,6 @@ impl Nodes {
             .count();
         *from += count;
         &rest[..count]
-    }
-}
-
-/// Segment boxes in the order `MCIndexNoder` meets them here: by least x,
-/// equal ones in input order. The sweeps below visit every pair of segments
-/// whose boxes meet, the earlier one first, as the loops they replace did,
-/// but over one array of boxes rather than through the segments.
-struct Sweep {
-    /// `[min x, max x, min y, max y]`, in sweep order.
-    boxes: Vec<[f64; 4]>,
-    order: Vec<u32>,
-}
-
-impl Sweep {
-    fn new(ends: impl Iterator<Item = (Point, Point)>) -> Self {
-        let unsorted = ends
-            .map(|(a, b)| {
-                [
-                    a[0].min(b[0]),
-                    a[0].max(b[0]),
-                    a[1].min(b[1]),
-                    a[1].max(b[1]),
-                ]
-            })
-            .collect::<Vec<_>>();
-        // The index breaks ties, so that this is a stable sort by least x.
-        let mut keyed = unsorted
-            .iter()
-            .zip(0..)
-            .map(|(b, i)| sweep_order(b[0], i))
-            .collect::<Vec<_>>();
-        keyed.sort_unstable();
-        let order = keyed.into_iter().map(|k| k as u32).collect::<Vec<_>>();
-        let boxes = order.iter().map(|&i| unsorted[i as usize]).collect();
-        Self { boxes, order }
-    }
-
-    /// `visit(i, j)` for every pair of segments whose boxes are within
-    /// `tolerance` of each other, until it returns false.
-    fn pairs(&self, tolerance: f64, mut visit: impl FnMut(usize, usize) -> bool) {
-        // The segments near the one at `position`: few of those the sweep
-        // passes are, so they are gathered without branching on each.
-        let mut near = vec![0u32; self.boxes.len()];
-        for (position, first) in self.boxes.iter().enumerate() {
-            let max_x = first[1] + tolerance;
-            let (lo_y, hi_y) = (first[2] - tolerance, first[3] + tolerance);
-            let rest = position + 1..;
-            let mut count = 0;
-            for (second, &j) in self.boxes[rest.clone()].iter().zip(&self.order[rest]) {
-                if second[0] > max_x {
-                    break;
-                }
-                near[count] = j;
-                count += usize::from(!((second[3] < lo_y) | (second[2] > hi_y)));
-            }
-            let i = self.order[position] as usize;
-            if !near[..count].iter().all(|&j| visit(i, j as usize)) {
-                return;
-            }
-        }
     }
 }
 
@@ -206,9 +147,9 @@ pub(super) fn noding_valid(noded: &[Noded], split: Option<&[(u32, u32)]>) -> Opt
                 test[first_segment[string as usize] + index as usize] = true;
             }
             let mut valid = true;
-            Sweep::new(segments.iter().map(|s| (s.a, s.b))).pairs(0.0, |i, j| {
+            BoxSweep::new(segments.iter().map(|s| segment_box(s.a, s.b))).sweep(0.0, |i, j| {
                 valid = !(test[i] || test[j]) || pair_valid(i, j);
-                valid
+                valid.then_some(())
             });
             Some(valid)
         }
@@ -447,24 +388,24 @@ fn find_nodes(curves: &[Curve]) -> Option<Nodes> {
         return None;
     }
     let mut nodes = Vec::new();
-    Sweep::new(segments.iter().map(|s| (s.a, s.b))).pairs(0.0, |i, j| {
+    BoxSweep::new(segments.iter().map(|s| segment_box(s.a, s.b))).sweep(0.0, |i, j| {
         let (s, t) = (&segments[i], &segments[j]);
         let found = intersections(s.a, s.b, t.a, t.b);
         if found.is_empty() {
-            return true;
+            return Some(());
         }
         // IntersectionAdder.isTrivialIntersection
         if found.len() == 1 && s.curve == t.curve {
             let (lo, hi) = (s.index.min(t.index), s.index.max(t.index));
             let last = curves[s.curve].points.len() - 2;
             if hi - lo == 1 || (lo == 0 && hi == last) {
-                return true;
+                return Some(());
             }
         }
         for segment in [i, j] {
             nodes.extend(found.iter().map(|&p| (segment as u32, p)));
         }
-        true
+        Some(())
     });
     Some(Nodes::new(nodes))
 }
@@ -649,7 +590,7 @@ pub(super) fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> 
     // tolerance is the nearness tolerance.
     const NEARNESS: f64 = 1.0 / 100.0;
     let mut nodes = Vec::new();
-    Sweep::new(segments.iter().copied()).pairs(NEARNESS, |i, j| {
+    BoxSweep::new(segments.iter().map(|&(a, b)| segment_box(a, b))).sweep(NEARNESS, |i, j| {
         let ((p0, p1), (q0, q1)) = (segments[i], segments[j]);
         let found = intersections(p0, p1, q0, q1);
         let interior = found
@@ -659,7 +600,7 @@ pub(super) fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> 
             for segment in [i, j] {
                 nodes.extend(found.iter().map(|&p| (segment as u32, p)));
             }
-            return true;
+            return Some(());
         }
         // processNearVertex: a vertex near the other segment but not near
         // its ends. `point_to_segment` is the distance to an end unless the
@@ -695,7 +636,7 @@ pub(super) fn node_snap_round(curves: &[Curve], scale: f64, prescaled: bool) -> 
         near(p1, j, q0, q1);
         near(q0, i, p0, p1);
         near(q1, i, p0, p1);
-        true
+        Some(())
     });
     // HotPixelIndex: every rounded vertex and intersection is a pixel, and
     // one added more than once, or for an intersection, is a node.

@@ -21,7 +21,7 @@
 //! crossing that falls on a vertex, a star that does not alternate) is refused,
 //! and the caller runs `node_at` with the nodes found here, then `build`.
 
-use super::super::polygon_validity::sweep_order;
+use super::super::box_sweep::{BoxSweep, segment_box};
 use super::graph::{edge_end_order, place_free_holes};
 use super::noding::{Nodes, along, intersections, key};
 use super::*;
@@ -153,14 +153,9 @@ thread_local! {
 #[derive(Default)]
 struct Scratch {
     segments: Vec<Segment>,
-    /// The segments' boxes, `[min x, max x, min y, max y]`, in their order
-    /// and in the sweep's.
-    segment_boxes: Vec<[f64; 4]>,
-    sweep_boxes: Vec<[f64; 4]>,
-    near: Vec<u32>,
+    /// The segments' boxes.
+    segment_boxes: BoxSweep,
     first_segment: Vec<u32>,
-    /// `sweep_order` of the segments.
-    sweep: Vec<u128>,
     /// The nodes of the pairs that meet in any other way than a crossing.
     touches: Vec<(u32, Point)>,
     /// Whether every pair of segments has been looked at.
@@ -348,10 +343,7 @@ fn trace_inner(
     let Scratch {
         segments,
         segment_boxes,
-        sweep_boxes,
-        near,
         first_segment,
-        sweep,
         touches,
         swept,
         crossings,
@@ -414,11 +406,9 @@ fn trace_inner(
             rises += usize::from(!rising && b[1] > a[1]);
             rising = b[1] > a[1];
             previous = a;
-            let min = [a[0].min(b[0]), a[1].min(b[1])];
-            let max = [a[0].max(b[0]), a[1].max(b[1])];
-            least = [least[0].min(min[0]), least[1].min(min[1])];
-            most = [most[0].max(max[0]), most[1].max(max[1])];
-            segment_boxes.push([min[0], max[0], min[1], max[1]]);
+            least = [least[0].min(b[0]), least[1].min(b[1])];
+            most = [most[0].max(b[0]), most[1].max(b[1])];
+            segment_boxes.push(segment_box(a, b));
             segments.push(Segment {
                 a,
                 b,
@@ -435,12 +425,11 @@ fn trace_inner(
     }
     first_segment.push(segments.len() as u32);
     let (segments, first_segment, boxes) = (&*segments, &*first_segment, &*boxes);
-    let segment_boxes = &*segment_boxes;
     crossings.clear();
     let mut touching = !touches.is_empty();
     // Every pair of segments whose boxes meet, the one `node_float` sorts
     // first as the first.
-    let mut pair = |i: usize, j: usize, crossings: &mut Vec<Crossing>| -> Option<()> {
+    let pair = |i: usize, j: usize| {
         let (s, t) = (&segments[i], &segments[j]);
         if s.curve == t.curve {
             let (lo, hi) = (s.index.min(t.index), s.index.max(t.index));
@@ -473,57 +462,9 @@ fn trace_inner(
             }
         }
     };
-    // The segments of `boxes` that meet the box of the one before them, in
-    // order: few do, so they are gathered without branching on each.
-    let gather = |of: &[f64; 4], boxes: &[[f64; 4]], near: &mut Vec<u32>| {
-        near.resize(near.len().max(boxes.len()), 0);
-        let mut count = 0;
-        for (j, other) in boxes.iter().enumerate() {
-            near[count] = j as u32;
-            count += usize::from(
-                (of[1] >= other[0])
-                    & (other[1] >= of[0])
-                    & (of[3] >= other[2])
-                    & (other[3] >= of[2]),
-            );
-        }
-        count
-    };
-    const DIRECT_SEGMENTS: usize = 24;
-    if segments.len() <= DIRECT_SEGMENTS {
-        for (i, of) in segment_boxes.iter().enumerate() {
-            let count = gather(of, &segment_boxes[i + 1..], near);
-            for &offset in &near[..count] {
-                let j = i + 1 + offset as usize;
-                // A stable sort by the least x: ties stay in index order.
-                if segment_boxes[j][0].total_cmp(&of[0]).is_lt() {
-                    pair(j, i, crossings)?;
-                } else {
-                    pair(i, j, crossings)?;
-                }
-            }
-        }
-    } else {
-        sweep.clear();
-        sweep.extend(
-            segment_boxes
-                .iter()
-                .zip(0..)
-                .map(|(b, i)| sweep_order(b[0], i)),
-        );
-        sweep.sort_unstable();
-        sweep_boxes.clear();
-        sweep_boxes.extend(sweep.iter().map(|&k| segment_boxes[k as u32 as usize]));
-        for (position, of) in sweep_boxes.iter().enumerate() {
-            let rest = &sweep_boxes[position + 1..];
-            let reach = rest.iter().position(|b| b[0] > of[1]).unwrap_or(rest.len());
-            let count = gather(of, &rest[..reach], near);
-            for &offset in &near[..count] {
-                let j = sweep[position + 1 + offset as usize] as u32;
-                pair(sweep[position] as u32 as usize, j as usize, crossings)?;
-            }
-        }
-    }
+    // Whether a segment and the next one are neighbours on a curve.
+    let neighbours = |i: usize| segments[i].curve == segments[i + 1].curve;
+    segment_boxes.pairs_but(neighbours, pair)?;
     *swept = true;
     if touching {
         return refuse(3);
