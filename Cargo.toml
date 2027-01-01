@@ -52,7 +52,3 @@ unused_must_use = "warn"
 dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
-
-# Until osm-pbf-ingest 0.9.0 is on crates.io.
-[patch.crates-io]
-osm-pbf-ingest = { git = "https://github.com/Limina-Agency/osm-pbf-ingest", rev = "dc757d84c656e5160f9bee041e90058ad884f5dc" }

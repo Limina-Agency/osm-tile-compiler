@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.0 (2026-12-25)
+## 0.8.0 (2027-01-01)
 
 The library's API takes no breaking change. It is a new minor version
 because older builds cannot apply the deltas it writes, and because every
