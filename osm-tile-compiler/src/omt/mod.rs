@@ -48,8 +48,8 @@ use crate::{ArchiveCenter, CompileArea, CompileBounds, archive::ArchiveOptions};
 pub use merge_cache::{MergeCacheOptions, MergeCacheStats, merge_cache_path};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub use labels::LANGUAGES;
@@ -1205,7 +1205,7 @@ fn read_shards<P: profile::Profile>(
         )
     };
     let mut header = None;
-    let unanchored = Arc::default();
+    let unanchored = Arc::new(Mutex::new(ingest::Unanchored::default()));
     let mut incomplete = ingest::Incomplete::default();
     let read = std::thread::scope(|scope| {
         let mut ahead: Option<std::thread::ScopedJoinHandle<'_, _>> = None;
@@ -1283,6 +1283,7 @@ fn read_shards<P: profile::Profile>(
     if !shards.keep {
         shards.remove();
     }
+    incomplete.relations += pipeline::lock(&unanchored).relations();
     warnings.extend(incomplete.warning());
     Ok(header)
 }

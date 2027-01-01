@@ -385,9 +385,26 @@ pub(super) fn ordinal_of_feature_id(id: u64) -> Option<u64> {
 #[derive(Debug, Clone)]
 pub(crate) struct ShardOwnership {
     pub area: PartBox,
-    /// The ways and relations without an anchor that the shards read so far
-    /// held, by their ordinals. They render nothing, but are reported, once.
-    pub unanchored: Arc<Mutex<HashSet<u64>>>,
+    pub unanchored: Arc<Mutex<Unanchored>>,
+}
+
+/// What the shards read so far held without an anchor. None of it renders,
+/// but it is reported, once.
+#[derive(Debug, Default)]
+pub(crate) struct Unanchored {
+    ways: HashSet<i64>,
+    /// Area relations, which a shard can also hold for a member that is a
+    /// relation: without their ways then, though others may have those.
+    relations: HashSet<i64>,
+    /// The ones of those others that have members besides ways.
+    anchored: HashSet<i64>,
+}
+
+impl Unanchored {
+    /// The area relations none of whose ways any shard had.
+    pub(crate) fn relations(&self) -> usize {
+        self.relations.difference(&self.anchored).count()
+    }
 }
 
 /// Which objects one file of a split extract renders, of those that several
@@ -461,11 +478,6 @@ pub(crate) enum Share {
 impl ShardOwnership {
     fn owns(&self, lat: f64, lng: f64) -> bool {
         box_holds(&self.area, lat, lng)
-    }
-
-    /// Whether this is the first shard to hold this object without an anchor.
-    fn first_to_hold(&self, ordinal: u64) -> bool {
-        lock(&self.unanchored).insert(ordinal)
     }
 }
 
@@ -1056,11 +1068,11 @@ impl Index {
     /// Whether this read reports a way with nodes missing from the extract:
     /// every shard with one of its other nodes holds it, and the one with the
     /// first of them does.
-    fn reports_incomplete(&self, ordinal: u64, located: &[Option<(f64, f64)>]) -> bool {
+    fn reports_incomplete(&self, way_id: i64, located: &[Option<(f64, f64)>]) -> bool {
         match &self.own {
             Some(Share::Shard(own)) => match located.iter().flatten().next() {
                 Some(&(lat, lng)) => own.owns(lat, lng),
-                None => own.first_to_hold(ordinal),
+                None => lock(&own.unanchored).ways.insert(way_id),
             },
             _ => true,
         }
@@ -1088,10 +1100,26 @@ impl Index {
             .filter(|m| m.member_type == RelationMemberType::Way)
             .filter_map(|m| member_ways.first_node(m.member_id))
             .find_map(|id| nodes.get(id));
+        // A shard may hold it without any of its ways only for other members.
+        let mixed = || {
+            let mut members = relation.members.iter();
+            members.any(|m| m.member_type != RelationMemberType::Way)
+        };
         match anchor {
-            Some((lat, lng)) => own.owns(lat, lng),
-            // Not an area this read can assemble; `relation` skips it.
-            None => own.first_to_hold(relation_ordinal(relation.relation_id)),
+            Some((lat, lng)) => {
+                if mixed() {
+                    lock(&own.unanchored).anchored.insert(relation.relation_id);
+                }
+                own.owns(lat, lng)
+            }
+            None => {
+                // Not an area this read can assemble.
+                if self.relation_way_ids(relation).is_some() {
+                    let mut unanchored = lock(&own.unanchored);
+                    unanchored.relations.insert(relation.relation_id);
+                }
+                false
+            }
         }
     }
 
@@ -1242,7 +1270,7 @@ impl Index {
             let member = polygon_member || self.has_boundary_parent(parents);
             let located = &locations[start..start + way.node_ids.len()];
             let Some(coords) = way_coordinates(located) else {
-                missing += usize::from(self.reports_incomplete(ordinal, located));
+                missing += usize::from(self.reports_incomplete(way.way_id, located));
                 continue;
             };
             if coords.len() < 2 {

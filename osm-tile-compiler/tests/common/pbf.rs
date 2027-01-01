@@ -53,11 +53,12 @@ impl Strings {
 
 pub type Tags<'a> = &'a [(&'a str, &'a str)];
 
-/// A relation's way members, as (way ID, role).
+/// A relation's members, as (way ID, role); with the role `subarea`, the ID
+/// is a relation's.
 pub type Members<'a> = &'a [(i64, &'a str)];
 
 /// Writes a sorted PBF with dense nodes `(id, lon, lat, tags)`, ways
-/// `(id, nodes, tags)` and relations of ways `(id, members, tags)`, its
+/// `(id, nodes, tags)` and relations `(id, members, tags)`, its
 /// header box from `west` to `east`.
 pub fn write_pbf(
     path: &Path,
@@ -131,7 +132,11 @@ pub fn write_pbf(
                 encoded.memids.push(way - last);
                 last = way;
                 encoded.roles_sid.push(strings.index(role) as i32);
-                encoded.types.push(MemberType::WAY.into());
+                let kind = match role {
+                    "subarea" => MemberType::RELATION,
+                    _ => MemberType::WAY,
+                };
+                encoded.types.push(kind.into());
             }
             group.relations.push(encoded);
         }

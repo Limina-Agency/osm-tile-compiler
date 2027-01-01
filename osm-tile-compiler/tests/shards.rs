@@ -99,6 +99,9 @@ fn incomplete_objects_are_counted_once() {
             (3, &[4, 16], &[]),
             // None of its nodes is there.
             (4, &[95, 96, 1095], &[("highway", "primary")]),
+            // Two areas in opposite corners.
+            (5, &[1, 2, 5, 1], &[]),
+            (6, &[16, 15, 12, 16], &[]),
         ],
         &[
             (
@@ -111,6 +114,25 @@ fn incomplete_objects_are_counted_once() {
                 2,
                 &[(4, "outer")],
                 &[("type", "multipolygon"), ("natural", "water")],
+            ),
+            // Complete, but the shard of its subarea holds it without its way.
+            (
+                3,
+                &[(5, "outer"), (4, "subarea")],
+                &[
+                    ("type", "boundary"),
+                    ("boundary", "administrative"),
+                    ("admin_level", "4"),
+                ],
+            ),
+            (
+                4,
+                &[(6, "outer")],
+                &[
+                    ("type", "boundary"),
+                    ("boundary", "administrative"),
+                    ("admin_level", "6"),
+                ],
             ),
         ],
     );
