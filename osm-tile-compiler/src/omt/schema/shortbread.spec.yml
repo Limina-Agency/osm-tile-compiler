@@ -1,6 +1,7 @@
 # From Planetiler v0.10.2, planetiler-custommap/src/main/resources/samples/shortbread.spec.yml
 # Copyright (c) Planetiler contributors. Licensed under the Apache License 2.0.
-# Unmodified apart from this header; see NOTICE.
+# Modified: the 1.1 schema's values, and more examples from "Shortbread 1.1" on.
+# See NOTICE.
 examples:
 - name: ocean polygons
   input:
@@ -32,7 +33,7 @@ examples:
       kind: glacier
   - layer: water_polygons_labels
     geometry: point
-    min_zoom: 14
+    min_zoom: 4
     tags:
       kind: glacier
       name: The glacier
@@ -51,11 +52,8 @@ examples:
     min_zoom: 10
     tags:
       kind: dock
-      # verified with a naive "projection" and sizes from https://www.thoughtco.com/degree-of-latitude-and-longitude-distance-4070616
-      # 1° lat ~ 110.567km at the equator
-      # 1° lon ~ 111.321km at the equator
-      # => ~12308.429km² = ~12308.429e^6 m² = ~1.2308429e^10 m²
-      way_area: 1.236418893560872E10
+      # A degree of Web Mercator at the equator: 111319.49 m by 111320.91 m.
+      way_area: 1.2392186317964E10
 
 - name: waterway=canal linestring
   input:
@@ -353,6 +351,7 @@ examples:
       tunnel: false
       oneway: true
       oneway_reverse: false
+      foot: no
   - layer: street_labels
     geometry: line
     min_zoom: 13
@@ -374,7 +373,7 @@ examples:
   output:
     layer: streets
     geometry: line
-    min_zoom: 8
+    min_zoom: 10
     allow_extra_tags: false
     min_size: 0
     tags:
@@ -396,7 +395,7 @@ examples:
   output:
     layer: streets
     geometry: line
-    min_zoom: 10
+    min_zoom: 8
     allow_extra_tags: false
     tags:
       bridge: false
@@ -515,7 +514,7 @@ examples:
     geometry: line
     tags:
       highway: track
-      horse: definitely
+      horse: designated
   output:
     layer: streets
     geometry: line
@@ -523,7 +522,7 @@ examples:
     allow_extra_tags: false
     tags:
       kind: track
-      horse: definitely
+      horse: yes
       tunnel: false
       bridge: false
       link: false
@@ -537,7 +536,7 @@ examples:
     geometry: line
     tags:
       highway: track
-      bicycle: definitely
+      bicycle: designated
   output:
     layer: streets
     geometry: line
@@ -545,7 +544,7 @@ examples:
     allow_extra_tags: false
     tags:
       kind: track
-      bicycle: definitely
+      bicycle: yes
       tunnel: false
       bridge: false
       link: false
@@ -1091,11 +1090,10 @@ examples:
   input:
     source: osm
     geometry: line
-    # TODO from relation
     tags:
-      boundary: administrative
-      admin_level: '2'
       maritime: yes
+    relations:
+    - { type: boundary, boundary: administrative, admin_level: 2 }
   output:
     layer: boundaries
     geometry: line
@@ -1110,11 +1108,10 @@ examples:
   input:
     source: osm
     geometry: line
-    # TODO from relation
     tags:
-      boundary: administrative
-      admin_level: '2'
       natural: coastline
+    relations:
+    - { type: boundary, boundary: administrative, admin_level: 2 }
   output:
     layer: boundaries
     geometry: line
@@ -1129,10 +1126,10 @@ examples:
   input:
     source: osm
     geometry: line
-    # TODO from relation
     tags:
-      boundary: administrative
-      admin_level: 4
+      source: survey
+    relations:
+    - { type: boundary, boundary: administrative, admin_level: 4 }
   output:
     layer: boundaries
     geometry: line
@@ -1142,8 +1139,6 @@ examples:
       maritime: false
       admin_level: 4
       disputed: false
-
-# TODO take min admin level
 
 - name: 'hamlet'
   input:
@@ -1230,3 +1225,536 @@ examples:
     tags:
       kind: city
       population: 123123
+
+##  Shortbread 1.1
+
+- name: 'natural=water is water'
+  input:
+    source: osm
+    geometry: polygon
+    tags:
+      natural: water
+      water: lake
+  output:
+  - layer: water_polygons
+    geometry: polygon
+    min_zoom: 4
+    tags:
+      kind: water
+
+- name: 'water=river is a river'
+  input:
+    source: osm
+    geometry: polygon
+    tags:
+      natural: water
+      water: river
+      name: Rhine
+  output:
+  - layer: water_polygons
+    geometry: polygon
+    min_zoom: 4
+    tags:
+      kind: river
+  - layer: water_polygons_labels
+    geometry: point
+    min_zoom: 4
+    tags:
+      kind: river
+      name: Rhine
+
+- name: 'a lake is labelled from the zoom that shows it'
+  input:
+    source: osm
+    geometry: POLYGON ((0 0, 0.01 0, 0.01 0.01, 0 0.01, 0 0))
+    tags:
+      natural: water
+      name: Pond
+  output:
+  - layer: water_polygons
+    geometry: polygon
+    min_zoom: 4
+    tags:
+      kind: water
+  - layer: water_polygons_labels
+    geometry: point
+    min_zoom: 8
+    tags:
+      kind: water
+      name: Pond
+
+- name: 'waterway=riverbank is a river'
+  input:
+    source: osm
+    geometry: polygon
+    tags:
+      waterway: riverbank
+  output:
+  - layer: water_polygons
+    geometry: polygon
+    min_zoom: 4
+    tags:
+      kind: river
+
+- name: 'waterway=drain'
+  input:
+    source: osm
+    geometry: line
+    tags:
+      waterway: drain
+      name: Drain
+  output:
+  - layer: water_lines
+    geometry: line
+    min_zoom: 14
+    allow_extra_tags: false
+    tags:
+      kind: drain
+      tunnel: false
+      bridge: false
+  - layer: water_lines_labels
+    geometry: line
+    min_zoom: 14
+    allow_extra_tags: false
+    tags:
+      kind: drain
+      name: Drain
+      tunnel: false
+      bridge: false
+
+- name: 'names in every language the data has, and nothing else after name:'
+  input:
+    source: osm
+    geometry: point
+    tags:
+      highway: motorway_junction
+      name: Exit
+      name:ko: K
+      name:ko-Latn: KL
+      name:nan-Latn-tailo: N
+      name:etymology:wikidata: Q1
+      name:left: L
+  output:
+  - layer: street_labels_points
+    geometry: point
+    min_zoom: 12
+    allow_extra_tags: false
+    tags:
+      kind: motorway_junction
+      name: Exit
+      name_ko: K
+      name_ko-Latn: KL
+      name_nan-Latn-tailo: N
+
+- name: 'a boundary has the lowest admin_level of its relations'
+  input:
+    source: osm
+    geometry: line
+    tags:
+      source: survey
+    relations:
+    - { type: boundary, boundary: administrative, admin_level: 4 }
+    - { type: boundary, boundary: administrative, admin_level: 2 }
+    - { type: boundary, boundary: administrative, admin_level: 8 }
+  output:
+  - layer: boundaries
+    geometry: line
+    min_zoom: 0
+    allow_extra_tags: false
+    tags:
+      admin_level: 2
+      maritime: false
+      disputed: false
+
+- name: 'a way without a boundary relation is no boundary'
+  input:
+    source: osm
+    geometry: line
+    tags:
+      boundary: administrative
+      admin_level: 2
+  output: []
+
+- name: 'a multipolygon is no boundary relation'
+  input:
+    source: osm
+    geometry: line
+    tags:
+      source: survey
+    relations:
+    - { type: multipolygon, boundary: administrative, admin_level: 2 }
+  output: []
+
+- name: 'a county is no boundary'
+  input:
+    source: osm
+    geometry: line
+    tags:
+      boundary: administrative
+      admin_level: 6
+    relations:
+    - { type: boundary, boundary: administrative, admin_level: 6 }
+  output: []
+
+- name: 'a boundary is disputed by its own tag'
+  input:
+    source: osm
+    geometry: line
+    tags:
+      disputed: yes
+    relations:
+    - { type: boundary, boundary: administrative, admin_level: 4 }
+  output:
+  - layer: boundaries
+    geometry: line
+    min_zoom: 7
+    allow_extra_tags: false
+    tags:
+      admin_level: 4
+      maritime: false
+      disputed: true
+
+- name: 'a boundary is disputed by a relation without a level'
+  input:
+    source: osm
+    geometry: line
+    tags:
+      source: survey
+    relations:
+    - { type: boundary, boundary: administrative, admin_level: 2 }
+    - { type: boundary, boundary: disputed }
+  output:
+  - layer: boundaries
+    geometry: line
+    min_zoom: 0
+    allow_extra_tags: false
+    tags:
+      admin_level: 2
+      maritime: false
+      disputed: true
+
+- name: 'a disputed district does not make a boundary disputed'
+  input:
+    source: osm
+    geometry: line
+    tags:
+      maritime: no
+    relations:
+    - { type: boundary, boundary: administrative, admin_level: 2 }
+    - { type: boundary, boundary: disputed, admin_level: 6 }
+  output:
+  - layer: boundaries
+    geometry: line
+    min_zoom: 0
+    allow_extra_tags: false
+    tags:
+      admin_level: 2
+      maritime: false
+      disputed: false
+
+- name: 'a neighbourhood has 100 people unless it says'
+  input:
+    source: osm
+    geometry: point
+    tags:
+      place: neighbourhood
+      name: N
+  output:
+  - layer: place_labels
+    geometry: point
+    min_zoom: 10
+    allow_extra_tags: false
+    tags:
+      kind: neighbourhood
+      name: N
+      population: 100
+
+- name: 'a population that is no number gives the default'
+  input:
+    source: osm
+    geometry: point
+    tags:
+      place: town
+      name: T
+      population: many
+  output:
+  - layer: place_labels
+    geometry: point
+    min_zoom: 7
+    allow_extra_tags: false
+    tags:
+      kind: town
+      name: T
+      population: 5000
+
+- name: 'a school is a site and a point of interest'
+  input:
+    source: osm
+    geometry: polygon
+    tags:
+      amenity: school
+  output:
+  - layer: sites
+    geometry: polygon
+    min_zoom: 14
+    allow_extra_tags: false
+    tags:
+      kind: school
+  - layer: pois
+    geometry: point
+    min_zoom: 14
+    allow_extra_tags: false
+    tags:
+      amenity: school
+
+- name: 'leisure=sports_centre is a site'
+  input:
+    source: osm
+    geometry: polygon
+    tags:
+      leisure: sports_centre
+  output:
+  - layer: sites
+    geometry: polygon
+    min_zoom: 14
+    allow_extra_tags: false
+    tags:
+      kind: sports_centre
+  - layer: pois
+    geometry: point
+    min_zoom: 14
+    allow_extra_tags: false
+    tags:
+      leisure: sports_centre
+
+- name: 'a building has a dummy attribute'
+  input:
+    source: osm
+    geometry: polygon
+    tags:
+      building: yes
+  output:
+  - layer: buildings
+    geometry: polygon
+    min_zoom: 14
+    allow_extra_tags: false
+    tags:
+      dummy: 1
+
+- name: 'leisure=playground is land and a point of interest'
+  input:
+    source: osm
+    geometry: polygon
+    tags:
+      leisure: playground
+  output:
+  - layer: land
+    geometry: polygon
+    min_zoom: 11
+    allow_extra_tags: false
+    tags:
+      kind: playground
+  - layer: pois
+    geometry: point
+    min_zoom: 14
+    allow_extra_tags: false
+    tags:
+      leisure: playground
+
+- name: 'amenity=fuel point'
+  input:
+    source: osm
+    geometry: point
+    tags:
+      amenity: fuel
+  output:
+  - layer: pois
+    geometry: point
+    min_zoom: 14
+    allow_extra_tags: false
+    tags:
+      amenity: fuel
+
+- name: 'leisure=dog_park point'
+  input:
+    source: osm
+    geometry: point
+    tags:
+      leisure: dog_park
+  output:
+  - layer: pois
+    geometry: point
+    min_zoom: 14
+    allow_extra_tags: false
+    tags:
+      leisure: dog_park
+
+- name: 'leisure=park point'
+  input:
+    source: osm
+    geometry: point
+    tags:
+      leisure: park
+  output:
+  - layer: pois
+    geometry: point
+    min_zoom: 14
+    allow_extra_tags: false
+    tags:
+      leisure: park
+
+- name: 'a tram in a road is the road'
+  input:
+    source: osm
+    geometry: line
+    tags:
+      highway: residential
+      railway: tram
+  output:
+  - layer: streets
+    geometry: line
+    min_zoom: 12
+    allow_extra_tags: false
+    tags:
+      kind: residential
+      link: false
+      rail: false
+      tunnel: false
+      bridge: false
+      oneway: false
+      oneway_reverse: false
+
+- name: 'access falls back from the specific tag to the general one'
+  input:
+    source: osm
+    geometry: line
+    tags:
+      highway: service
+      access: private
+      vehicle: destination
+      bicycle: permissive
+  output:
+  - layer: streets
+    geometry: line
+    min_zoom: 13
+    allow_extra_tags: false
+    tags:
+      kind: service
+      link: false
+      rail: false
+      tunnel: false
+      bridge: false
+      oneway: false
+      oneway_reverse: false
+      motorcar: limited
+      bicycle: yes
+      foot: no
+      horse: no
+
+- name: 'access values the schema does not map are passed over'
+  input:
+    source: osm
+    geometry: line
+    tags:
+      highway: path
+      bicycle: use_sidepath
+      vehicle: no
+      foot: designated
+      horse: unknown
+  output:
+  - layer: streets
+    geometry: line
+    min_zoom: 13
+    allow_extra_tags: false
+    tags:
+      kind: path
+      link: false
+      rail: false
+      tunnel: false
+      bridge: false
+      oneway: false
+      oneway_reverse: false
+      motorcar: no
+      bicycle: no
+      foot: yes
+
+- name: 'a railway has no access attributes'
+  input:
+    source: osm
+    geometry: line
+    tags:
+      railway: tram
+      access: no
+  output:
+  - layer: streets
+    geometry: line
+    min_zoom: 10
+    allow_extra_tags: false
+    tags:
+      kind: tram
+      link: false
+      rail: true
+      tunnel: false
+      bridge: false
+      oneway: false
+      oneway_reverse: false
+
+- name: 'area:aeroway=runway with a name'
+  input:
+    source: osm
+    geometry: polygon
+    tags:
+      area:aeroway: runway
+      name: 07/25
+  output:
+  - layer: street_polygons
+    geometry: polygon
+    min_zoom: 11
+    allow_extra_tags: false
+    tags:
+      kind: runway
+      bridge: false
+      tunnel: false
+      rail: false
+  - layer: streets_polygons_labels
+    geometry: point
+    min_zoom: 14
+    allow_extra_tags: false
+    tags:
+      kind: runway
+      name: 07/25
+
+- name: 'aerialway=rope_tow is a rope-tow'
+  input:
+    source: osm
+    geometry: line
+    tags:
+      aerialway: rope_tow
+  output:
+  - layer: aerialways
+    geometry: line
+    min_zoom: 12
+    allow_extra_tags: false
+    tags:
+      kind: rope-tow
+
+- name: 'a station with a restaurant is a station'
+  input:
+    source: osm
+    geometry: point
+    tags:
+      railway: station
+      amenity: restaurant
+  output:
+  - layer: public_transport
+    geometry: point
+    min_zoom: 13
+    allow_extra_tags: false
+    tags:
+      kind: station
+  - layer: pois
+    geometry: point
+    min_zoom: 14
+    allow_extra_tags: false
+    tags:
+      amenity: restaurant

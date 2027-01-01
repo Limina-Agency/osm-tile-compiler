@@ -10,8 +10,10 @@ use osm_tile_compiler::{
 mod common;
 #[path = "common/mvt.rs"]
 mod mvt;
+#[path = "common/pbf.rs"]
+mod pbf;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -103,11 +105,8 @@ fn shortbread_compiles_monaco_with_its_own_layers_and_metadata() {
             .unwrap()
             .contains("OpenMapTiles")
     );
-    for key in [
-        "planetiler_openmaptiles_profile_commit",
-        "version",
-        "sar_schema",
-    ] {
+    assert_eq!(metadata["version"], "1.1");
+    for key in ["planetiler_openmaptiles_profile_commit", "sar_schema"] {
         assert!(metadata.get(key).is_none(), "{key}");
     }
     let ids = metadata["vector_layers"]
@@ -131,6 +130,270 @@ fn shortbread_compiles_monaco_with_its_own_layers_and_metadata() {
     assert!(has("ocean", ""), "ocean");
     // No OpenMapTiles layer is written.
     assert!(!z14.iter().any(|(l, _)| l == "transportation" || l == "poi"));
+    // The border is the ways of France's and Monaco's relations.
+    assert!(has("boundaries", "admin_level=2"), "boundaries");
+    // Names in any language the data has, and the population order.
+    let places = z14.iter().filter(|(l, _)| l == "place_labels");
+    assert!(places.clone().any(|(_, f)| f.contains("name_ru=")));
+    assert!(places.clone().all(|(_, f)| !f.contains("name_etymology")));
+}
+
+/// A border's ways often carry no tags; only their relations say what they are.
+#[test]
+fn shortbread_draws_borders_on_untagged_ways() {
+    let dir = tempfile::tempdir().unwrap();
+    let pbf = dir.path().join("border.osm.pbf");
+    let nodes: Vec<(i64, f64, f64, pbf::Tags)> = vec![
+        (1, 20.0, 50.0, &[]),
+        (2, 20.1, 50.0, &[]),
+        (3, 20.1, 50.1, &[]),
+        (4, 20.0, 50.1, &[]),
+    ];
+    pbf::write_pbf(
+        &pbf,
+        [19.9, 49.9, 20.2, 50.2],
+        &nodes,
+        &[
+            (1, &[1, 2, 3], &[]),
+            (2, &[3, 4], &[("natural", "coastline")]),
+            (3, &[4, 1], &[]),
+        ],
+        &[
+            (
+                1,
+                &[(1, "outer"), (2, "outer"), (3, "outer")],
+                &[
+                    ("type", "boundary"),
+                    ("boundary", "administrative"),
+                    ("admin_level", "4"),
+                ],
+            ),
+            (
+                2,
+                &[(1, "outer"), (2, "")],
+                &[
+                    ("type", "boundary"),
+                    ("boundary", "administrative"),
+                    ("admin_level", "2"),
+                ],
+            ),
+            (
+                3,
+                &[(3, "")],
+                &[("type", "boundary"), ("boundary", "disputed")],
+            ),
+        ],
+    );
+    let mut request = request(dir.path(), "border.pmtiles", TileSchema::Shortbread);
+    request.input_pbf = pbf;
+    let archive = compile(&request);
+    let text = |level: u8, maritime: bool, disputed: bool| {
+        format!("admin_level={level}s disputed={disputed} maritime={maritime}")
+    };
+    let all = tile_layers(&archive, 8, "boundaries").concat();
+    assert_eq!(all.len(), 3, "{all:?}");
+    for wanted in [
+        text(2, false, false),
+        text(2, true, false),
+        text(4, false, true),
+    ] {
+        assert!(all.iter().any(|f| f.contains(&wanted)), "{wanted}: {all:?}");
+    }
+    // States from zoom 7.
+    assert_eq!(tile_layers(&archive, 6, "boundaries").concat().len(), 2);
+}
+
+/// A layer's features in the order of each tile of `zoom`, as their
+/// attributes without the ID.
+fn tile_layers(path: &Path, zoom: u8, layer: &str) -> Vec<Vec<String>> {
+    let mut reader = archive::ArchiveReader::open(path).unwrap();
+    let mut out = Vec::new();
+    reader
+        .visit_entries(|reader, entry| {
+            let coord = pmtiles::TileCoord::from(pmtiles::TileId::new(entry.tile_id).unwrap());
+            if coord.z() != zoom {
+                return Ok(());
+            }
+            let mut tile = Vec::new();
+            flate2::read::GzDecoder::new(&reader.tile(&entry)?[..])
+                .read_to_end(&mut tile)
+                .unwrap();
+            out.extend(
+                mvt::decode_tile(&tile)
+                    .into_iter()
+                    .filter(|(name, _)| name == layer)
+                    .map(|(_, features)| {
+                        let text = |f: mvt::Feature| {
+                            f.attributes.split_once(" type=").unwrap().1.to_string()
+                        };
+                        features.into_iter().map(text).collect()
+                    }),
+            );
+            Ok(())
+        })
+        .unwrap();
+    out
+}
+
+/// The number after `key=` in an attribute text.
+fn number(attributes: &str, key: &str) -> f64 {
+    let (_, rest) = attributes.split_once(&format!("{key}=")).unwrap();
+    rest.chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect::<String>()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn shortbread_merges_sorts_and_chooses_languages() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut request = request(dir.path(), "all.pmtiles", TileSchema::Shortbread);
+    request.languages = Some(vec!["en".into(), "ru".into()]);
+    let archive = compile(&request);
+
+    // Below zoom 14 a tile has one feature for each set of attributes; at 14
+    // the ways are apart.
+    let distinct = |tile: &Vec<String>| tile.iter().collect::<BTreeSet<_>>().len();
+    let roads = tile_layers(&archive, 13, "streets");
+    assert!(!roads.is_empty());
+    assert!(roads.iter().all(|tile| distinct(tile) == tile.len()));
+    let roads = tile_layers(&archive, 14, "streets");
+    assert!(roads.iter().any(|tile| distinct(tile) < tile.len()));
+    // Important roads first.
+    for tile in &roads {
+        let last = |kind: &str| tile.iter().rposition(|f| f.contains(kind));
+        let first = |kind: &str| tile.iter().position(|f| f.contains(kind));
+        if let (Some(primary), Some(steps)) = (last("kind=\"primary\""), first("kind=\"steps\"")) {
+            assert!(primary < steps || tile[primary].contains("link=true"));
+        }
+    }
+
+    let places = tile_layers(&archive, 14, "place_labels");
+    for tile in &places {
+        let people = tile.iter().map(|f| number(f, "population"));
+        assert!(people.is_sorted_by(|a, b| a >= b), "{tile:?}");
+    }
+    let names = places.concat().join(" ");
+    assert!(names.contains("name_ru=") && names.contains("name_en="));
+    assert!(!names.contains("name_de=") && !names.contains("name_it="));
+
+    request.output = dir.path().join("none.pmtiles");
+    request.languages = Some(vec!["Klingon".into()]);
+    let error = request.validate().unwrap_err().to_string();
+    assert!(error.contains("Klingon"), "{error}");
+}
+
+#[test]
+fn a_schema_reuses_the_merge_cache_of_the_same_schema_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = |tolerance: &str| {
+        let merged = ROADS.replace(
+            "- id: road\n",
+            &format!("- id: road\n  tile_post_process: {{merge_line_strings: {{tolerance: {tolerance}}}}}\n"),
+        );
+        TileSchema::Custom(Arc::new(Schema::from_yaml(&merged).unwrap()))
+    };
+    let build = |name: &str, schema: TileSchema, old: Option<&Path>| {
+        let mut request = request(dir.path(), name, schema);
+        request.merge_cache.write = true;
+        request.merge_cache.reuse_from = old.map(Path::to_path_buf);
+        compile(&request)
+    };
+    let first = build("first.pmtiles", schema("0.1"), None);
+    let again = build("again.pmtiles", schema("0.1"), Some(&first));
+    assert!(std::fs::read(&first).unwrap() == std::fs::read(&again).unwrap());
+    // Another way to merge: nothing of the first archive may be taken.
+    let fresh = build("fresh.pmtiles", schema("4"), None);
+    let other = build("other.pmtiles", schema("4"), Some(&first));
+    assert!(features(&fresh) != features(&first));
+    assert!(std::fs::read(&fresh).unwrap() == std::fs::read(&other).unwrap());
+}
+
+const BUSES: &str = r#"
+schema_name: Buses
+languages: [fr]
+tag_mappings:
+  highway: string
+  speed: {type: integer, input: maxspeed}
+sources:
+  osm:
+    type: osm
+    relations: {__all__: {type: route, route: bus}}
+layers:
+- id: bus
+  tile_post_process:
+    merge_line_strings:
+    - {max_zoom: 12, min_length: 1, tolerance: 0.5, buffer: 4}
+    - {min_zoom: 13, buffer: 4, exclude_when: {highway: residential}}
+  features:
+  - source: osm
+    geometry: line
+    min_zoom: 10
+    include_when: '${ size(feature.relations) > 0 }'
+    sort_key_descending: '${ size(feature.relations) }'
+    attributes:
+    - key: lines
+      value: '${ size(feature.relations) }'
+    - key: highway
+      min_zoom: 13
+    - key: fast
+      value: '${ feature.tags.speed >= 50 }'
+- id: green
+  tile_post_process:
+    merge_polygons: {min_area: 4, distance: 2}
+  features:
+  - source: osm
+    geometry: polygon
+    min_zoom: 12
+    include_when: {leisure: [park, garden]}
+- id: place
+  features:
+  - source: osm
+    geometry: point
+    include_when: {place: __any__}
+    attributes:
+    - key: name:{lang}
+      tag_value: name:{lang}
+"#;
+
+#[test]
+fn a_schema_merges_sorts_and_reads_relations() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Arc::new(Schema::from_yaml(BUSES).unwrap());
+    let request = request(dir.path(), "buses.pmtiles", TileSchema::Custom(schema));
+    let archive = compile(&request);
+
+    for zoom in [12, 14] {
+        let tiles = tile_layers(&archive, zoom, "bus");
+        assert!(!tiles.is_empty(), "bus routes at {zoom}");
+        for tile in &tiles {
+            let lines = tile.iter().map(|f| number(f, "lines"));
+            assert!(lines.is_sorted_by(|a, b| a >= b), "{tile:?}");
+            let merged = tile
+                .iter()
+                .filter(|f| !f.contains("highway=\"residential\""))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                merged.iter().collect::<BTreeSet<_>>().len(),
+                merged.len(),
+                "{tile:?}"
+            );
+        }
+    }
+    let buses = tile_layers(&archive, 14, "bus").concat();
+    assert!(buses.iter().any(|f| f.contains("fast=true")), "{buses:?}");
+    // Every park and garden of a tile is one feature.
+    assert!(
+        tile_layers(&archive, 14, "green")
+            .iter()
+            .all(|t| t.len() == 1)
+    );
+    let places = tile_layers(&archive, 14, "place").concat().join(" ");
+    assert!(
+        places.contains("name:fr=") && !places.contains("name:en="),
+        "{places}"
+    );
 }
 
 const ROADS: &str = r#"
@@ -242,10 +505,15 @@ fn options_of_the_openmaptiles_schema_are_refused_with_another() {
         }
     };
     assert!(refused(&|r| r.sar = true).contains("Shortbread"));
-    assert!(refused(&|r| r.languages = Some(vec!["en".into()])).contains("languages"));
     assert!(refused(&|r| r.building_levels = true).contains("building levels"));
     assert!(refused(&|r| r.search_index = true).contains("search"));
-    assert!(refused(&|r| r.merge_cache.write = true).contains("merge"));
+    // Languages need attributes by language.
+    let roads = Arc::new(Schema::from_yaml(ROADS).unwrap());
+    let languages = refused(&|r| {
+        r.schema = TileSchema::Custom(roads.clone());
+        r.languages = Some(vec!["en".into()]);
+    });
+    assert!(languages.contains("{lang}"), "{languages}");
     let unknown = refused(&|r| r.layers = LayerSelection::only(["transportation"]));
     assert!(
         unknown.contains("unknown layer 'transportation'"),

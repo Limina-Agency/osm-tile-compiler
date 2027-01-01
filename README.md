@@ -335,7 +335,8 @@ on water polygons, road names on roads).
 only, out of the 80 the schema lists. The syntax is Planetiler's: `default`
 adds the whole list and `-ru` leaves one out, so `default,-ru` keeps all but
 Russian. `name`, `name_en`, `name_de`, `name_int`, `name:latin` and
-`name:nonlatin` are always written.
+`name:nonlatin` are always written. With Shortbread, which has `name_<lang>`
+for every language in the data, `--languages en,pl` keeps those two.
 
 ### Schemas: OpenMapTiles, Shortbread or your own
 
@@ -345,13 +346,14 @@ Planetiler's custom map YAML: which layers, which OSM tags go into them,
 which attributes and from which zoom. A schema written for Planetiler's
 `generate-custom` compiles as it is, within the subset
 [docs/schemas.md](docs/schemas.md) lists, and `schema verify my-map.yml`
-runs the examples it carries. Besides OSM, a schema can read your own
+runs the examples it carries. Beyond Planetiler's format, a schema can join
+roads and areas that carry the same attributes, order a layer's features, read
+the relations a way is in, and write names by language. Besides OSM, a schema can read your own
 GeoJSON, GeoPackage, Shapefile, FlatGeobuf, GeoParquet or CSV files through
 the same feature rules, and a layer can say how it is drawn (`style`, see
 [docs/styles.md](docs/styles.md)), which `style --schema-file` turns into
-MapLibre layers or a QGIS style. Shortbread is Planetiler 0.10.2's own
-`shortbread.yml`; on Berlin the archive has the same features and geometry
-as Planetiler's in all 26 layers. Schemas are data, not scripts, so they are
+MapLibre layers or a QGIS style. Shortbread follows the 1.1 specification, the
+one openstreetmap.org's vector tiles follow. Schemas are data, not scripts, so they are
 as safe to load on a phone as any other input.
 
 ### Your own data beside the basemap
@@ -946,7 +948,7 @@ name that ICU4X spaces differently from Java's ICU4J. These are accepted, and
 the profile reports `parity_verified: true`.
 
 Unlike Planetiler, a `--bounds` box with W greater than E crosses the
-antimeridian, and `--languages` refuses codes outside the schema's list.
+antimeridian, and `--languages` refuses codes outside the OpenMapTiles schema's list.
 
 ## Licensing
 

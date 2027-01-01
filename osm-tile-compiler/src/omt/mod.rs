@@ -30,6 +30,7 @@ mod render_dump;
 mod repair;
 mod sar;
 pub(crate) mod schema;
+mod schema_merge;
 mod selection;
 mod simplify;
 mod snap_round;
@@ -136,7 +137,8 @@ pub(crate) struct OpenMapTilesRequest {
     /// Layers of other vector data, written after the profile's layers.
     pub data_layers: Vec<crate::DataLayer>,
     /// The schema to compile with, or `None` for OpenMapTiles. `layers` are
-    /// its layers then, and `languages` must be `None`.
+    /// its layers then, and `languages` chooses among its `{lang}`
+    /// attributes.
     pub schema: Option<Arc<schema::Schema>>,
     /// Where to write the features as GeoParquet, beside the archive. They
     /// are written to the export's `.part` directory; the caller moves it
@@ -449,18 +451,7 @@ pub(crate) fn validate(request: &OpenMapTilesRequest) -> Result<(), String> {
             selection::Selection::new(request.layers.as_deref(), request.languages.as_deref())?;
         }
         Some(schema) => {
-            if request.languages.is_some() {
-                return Err(format!(
-                    "languages apply to the OpenMapTiles schema, not {}",
-                    schema.name()
-                ));
-            }
-            if request.merge_cache.write || request.merge_cache.reuse_from.is_some() {
-                return Err(format!(
-                    "the merge cache works with the OpenMapTiles schema only, not {}",
-                    schema.name()
-                ));
-            }
+            schema.languages_for(request.languages.as_deref())?;
             schema::LayerFilter::new(schema, request.layers.as_deref())?;
         }
     }
@@ -673,7 +664,8 @@ pub(crate) fn compile(
                     request,
                     control,
                     &mut progress,
-                    schema::SchemaProfile::new(schema.clone(), request.max_zoom),
+                    schema::SchemaProfile::new(schema.clone(), request.max_zoom)
+                        .with_languages(schema.languages_for(request.languages.as_deref())?),
                     Arc::new(filter.clone()),
                     supplements::Read {
                         water_polygons: schema.reads_water_polygons()
@@ -1038,6 +1030,16 @@ fn render<P: profile::Profile>(
         )
         .transpose()?;
     let split = crate::split_extract::SplitExtract::open(&request.input_pbf)?;
+    if let Some(schema) = &request.schema
+        && split.is_some()
+        && !schema.reads_only_area_relations()
+    {
+        return Err(format!(
+            "the {} schema reads relations other than multipolygons and boundaries, which a split \
+             extract may hold incomplete; compile it from the extract itself",
+            schema.name()
+        ));
+    }
     let osm_header = match shards {
         None if let Some(split) = &split => read_split(
             request,
@@ -1116,6 +1118,7 @@ fn render<P: profile::Profile>(
                     request.threads,
                     control,
                     None,
+                    profile.relations(),
                     report,
                     &abandoned,
                 )?;

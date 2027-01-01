@@ -315,8 +315,8 @@ Compile options:
                         (docs/schemas.md) [default: openmaptiles]. With
                         another schema, --layers names its layers, only the
                         supplemental datasets it reads are needed, and
-                        --sar, --languages, --building-levels,
-                        --search-index and the merge cache do not apply
+                        --sar, --building-levels and --search-index do not
+                        apply
   --layers <A,B,...>    Write only these layers [default: all]; each is the
                         same as in a full build. Naming sar writes it, as
                         --sar does
@@ -326,7 +326,9 @@ Compile options:
                         [default: all the schema lists]; 'default' adds them
                         all, '-xx' leaves one out (so 'default,-ru'), and an
                         empty list writes none. name, name_en, name_de,
-                        name_int, name:latin and name:nonlatin stay
+                        name_int, name:latin and name:nonlatin stay. With
+                        another schema, the languages of its {lang}
+                        attributes; '*' is every language the data has
   --data <LAYER>=<FILE>[,<KEY>=<VALUE>...]
                         Also write the features of FILE as the layer LAYER:
                         GeoJSON (.geojson, .json), newline-delimited GeoJSON

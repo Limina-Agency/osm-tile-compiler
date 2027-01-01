@@ -22,6 +22,8 @@ pub(crate) struct Example {
     source_layer: Option<String>,
     geometry: Geometry<f64>,
     tags: Vec<(String, String)>,
+    /// The tags of the relations the way is in.
+    relations: Vec<Vec<(String, String)>>,
     outputs: Vec<ExpectedFeature>,
 }
 
@@ -67,12 +69,17 @@ fn parse_example(node: &Node) -> Result<Example, String> {
         .map(Node::text);
     let geometry = geometry(&input.get("geometry").map(Node::text).unwrap_or_default())
         .map_err(|e| format!("{name}: {e}"))?;
-    let tags = match input.get("tags") {
+    let tags_of = |node: Option<&Node>| match node {
         Some(Node::Map(entries)) => entries
             .iter()
             .filter(|(_, v)| !v.is_null())
             .map(|(k, v)| (k.clone(), v.text()))
             .collect(),
+        _ => Vec::new(),
+    };
+    let tags = tags_of(input.get("tags"));
+    let relations = match input.get("relations") {
+        Some(Node::List(items)) => items.iter().map(|item| tags_of(Some(item))).collect(),
         _ => Vec::new(),
     };
     let outputs = match node.get("output") {
@@ -86,6 +93,7 @@ fn parse_example(node: &Node) -> Result<Example, String> {
         source_layer,
         geometry,
         tags,
+        relations,
         outputs,
     })
 }
@@ -284,7 +292,15 @@ impl Schema {
             source_layer: source_layer.to_string().into(),
             tags: example.tags.iter().cloned().collect(),
             geometry: example.geometry.clone(),
-            relations: vec![],
+            relations: example
+                .relations
+                .iter()
+                .map(|tags| tags.iter().cloned().collect::<crate::omt::types::Tags>())
+                .filter(|tags| {
+                    self.relations()
+                        .is_some_and(|test| test.eval_tags(&TagsOf(tags)))
+                })
+                .collect(),
         };
         let mut actual = Vec::new();
         profile.features_from(index, &source, &mut actual);
@@ -305,6 +321,15 @@ impl Schema {
             compare(&format!("feature[{i}]"), expected, &feature, &mut issues);
         }
         issues
+    }
+}
+
+/// An example relation's tags, as the relation test reads them.
+struct TagsOf<'a>(&'a crate::omt::types::Tags);
+
+impl osm_pbf_ingest::TagLookup for TagsOf<'_> {
+    fn tag(&self, key: &str) -> Option<&str> {
+        self.0.get(key)
     }
 }
 
@@ -445,7 +470,7 @@ mod tests {
             .filter(|r| !r.issues.is_empty())
             .map(|r| format!("{}: {}", r.name, r.issues.join("; ")))
             .collect::<Vec<_>>();
-        assert_eq!(results.len(), 67);
+        assert_eq!(results.len(), 96);
         assert!(
             failed.is_empty(),
             "{} of {} failed:\n{}",

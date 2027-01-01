@@ -79,10 +79,12 @@ thread_local! {
 
 /// The hash of a layer's records, in the order the encoder receives them.
 /// `top` is the zoom the post-processing treats as the archive's top, which
-/// changes how a layer merges. Fails on a record whose payload is corrupt.
+/// changes how a layer merges, and `schema` the digest of a configured
+/// schema, whose text says how. Fails on a record whose payload is corrupt.
 pub(super) fn layer_key(
     tile_id: u64,
     top: u8,
+    schema: Option<&str>,
     name: &str,
     records: &[RecordRef],
 ) -> Result<Key, String> {
@@ -91,6 +93,9 @@ pub(super) fn layer_key(
     hash.update(FINGERPRINT.as_bytes());
     hash.update(tile_id.to_le_bytes());
     hash.update([top]);
+    if let Some(digest) = schema {
+        hash.update(digest.as_bytes());
+    }
     hash.update((name.len() as u64).to_le_bytes());
     hash.update(name.as_bytes());
     hash.update((records.len() as u64).to_le_bytes());

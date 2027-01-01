@@ -15,13 +15,15 @@ mod pbf;
 use common::monaco_pbf;
 use osm_tile_compiler::{
     Area, BasemapRequest, CompileArea, CompileBounds, CompileError, PbfSplitReport,
-    PbfSplitRequest, ReadScope, SupplementalDataset, archive, compile_basemap, run_pbf_split,
+    PbfSplitRequest, ReadScope, Schema, SupplementalDataset, TileSchema, archive, compile_basemap,
+    run_pbf_split,
 };
 use pbf::{Tags, write_pbf};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 fn split(input: &Path, output: &Path, parts: usize) -> Result<PbfSplitReport, CompileError> {
     run_pbf_split(
@@ -46,8 +48,10 @@ fn request(input: &Path, output: &Path, area: Area) -> BasemapRequest {
 }
 
 /// Every tile's stored bytes by tile ID.
-fn tiles(input: &Path, output: &Path, area: Area) -> BTreeMap<u64, Vec<u8>> {
-    compile_basemap(&request(input, output, area), |_| {}, || false).unwrap();
+fn tiles(input: &Path, output: &Path, area: Area, schema: &TileSchema) -> BTreeMap<u64, Vec<u8>> {
+    let mut request = request(input, output, area);
+    request.schema = schema.clone();
+    compile_basemap(&request, |_| {}, || false).unwrap();
     let mut tiles = BTreeMap::new();
     archive::ArchiveReader::open(output)
         .unwrap()
@@ -75,10 +79,20 @@ fn decode(tile: &[u8]) -> Vec<(String, Vec<mvt::Feature>)> {
 /// Compiles `area` from the split extract and from the whole one, and checks
 /// that the tiles are the same.
 fn assert_same_tiles(whole: &Path, split: &Path, dir: &Path, area: Area) -> usize {
-    let parts = tiles(split, &dir.join("parts.pmtiles"), area.clone());
+    assert_same_tiles_of(&TileSchema::OpenMapTiles, whole, split, dir, area)
+}
+
+fn assert_same_tiles_of(
+    schema: &TileSchema,
+    whole: &Path,
+    split: &Path,
+    dir: &Path,
+    area: Area,
+) -> usize {
+    let parts = tiles(split, &dir.join("parts.pmtiles"), area.clone(), schema);
     let mut near = area;
     near.read = ReadScope::NearArea;
-    let whole = tiles(whole, &dir.join("whole.pmtiles"), near.clone());
+    let whole = tiles(whole, &dir.join("whole.pmtiles"), near.clone(), schema);
     assert!(!whole.is_empty(), "{near:?}");
     assert!(
         parts.keys().eq(whole.keys()),
@@ -258,6 +272,27 @@ fn objects_reaching_over_a_part_are_in_its_tiles() {
     assert!(assert_same_tiles(&pbf, &parts, dir.path(), middle) > 20);
 }
 
+/// Shortbread's boundaries come from relations, which parts must have whole.
+#[test]
+fn shortbread_compiles_the_same_from_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let parts = dir.path().join("monaco");
+    split(&monaco_pbf(), &parts, 12).unwrap();
+    for bounds in [
+        [7.40, 43.72, 7.45, 43.76],
+        [7.410, 43.726, 7.415, 43.732],
+        [7.430, 43.745, 7.436, 43.750],
+    ] {
+        assert_same_tiles_of(
+            &TileSchema::Shortbread,
+            &monaco_pbf(),
+            &parts,
+            dir.path(),
+            Area::bounds(wsen(bounds)),
+        );
+    }
+}
+
 #[test]
 fn what_a_split_extract_cannot_do_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -275,6 +310,12 @@ fn what_a_split_extract_cannot_do_is_refused() {
     let mut merged = request(&parts, &output, bounds.clone());
     merged.extra_inputs = vec![monaco_pbf()];
     assert!(refused(&merged).contains("together with other extracts"));
+    let mut routes = request(&parts, &output, bounds.clone());
+    let schema = "schema_name: Routes\nsources:\n  osm: {type: osm, relations: {type: route}}\n\
+                  layers:\n- id: route\n  features:\n  - {source: osm, geometry: line}\n";
+    routes.schema = TileSchema::Custom(Arc::new(Schema::from_yaml(schema).unwrap()));
+    let error = compile_basemap(&routes, |_| {}, || false).unwrap_err();
+    assert!(error.to_string().contains("split extract"), "{error}");
     let other = request(dir.path(), &output, bounds);
     assert!(refused(&other).contains("not a split extract"));
 

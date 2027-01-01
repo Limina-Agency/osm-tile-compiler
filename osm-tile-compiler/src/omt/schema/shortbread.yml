@@ -1,8 +1,11 @@
 # From Planetiler v0.10.2, planetiler-custommap/src/main/resources/samples/shortbread.yml
 # Copyright (c) Planetiler contributors. Licensed under the Apache License 2.0.
-# Unmodified apart from this header; see NOTICE.
+# Modified: brought from the 1.0 schema to 1.1 and completed where the sample
+# left gaps, with osm-tile-compiler's additions to the format (docs/schemas.md).
+# See NOTICE.
 schema_name: Shortbread
-schema_description: A basic, lean, general-purpose vector tile schema for OpenStreetMap data. See https://shortbread.geofabrik.de/
+schema_description: A basic, lean, general-purpose vector tile schema for OpenStreetMap data. See https://shortbread-tiles.org/schema/1.1/
+version: '1.1'
 attribution: <a href="https://www.openstreetmap.org/copyright" target="_blank">&copy; OpenStreetMap contributors</a>
 examples: shortbread.spec.yml
 args:
@@ -19,17 +22,21 @@ sources:
   osm:
     type: osm
     url: '${ args.osm_url }'
+    # The relations `feature.relations` lists for the ways in them.
+    relations:
+      __all__:
+        type: boundary
+        boundary: [ administrative, disputed ]
 definitions:
   # TODO let attribute definitions set multiple keys so you can just use `- *names`
   attributes:
   - &name
     key: name
-  - &name_en
-    key: name_en
-    tag_value: name:en
-  - &name_de
-    key: name_de
-    tag_value: name:de
+  # An attribute per language: name_en from name:en, and so on. --languages
+  # chooses some of them.
+  - &names
+    key: name_{lang}
+    tag_value: name:{lang}
   - &poi_filter
     amenity: &poi_filter_amenity
       - arts_centre
@@ -50,13 +57,13 @@ definitions:
       - courthouse
       - dentist
       - doctors
-      - dog_park
       - drinking_water
       - embassy
       - fast_food
       - fire_station
       - food_court
       - fountain
+      - fuel
       - grave_yard
       - hospital
       - hunting_stand
@@ -66,7 +73,6 @@ definitions:
       - nursing_home
       - pharmacy
       - place_of_worship
-      - playground
       - police
       - post_box
       - post_office
@@ -102,9 +108,12 @@ definitions:
       - wayside_cross
       - wayside_shrine
     leisure: &poi_filter_leisure
+      - dog_park
       - golf_course
       - ice_rink
+      - park
       - pitch
+      - playground
       - sports_centre
       - stadium
       - swimming_pool
@@ -181,6 +190,9 @@ layers:
 ##  Water
 
 - id: ocean
+  # The water polygons come cut into squares.
+  tile_post_process:
+    merge_polygons: {}
   features:
   - source: ocean
     geometry: polygon
@@ -191,7 +203,7 @@ layers:
     geometry: polygon
     min_zoom:
       default_value: 4
-      overrides: &water_zoom_overrides
+      overrides:
         10:
           waterway: [ dock, canal ]
     include_when: &water_filter
@@ -207,44 +219,70 @@ layers:
       - basin
     attributes:
     - key: kind
-      type: match_value
-    - key: way_area # area in square meter (Mercator Projection)
-      value: "${ feature.area('m2') }"
+      value: &water_kind
+        default_value: '${ match_value }'
+        overrides:
+          river:
+            waterway: riverbank
+            __all__:
+              natural: water
+              water: river
+    - key: way_area # square meters in Web Mercator, whose world is 40075016.69 m wide
+      value: &mercator_area "${ feature.area('z0 ti2') * 40075016.68557849 * 40075016.68557849 }"
 
 - id: water_polygons_labels
   features:
   - source: osm
     geometry: polygon_centroid
+    # From the zoom its polygon shows at: 4, or 10 for docks and canals, and
+    # when the polygon is as large as water_polygons keeps, a square pixel.
     min_zoom:
       default_value: 14
-      overrides: *water_zoom_overrides
+      overrides:
+        4: '${ feature.area("z0 px2") * 256 >= 1 && !feature.tags.has("waterway", "dock", "canal") }'
+        5: '${ feature.area("z0 px2") * 1024 >= 1 && !feature.tags.has("waterway", "dock", "canal") }'
+        6: '${ feature.area("z0 px2") * 4096 >= 1 && !feature.tags.has("waterway", "dock", "canal") }'
+        7: '${ feature.area("z0 px2") * 16384 >= 1 && !feature.tags.has("waterway", "dock", "canal") }'
+        8: '${ feature.area("z0 px2") * 65536 >= 1 && !feature.tags.has("waterway", "dock", "canal") }'
+        9: '${ feature.area("z0 px2") * 262144 >= 1 && !feature.tags.has("waterway", "dock", "canal") }'
+        10: '${ feature.area("z0 px2") * 1048576 >= 1 }'
+        11: '${ feature.area("z0 px2") * 4194304 >= 1 }'
+        12: '${ feature.area("z0 px2") * 16777216 >= 1 }'
+        13: '${ feature.area("z0 px2") * 67108864 >= 1 }'
     include_when: *water_filter
     exclude_when:
       name: ''
+    sort_key_descending: *mercator_area
     attributes:
     - key: kind
-      type: match_value
+      value: *water_kind
     - *name
-    - *name_en
-    - *name_de
-    - key: way_area # area in square meter (Mercator Projection)
-      value: "${ feature.area('m2') }"
+    - *names
+    - key: way_area
+      value: *mercator_area
 
 - id: water_lines
+  # Rivers and canals come in many ways, each too short to see: they are kept
+  # and joined, and what is then left shorter than the spec's 0.25 pixel goes.
+  tile_post_process:
+    merge_line_strings: { max_zoom: 13, min_length: 0.25, tolerance: 0.1, buffer: 4 }
   features:
   - source: osm
     geometry: line
+    min_size: 0
+    # The OSM layer, when it is one.
+    sort_key: &layer '${ feature.tags.get("layer", "0") in ["-5", "-4", "-3", "-2", "-1", "1", "2", "3", "4", "5"] ? int(feature.tags["layer"]) : 0 }'
     min_zoom:
       default_value: 9
       overrides:
         14:
-          waterway: [ stream, ditch ]
-    # TODO rivers and canals min length=0.25px
+          waterway: [ stream, drain, ditch ]
     include_when:
       waterway:
       - canal
       - river
       - stream
+      - drain
       - ditch
     attributes:
     - key: kind
@@ -274,20 +312,23 @@ layers:
       else: false
 
 - id: water_lines_labels
+  tile_post_process:
+    merge_line_strings: { min_length: 0.25, tolerance: 0.1, buffer: 4 }
   features:
   - source: osm
     geometry: line
+    min_size: 0
     min_zoom:
       default_value: 12
       overrides:
         14:
-          waterway: [ stream, ditch ]
-    # TODO rivers and canals min length=0.25px
+          waterway: [ stream, drain, ditch ]
     include_when:
       waterway:
       - canal
       - river
       - stream
+      - drain
       - ditch
     exclude_when:
       name: ''
@@ -295,8 +336,7 @@ layers:
     - key: kind
       type: match_value
     - *name
-    - *name_en
-    - *name_de
+    - *names
     - *attr_tunnel
     - *attr_bridge
 
@@ -344,36 +384,31 @@ layers:
 
 ##  Countries, States, Cities
 - id: boundaries
+  tile_post_process:
+    merge_line_strings: { tolerance: 0.1, buffer: 4 }
   features:
   - source: osm
     geometry: line
-    # TODO get min admin level from relations
     min_size: 0
-    min_zoom:
-      default_value: 7
-      overrides:
-        0:
-          admin_level: 2
-    include_when:
-      __all__:
-      - boundary: administrative
-      - admin_level: [ 2, 4 ]
+    # A boundary's lines are the ways in its relation, whatever their own tags.
+    include_when: >-
+      ${ feature.relations.exists(r, r.boundary == "administrative" && r.get("admin_level", "") in ["2", "4"]) }
+    min_zoom: '${ feature.relations.exists(r, r.boundary == "administrative" && r.get("admin_level", "") == "2") ? 0 : 7 }'
     attributes:
+    - key: admin_level # the lowest of the relations
+      value: '${ feature.relations.exists(r, r.boundary == "administrative" && r.get("admin_level", "") == "2") ? 2 : 4 }'
     - key: maritime
-      type: boolean
       value: true
       include_when:
-        maritime: __any__
+        maritime: yes
         natural: coastline
       else: false
-    - key: admin_level
-      type: integer
     - key: disputed
       value: true
       include_when:
-        disputed: yes
-        # TODO: member of a relation with boundary=disputed and (admin_level unset or between 2 and 4)
-        # see https://github.com/shortbread-tiles/shortbread-docs/issues/43
+        __any__:
+        - disputed: yes
+        - '${ feature.relations.exists(r, r.boundary == "disputed" && r.get("admin_level", "") in ["", "2", "4"]) }'
       else: false
 
 - id: boundary_labels
@@ -390,15 +425,14 @@ layers:
       __all__:
       - boundary: administrative
       - admin_level: [ 2, 4 ]
-    # TODO sort by way_area descending
+    sort_key_descending: &hectares "${ feature.area('ha') }"
     attributes:
     - key: admin_level
       type: integer
     - *name
-    - *name_en
-    - *name_de
-    - key: way_area # area in hectare (Mercator Projection)
-      value: "${ feature.area('ha') }"
+    - *names
+    - key: way_area # hectares on the ground
+      value: *hectares
 
 - id: place_labels
   features:
@@ -436,7 +470,26 @@ layers:
             place: town
             __not__:
               capital: [ yes, '4' ]
-    # TODO z-order
+    sort_key_descending: &population
+      coalesce:
+      - tag_value: population
+        type: integer
+      - match:
+        - value: 100000
+          if: { place: city }
+        - value: 5000
+          if: { place: town }
+        - value: 1000
+          if: { place: suburb }
+        - value: 500
+          if: { place: quarter }
+        - value: 100
+          if: { place: [ village, neighbourhood ] }
+        - value: 50
+          if: { place: hamlet }
+        - value: 5
+          if: { place: [ isolated_dwelling, farm ] }
+        - else: 0
     attributes:
     - key: kind
       value:
@@ -451,32 +504,16 @@ layers:
               place: [ city, town, village, hamlet ]
               capital: '4'
     - *name
-    - *name_en
-    - *name_de
+    - *names
     - key: population
       type: integer
-      value:
-        match:
-        - value: '${ feature.tags.get("population") }'
-          if: { population: __any__ }
-        - value: 100000
-          if: { place: city }
-        - value: 5000
-          if: { place: town }
-        - value: 1000
-          if: { place: suburb }
-        - value: 500
-          if: { place: quarter }
-        - value: 100
-          if: { place: [ village, neighborhood ] }
-        - value: 50
-          if: { place: hamlet }
-        - value: 5
-          if: { place: [ isolated_dwelling, farm ] }
-        - else: 0
+      value: *population
 
 ##  Land Use, Land Cover, Buildings
 - id: land
+  # Towards zoom 13 the single areas stay, for a map to tell them apart.
+  tile_post_process:
+    merge_polygons: { max_zoom: 12, min_area: 1 }
   features:
   - source: osm
     geometry: polygon
@@ -565,7 +602,7 @@ layers:
     min_zoom: 14
     include_when:
       military: danger_area
-      leisure: sports_center
+      leisure: sports_centre
       landuse: construction
       amenity:
       - bicycle_parking
@@ -573,6 +610,7 @@ layers:
       - hospital
       - parking
       - prison
+      - school
       - university
     attributes:
     - key: kind
@@ -587,6 +625,9 @@ layers:
       building: __any__
     exclude_when:
       building: no
+    attributes:
+    - key: dummy # a building has no attributes, which some readers mind
+      value: 1
 
 - id: addresses
   features:
@@ -611,6 +652,9 @@ layers:
 
 ##  Streets and Transport
 - id: streets
+  # Below zoom 14 a road's ways join; there they keep their direction and ID.
+  tile_post_process:
+    merge_line_strings: { max_zoom: 13, tolerance: 0.1, buffer: 4 }
   features:
   - source: osm
     geometry: line
@@ -624,21 +668,18 @@ layers:
           highway: trunk%
         8:
           highway: primary%
-          __all__:
-            railway: [ rail, narrow_gauge ]
-            service: __any__
+          __all__: # a railway in a road goes by the road
+          - '${ match_key == "railway" }'
+          - railway: [ rail, narrow_gauge ]
+          - service: ''
         9:
           highway: secondary%
         10:
           __all__:
-            railway: [ rail, narrow_gauge ]
-            service: ''
-          railway:
-          - funicular
-          - light_rail
-          - monorail
-          - subway
-          - tram
+          - '${ match_key == "railway" }'
+          - __any__:
+            - railway: [ funicular, light_rail, monorail, subway, tram ]
+            - service: __any__
           highway: tertiary
         11:
           aeroway: runway
@@ -648,8 +689,19 @@ layers:
           - busway
           - residential
           - unclassified
-    #  TODO   min_tile_cover_size: 0
-    # TODO z-order
+    # By class, the important ones first; then by layer, with a tunnel below the
+    # others of its layer and a bridge above.
+    sort_key: &z_order >-
+      ${ 100 * {"rail": 0, "narrow_gauge": 1, "light_rail": 2, "subway": 3, "funicular": 4, "monorail": 5, "tram": 6,
+      "runway": 7, "taxiway": 8,
+      "motorway": 10, "trunk": 11, "primary": 12, "secondary": 13, "tertiary": 14, "unclassified": 15,
+      "residential": 16, "living_street": 17, "pedestrian": 18,
+      "motorway_link": 20, "trunk_link": 21, "primary_link": 22, "secondary_link": 23, "tertiary_link": 24,
+      "busway": 25, "bus_guideway": 26, "service": 27, "track": 28, "cycleway": 29, "footway": 30, "path": 31,
+      "steps": 32}.get(match_value, 40)
+      + 3 * (feature.tags.get("layer", "0") in ["-5", "-4", "-3", "-2", "-1", "1", "2", "3", "4", "5"] ? int(feature.tags["layer"]) : 0)
+      + (feature.tags.get("bridge", "no") in ["yes", "viaduct", "boardwalk", "cantilever", "covered", "low_water_crossing", "movable", "trestle"] ? 1 : 0)
+      - (feature.tags.get("tunnel", "no") in ["yes", "building_passage"] || feature.tags.get("covered", "no") == "yes" ? 1 : 0) }
     include_when:
       highway:
       - motorway
@@ -674,7 +726,7 @@ layers:
       - steps
       - path
       - cycleway
-      aeroway: # TODO update shortbread spec
+      aeroway:
       - runway
       - taxiway
       railway:
@@ -702,8 +754,7 @@ layers:
     - key: rail
       min_zoom: 5
       value: true
-      include_when:
-        railway: __any__
+      include_when: '${ match_key == "railway" }'
       else: false
     - *attr_tunnel
     - *attr_bridge
@@ -729,14 +780,102 @@ layers:
       else: false
     - key: tracktype
       min_zoom: 11
-    - key: surface # TODO canonicalize?
+    - key: surface # like the spec's other empty defaults, left out when empty
       min_zoom: 11
     - key: service
       min_zoom: 11
+    # Access, from the most specific tag with a value the spec maps; of roads
+    # only.
+    - key: motorcar
+      min_zoom: 13
+      include_when:
+        highway: __any__
+      value:
+        match:
+        - if: { motorcar: &access_yes [ yes, designated, permissive ] }
+          value: yes
+        - if: { motorcar: &access_limited [ customers, destination, agricultural, forestry, delivery, discouraged, permit ] }
+          value: limited
+        - if: { motorcar: &access_no [ dismount, military, private, no ] }
+          value: no
+        - if: { motor_vehicle: *access_yes }
+          value: yes
+        - if: { motor_vehicle: *access_limited }
+          value: limited
+        - if: { motor_vehicle: *access_no }
+          value: no
+        - if: { vehicle: *access_yes }
+          value: yes
+        - if: { vehicle: *access_limited }
+          value: limited
+        - if: { vehicle: *access_no }
+          value: no
+        - if: { access: *access_yes }
+          value: yes
+        - if: { access: *access_limited }
+          value: limited
+        - if: { access: *access_no }
+          value: no
     - key: bicycle
-      min_zoom: 14
+      min_zoom: 13
+      include_when:
+        highway: __any__
+      value:
+        match:
+        - if: { bicycle: *access_yes }
+          value: yes
+        - if: { bicycle: *access_limited }
+          value: limited
+        - if: { bicycle: *access_no }
+          value: no
+        - if: { vehicle: *access_yes }
+          value: yes
+        - if: { vehicle: *access_limited }
+          value: limited
+        - if: { vehicle: *access_no }
+          value: no
+        - if: { access: *access_yes }
+          value: yes
+        - if: { access: *access_limited }
+          value: limited
+        - if: { access: *access_no }
+          value: no
+    - key: foot
+      min_zoom: 13
+      include_when:
+        highway: __any__
+      value:
+        match:
+        - if: { foot: *access_yes }
+          value: yes
+        - if: { foot: *access_limited }
+          value: limited
+        - if: { foot: *access_no }
+          value: no
+        - if: { access: *access_yes }
+          value: yes
+        - if: { access: *access_limited }
+          value: limited
+        - if: { access: *access_no }
+          value: no
     - key: horse
-      min_zoom: 14
+      min_zoom: 13
+      include_when:
+        highway: __any__
+      value:
+        match:
+        - if: { horse: *access_yes }
+          value: yes
+        - if: { horse: *access_limited }
+          value: limited
+        - if: { horse: *access_no }
+          value: no
+        - if: { access: *access_yes }
+          value: yes
+        - if: { access: *access_limited }
+          value: limited
+        - if: { access: *access_no }
+          value: no
 
 - id: street_polygons
   features:
@@ -750,10 +889,9 @@ layers:
         13:
           area:aeroway: taxiway
     include_when:
-      # TODO this is a really strange difference to street_polygons.
-      # https://github.com/shortbread-tiles/shortbread-docs/issues/80
       area:aeroway: [ runway, taxiway ]
       highway: [ pedestrian, service ]
+    sort_key: *z_order
     attributes:
     - key: kind
       type: match_value
@@ -765,6 +903,8 @@ layers:
     - *attr_tunnel
 
 - id: street_labels
+  tile_post_process:
+    merge_line_strings: { tolerance: 0.1, buffer: 4 }
   features:
   - source: osm
     geometry: line
@@ -773,14 +913,7 @@ layers:
       overrides:
         10:
           highway: motorway
-          railway:
-          - rail
-          - narrow_gauge
-          - tram
-          - light_rail
-          - funicular
-          - subway
-          - monorail
+          __all__: '${ match_key == "railway" }'
         11:
           aeroway: runway
         12:
@@ -837,8 +970,7 @@ layers:
     - key: kind
       type: match_value
     - *name
-    - *name_en
-    - *name_de
+    - *names
     # TODO use ref var to avoid duplicating logic
     - key: ref
       exclude_when: &missing_ref
@@ -864,17 +996,17 @@ layers:
     min_zoom: 14
     include_when:
       __all__:
-         # TODO this is a really strange difference to street_polygons.
-         # https://github.com/shortbread-tiles/shortbread-docs/issues/80
-        - aeroway: [ runway, taxiway ]
+        # street_polygons takes runways and taxiways by area:aeroway; the name
+        # may be on an aeroway mapped as an area too.
+        - area:aeroway: [ runway, taxiway ]
+          aeroway: [ runway, taxiway ]
           highway: [ pedestrian, service ]
         - name: __any__
     attributes:
     - key: kind
       type: match_value
     - *name
-    - *name_en
-    - *name_de
+    - *names
 
 - id: street_labels_points
   features:
@@ -888,8 +1020,7 @@ layers:
       type: match_value
     - key: ref
     - *name
-    - *name_en
-    - *name_de
+    - *names
 
 - id: bridges
   features:
@@ -920,9 +1051,11 @@ layers:
       - rope_tow
     attributes:
     - key: kind
-      type: match_value
+      value: '${ match_value == "rope_tow" ? "rope-tow" : match_value }'
 
 - id: ferries
+  tile_post_process:
+    merge_line_strings: { max_zoom: 13, tolerance: 0.1, buffer: 4 }
   features:
   - source: osm
     geometry: line
@@ -938,8 +1071,7 @@ layers:
     - key: kind
       type: match_value
     - *name
-    - *name_en
-    - *name_de
+    - *names
 
 ##  Points of Interest
 - id: public_transport
@@ -966,17 +1098,9 @@ layers:
       railway: [ station, halt, tram_stop ]
     attributes: &public_transport_attrs
     - key: kind
-      value:
-        # only aerialway=station needs special handling
-        coalesce:
-        - tag_value: aeroway
-        - tag_value: amenity
-        - tag_value: railway
-        - tag_value: highway
-        - "aerialway_station"
+      value: '${ match_key == "aerialway" ? "aerialway_station" : match_value }'
     - *name
-    - *name_en
-    - *name_de
+    - *names
     - key: iata
   - source: osm
     geometry: polygon_point_on_surface
@@ -1021,8 +1145,7 @@ layers:
       include_when:
         office:  *poi_filter_office
     - *name
-    - *name_en
-    - *name_de
+    - *names
     - key: housename
       tag_value: addr:housename
     - key: housenumber

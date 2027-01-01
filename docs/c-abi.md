@@ -171,8 +171,8 @@ checkpoints stay in `tempDir`, and starting the same request again continues
 from the last stage completed, with the same archive. `schema` is
 `openmaptiles` (the default), `shortbread`, the path of a YAML schema, or
 `{"yaml": "..."}` holding the schema's text ([schemas.md](schemas.md)); with
-another schema, `layers` names its layers, and `sar`, `languages` and
-`buildingLevels` are refused. `features` also writes every feature the
+another schema, `layers` names its layers, `languages` chooses among its
+`{lang}` attributes, and `sar` and `buildingLevels` are refused. `features` also writes every feature the
 compile renders into that directory as GeoParquet, one file per layer
 ([features.md](features.md)); the directory must not exist, and it cannot
 be combined with `resume`. The report is the manifest's `result.features`.

@@ -7,10 +7,11 @@ use super::{
     input_area::{Extent, InputArea},
     member_ways::{MemberWayCollector, MemberWays},
     pipeline::{Pipeline, lock},
-    profile::Profile,
+    profile::{Profile, RelationTest},
     types::{Source, SourceKind, Tags},
 };
 use crate::control::{CompileStage, Control};
+use crate::osm_layers::slots::FilterSlot;
 use geo::coordinate_position::CoordPos;
 use geo::{Area, BoundingRect, Contains, CoordinatePosition, Intersects};
 use geo_types::{Coord, Geometry, Line, LineString, MultiPolygon, Point, Polygon, Rect};
@@ -159,6 +160,9 @@ pub(crate) enum GlobalOrder {
     Keys(Arc<Vec<i64>>),
     /// A split extract's: where the search lands, for each way.
     Hits(Arc<crate::split_extract::RouteOrder>),
+    /// No search: a way's memberships come as the index lists them. For a
+    /// configured schema's relations ([`Profile::relations`]).
+    AsListed,
 }
 
 // Java Arrays.binarySearch returns the first midpoint it hits in the full
@@ -186,10 +190,11 @@ impl ProfileMembershipIndex {
     /// `relations_in_source_order` pairs each relation with its index.
     fn new<'a>(
         relations_in_source_order: impl IntoIterator<Item = (usize, &'a NormalizedRelation)>,
+        eligible: impl Fn(&NormalizedRelation) -> bool,
     ) -> Self {
         let mut entries = Vec::new();
         for (index, relation) in relations_in_source_order {
-            if !profile_relation_eligible(relation) {
+            if !eligible(relation) {
                 continue;
             }
             for (member_index, member) in relation.members.iter().enumerate() {
@@ -252,6 +257,7 @@ impl ProfileMembershipIndex {
             Some(GlobalOrder::Hits(order)) => {
                 (upper > lower).then(|| lower + order.hit(way_id).min(upper - lower - 1))
             }
+            Some(GlobalOrder::AsListed) => Some(lower),
             Some(GlobalOrder::Keys(global)) if upper > lower => {
                 let global_lower = global.partition_point(|id| *id < way_id);
                 let global_upper = global.partition_point(|id| *id <= way_id);
@@ -654,12 +660,14 @@ pub(crate) struct Indexed {
 /// Runs pass 1 over `pbf`, keeping the node store under `temp`. With
 /// `report`, its progress is the compile's; a pass 1 that runs beside another
 /// shard's render leaves the progress to that render.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn index_osm(
     pbf: &Path,
     temp: &Path,
     workers: usize,
     control: &Control,
     area: Option<&InputArea>,
+    relations: Option<Arc<RelationTest>>,
     report: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Indexed, String> {
@@ -691,9 +699,17 @@ pub(crate) fn index_osm(
     // shard's render is not one: its time is part of that render's stage.
     let index_stage = report.then(|| crate::stage_profile::Stage::start("index_osm"));
     let area_boxes = area.map_or_else(Vec::new, InputArea::decimicro_boxes);
-    let mut options = PrepareOptions::new()
-        .worker_threads(workers)
-        .keep_relations(read_stage_relation);
+    // Held until pass 1 has read the relations.
+    let slot = relations.map(|test| {
+        FilterSlot::new(Arc::new(move |tags: &TagsRef<'_>| {
+            is_area_relation(tags) || test(tags)
+        }))
+    });
+    let mut options = PrepareOptions::new().worker_threads(workers);
+    options = match &slot {
+        None => options.keep_relations(read_stage_relation),
+        Some(slot) => options.keep_relations(slot.test()),
+    };
     if area.is_some() {
         // Every tagged node near the area; `Index::node_in_area` picks.
         options = options.keep_nodes_within(&area_boxes);
@@ -710,6 +726,7 @@ pub(crate) fn index_osm(
         },
         || control.is_cancelled() || cancelled(),
     )?;
+    drop(slot);
     drop(prepare_phase);
     drop(index_stage);
     Ok(Indexed {
@@ -736,7 +753,17 @@ pub fn read_osm<P: Profile>(
     progress: &mut dyn FnMut(&str),
     warnings: &mut Vec<String>,
 ) -> Result<Option<PbfFileHeader>, String> {
-    let indexed = index_osm(pbf, temp, workers, control, area.as_ref(), true, &|| false)?;
+    let relations = profile.relations();
+    let indexed = index_osm(
+        pbf,
+        temp,
+        workers,
+        control,
+        area.as_ref(),
+        relations,
+        true,
+        &|| false,
+    )?;
     render_osm(
         pbf,
         indexed,
@@ -802,14 +829,31 @@ pub(crate) fn render_osm<P: Profile>(
         .enumerate()
         .map(|(index, r)| (r.relation_id, index))
         .collect::<HashMap<_, _>>();
-    let mut profile_memberships = ProfileMembershipIndex::new(
-        prepared
-            .relation_input_order
-            .iter()
-            .filter_map(|id| relations.get(id).copied())
-            .map(|index| (index, &prepared.supported_relations[index])),
-    );
-    profile_memberships.global = global_memberships;
+    let profile_memberships = match profile.relations() {
+        None => {
+            let in_source_order = prepared
+                .relation_input_order
+                .iter()
+                .filter_map(|id| relations.get(id).copied())
+                .map(|index| (index, &prepared.supported_relations[index]));
+            let mut index = ProfileMembershipIndex::new(in_source_order, profile_relation_eligible);
+            index.global = global_memberships;
+            index
+        }
+        Some(test) => {
+            // By ID, so that the order is the same whichever part of an
+            // extract is read.
+            let mut by_id = prepared
+                .supported_relations
+                .iter()
+                .enumerate()
+                .collect::<Vec<_>>();
+            by_id.sort_by_key(|(_, relation)| relation.relation_id);
+            let mut index = ProfileMembershipIndex::new(by_id, |r| test(&r.tags));
+            index.global = Some(GlobalOrder::AsListed);
+            index
+        }
+    };
     let mut boundary_relations = relations
         .iter()
         .filter(|&(_, &r)| {
@@ -2109,7 +2153,8 @@ mod tests {
             relation(6, 40, true),
             relation(7, 20, false),
         ];
-        let index = ProfileMembershipIndex::new(relations.iter().enumerate());
+        let index =
+            ProfileMembershipIndex::new(relations.iter().enumerate(), profile_relation_eligible);
         assert_eq!(index.entries.len(), 6);
         assert_eq!(
             index

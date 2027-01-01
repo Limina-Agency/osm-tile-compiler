@@ -75,7 +75,7 @@ deliberate and explained in its pull request.
 ## Lane G — General compiler (deferred; needs a decision)
 
 Depends on lane E step 4: GeoJSON, FlatGeobuf and GeoPackage overlays as
-extra layers; a second schema (Shortbread or Protomaps); Wikidata name
+extra layers; a third schema (Protomaps); Wikidata name
 translations; declarative profiles.
 
 ## Lane H — Raster (osm-raster)

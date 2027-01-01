@@ -56,9 +56,20 @@ pub(crate) trait Profile: Send + Sync + 'static {
     /// Replays one source's contribution; called in source order.
     fn apply(&mut self, contribution: Self::Contribution);
 
+    /// For a profile that picks the relations whose tags [`Source::relations`]
+    /// gives to their member ways, its test; they come in order of their IDs.
+    /// `None` for the OpenMapTiles profile, whose relations come in the order
+    /// Planetiler looks them up in.
+    fn relations(&self) -> Option<std::sync::Arc<RelationTest>> {
+        None
+    }
+
     /// The features that need every source, made once all are read.
     fn finish(&mut self, deferred: &mut Vec<Feature>);
 }
+
+/// Tests a relation by its tags.
+pub(crate) type RelationTest = dyn Fn(&dyn osm_pbf_ingest::TagLookup) -> bool + Send + Sync;
 
 /// Which of a profile's features the archive keeps, and what of them.
 pub(crate) trait FeatureFilter: Send + Sync + 'static {

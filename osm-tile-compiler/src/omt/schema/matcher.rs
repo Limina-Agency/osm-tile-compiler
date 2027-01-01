@@ -308,6 +308,61 @@ impl Cond {
     }
 }
 
+/// What [`Cond::eval`] reads of a relation: its tags.
+struct TagsOnly<'a>(&'a dyn osm_pbf_ingest::TagLookup);
+
+impl Scope for TagsOnly<'_> {
+    fn tag(&self, key: &str) -> Option<&str> {
+        self.0.tag(key)
+    }
+    fn tags(&self) -> std::collections::BTreeMap<String, Val> {
+        Default::default()
+    }
+    fn feature(&self, _: &str) -> Option<Val> {
+        None
+    }
+    fn feature_call(&self, _: &str, _: &[Val]) -> Option<Val> {
+        None
+    }
+    fn variable(&self, _: &str) -> Option<Val> {
+        None
+    }
+}
+
+impl Cond {
+    /// Evaluates a test that [`is_tag_test`](Self::is_tag_test) on tags alone.
+    pub fn eval_tags(&self, tags: &dyn osm_pbf_ingest::TagLookup) -> bool {
+        self.eval(&TagsOnly(tags), &mut Vec::new())
+    }
+
+    /// Whether the test reads tags only, without scripts.
+    pub fn is_tag_test(&self) -> bool {
+        match self {
+            Cond::Script(_) => false,
+            Cond::Any(any) => any.script.is_none(),
+            Cond::And(items) | Cond::Or(items) => items.iter().all(Cond::is_tag_test),
+            Cond::Not(inner) => inner.is_tag_test(),
+            Cond::True | Cond::False | Cond::Field(_) => true,
+        }
+    }
+
+    /// Whether everything that passes the test has one of `values` as `tag`.
+    pub fn requires(&self, tag: &str, values: &[&str]) -> bool {
+        match self {
+            Cond::False => true,
+            Cond::Any(any) => {
+                any.key.as_deref() == Some(tag)
+                    && !any.when_missing
+                    && any.patterns.is_empty()
+                    && any.exact.iter().all(|value| values.contains(&&**value))
+            }
+            Cond::And(items) => items.iter().any(|item| item.requires(tag, values)),
+            Cond::Or(items) => items.iter().all(|item| item.requires(tag, values)),
+            _ => false,
+        }
+    }
+}
+
 impl MatchAny {
     fn new(key: Option<String>, script: Option<Expr>, values: &[Node]) -> Self {
         let mut exact = Vec::new();
@@ -333,10 +388,7 @@ impl MatchAny {
 
     fn eval(&self, scope: &dyn Scope, keys: &mut MatchKeys) -> bool {
         let value = match (&self.key, &self.script) {
-            (Some(key), _) => scope
-                .tag(key)
-                .map(|v| Val::Str(v.into()))
-                .unwrap_or(Val::Null),
+            (Some(key), _) => scope.tag_val(key),
             (None, Some(script)) => expr::eval(script, scope),
             (None, None) => Val::Null,
         };
@@ -536,9 +588,7 @@ impl ValueExpr {
             ValueExpr::Const(v) => v.clone(),
             ValueExpr::Script(script, output) => output.convert(expr::eval(script, scope)),
             ValueExpr::Tag(key, output) => match key.eval(scope) {
-                Val::Str(key) => {
-                    output.convert(scope.tag(&key).map_or(Val::Null, |v| Val::Str(v.into())))
-                }
+                Val::Str(key) => output.convert(scope.tag_val(&key)),
                 _ => Val::Null,
             },
             ValueExpr::Arg(key, output) => match key.eval(scope) {

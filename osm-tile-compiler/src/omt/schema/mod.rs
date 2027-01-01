@@ -14,7 +14,9 @@
 //! may hold are a small, terminating expression language ([`expr`]).
 pub(crate) mod expr;
 pub(crate) mod files;
+pub(crate) mod languages;
 pub(crate) mod matcher;
+pub(crate) mod merge;
 pub(crate) mod profile;
 pub(crate) mod value;
 pub(crate) mod verify;
@@ -46,6 +48,11 @@ pub struct Schema {
     pub(crate) layers: Vec<LayerDef>,
     pub(crate) features: Vec<FeatureDef>,
     pub(crate) args: BTreeMap<String, Val>,
+    /// `tag_mappings`: the tag each name reads, and its type.
+    pub(crate) tag_mappings: BTreeMap<String, TagMapping>,
+    /// `languages`: what `{lang}` attributes are written for unless the
+    /// compile says otherwise; `None` for every language.
+    pub(crate) languages: Option<Vec<String>>,
     pub(crate) examples: Vec<verify::Example>,
     /// Parts of the schema that are read but not applied.
     pub(crate) warnings: Vec<String>,
@@ -75,6 +82,16 @@ pub(crate) struct SourceDef {
     pub input: SourceInput,
     /// The file a [`SourceInput::File`] source reads.
     pub file: Option<crate::DataInput>,
+    /// `relations` of an OSM source: which relations `feature.relations`
+    /// gives to their member ways.
+    pub relations: Option<Cond>,
+}
+
+/// A `tag_mappings` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TagMapping {
+    pub input: String,
+    pub data_type: value::DataType,
 }
 
 /// What a schema source reads.
@@ -95,6 +112,8 @@ pub(crate) struct LayerDef {
     pub id: String,
     /// The layer's `style` blocks, drawn by the `style` job.
     pub style: Vec<crate::style_blocks::StyleRule>,
+    /// How the layer's features merge in a finished tile.
+    pub post_process: merge::PostProcess,
 }
 
 /// How a feature's geometry is made from its source's.
@@ -158,11 +177,18 @@ pub(crate) struct FeatureDef {
     pub tolerance: Option<ValueExpr>,
     pub tolerance_at_max_zoom: Option<ValueExpr>,
     pub buffer: Option<f64>,
+    /// Orders the layer's features in a tile, smallest first, or largest
+    /// first with `sort_descending`.
+    pub sort_key: Option<ValueExpr>,
+    pub sort_descending: bool,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct AttributeDef {
     pub key: String,
+    /// Set when the key holds `{lang}`: the attribute stands for one per
+    /// language, and `value` is unused.
+    pub per_language: Option<languages::PerLanguage>,
     pub value: ValueExpr,
     pub test: Cond,
     pub fallback: Val,
@@ -264,7 +290,7 @@ impl Schema {
         self.layers.iter().map(|l| l.id.as_str()).collect()
     }
 
-    /// Parts of the schema that are read but not applied yet.
+    /// Parts of the schema that are read but not applied; none at present.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
@@ -274,6 +300,55 @@ impl Schema {
         self.sources
             .iter()
             .any(|s| s.input == SourceInput::WaterPolygons)
+    }
+
+    /// Whether the schema has attributes per language (`{lang}` in their
+    /// key), which a compile's `languages` choose among.
+    pub fn has_languages(&self) -> bool {
+        self.features
+            .iter()
+            .flat_map(|f| &f.attributes)
+            .any(|a| a.per_language.is_some())
+    }
+
+    /// The languages a compile asking for `languages` writes.
+    pub(crate) fn languages_for(
+        &self,
+        languages: Option<&[String]>,
+    ) -> Result<languages::Languages, String> {
+        if languages.is_some() && !self.has_languages() {
+            return Err(format!(
+                "the {} schema writes no names by language ({{lang}} attributes), so languages \
+                 cannot be chosen",
+                self.name
+            ));
+        }
+        match (languages, &self.languages) {
+            (Some(list), own) => languages::Languages::parse(list, own.as_deref()),
+            (None, Some(own)) => languages::Languages::parse(own, None),
+            (None, None) => Ok(languages::Languages::default()),
+        }
+    }
+
+    /// The test for the relations whose tags `feature.relations` lists.
+    pub(crate) fn relations(&self) -> Option<&Cond> {
+        self.sources.iter().find_map(|s| s.relations.as_ref())
+    }
+
+    /// Whether `relations` only lists area relations, which a split extract
+    /// holds in every part that needs them; other relations it may lack.
+    pub(crate) fn reads_only_area_relations(&self) -> bool {
+        self.relations()
+            .is_none_or(|test| test.requires("type", &["multipolygon", "boundary", "land_area"]))
+    }
+
+    /// How the features of `layer` merge in a finished tile.
+    pub(crate) fn post_process(&self, layer: &str) -> Option<&merge::PostProcess> {
+        self.layers
+            .iter()
+            .find(|l| l.id == layer)
+            .map(|l| &l.post_process)
+            .filter(|p| !p.lines.is_empty() || !p.polygons.is_empty())
     }
 
     /// The files the schema's file sources read, as their `local_path`
@@ -318,7 +393,6 @@ impl Schema {
         if !matches!(root, Node::Map(_)) {
             return Err("the schema must be a map".into());
         }
-        let mut warnings = Vec::new();
         check_keys(
             &root,
             "the schema",
@@ -334,16 +408,21 @@ impl Schema {
                 "examples",
                 "args",
                 "definitions",
+                "languages",
             ],
         )?;
         let text_of = |key: &str| root.get(key).filter(|n| !n.is_null()).map(Node::text);
         let name = text_of("schema_name").unwrap_or_else(|| "Custom schema".into());
-        if let Some(mappings) = root.get("tag_mappings")
-            && !matches!(mappings, Node::Null)
-            && !matches!(mappings, Node::Map(m) if m.is_empty())
-        {
-            return Err("tag_mappings is not supported yet".into());
-        }
+        let tag_mappings = parse_tag_mappings(root.get("tag_mappings"))?;
+        let languages = match root.get("languages") {
+            None | Some(Node::Null) => None,
+            Some(Node::List(items)) => {
+                let list = items.iter().map(Node::text).collect::<Vec<_>>();
+                languages::Languages::parse(&list, None).map_err(|e| format!("languages: {e}"))?;
+                Some(list)
+            }
+            Some(_) => return Err("languages must be a list of codes".into()),
+        };
         let args = parse_args(root.get("args"))?;
         let sources = parse_sources(root.get("sources"), base)?;
         let Some(Node::List(layer_nodes)) = root.get("layers") else {
@@ -379,12 +458,10 @@ impl Schema {
                     Some(number_of(b).ok_or_else(|| format!("{at}: buffer must be a number"))?)
                 }
             };
-            if node.get("tile_post_process").is_some_and(|n| !n.is_null()) {
-                warnings.push(format!(
-                    "layer {id}: tile_post_process is not applied yet; its features are written \
-                     unmerged"
-                ));
-            }
+            let post_process = match node.get("tile_post_process") {
+                None | Some(Node::Null) => merge::PostProcess::default(),
+                Some(n) => merge::PostProcess::parse(n).map_err(|e| format!("{at}: {e}"))?,
+            };
             let style = match node.get("style") {
                 None | Some(Node::Null) => Vec::new(),
                 Some(style) => {
@@ -395,6 +472,7 @@ impl Schema {
             layers.push(LayerDef {
                 id: id.clone(),
                 style,
+                post_process,
             });
             let feature_nodes = match node.get("features") {
                 Some(Node::List(items)) => items.as_slice(),
@@ -404,7 +482,7 @@ impl Schema {
             for (i, feature) in feature_nodes.iter().enumerate() {
                 let at = format!("{at}, features[{i}]");
                 features.push(
-                    parse_feature(feature, layer, buffer, &sources)
+                    parse_feature(feature, layer, buffer, &sources, &tag_mappings)
                         .map_err(|e| format!("{at}: {e}"))?,
                 );
             }
@@ -432,8 +510,10 @@ impl Schema {
             layers,
             features,
             args,
+            tag_mappings,
+            languages,
             examples,
-            warnings,
+            warnings: Vec::new(),
             digest: hex::encode(&sha2::Sha256::digest(text.as_bytes())[..8]),
             loaded: std::sync::Mutex::new(None),
         })
@@ -489,6 +569,37 @@ fn parse_args(node: Option<&Node>) -> Result<BTreeMap<String, Val>, String> {
     Ok(args)
 }
 
+/// `tag_mappings`: `name: type`, or `name: {type, input}` to read another
+/// tag.
+fn parse_tag_mappings(node: Option<&Node>) -> Result<BTreeMap<String, TagMapping>, String> {
+    let entries = match node {
+        None | Some(Node::Null) => return Ok(BTreeMap::new()),
+        Some(Node::Map(entries)) => entries,
+        Some(_) => return Err("tag_mappings must be a map of tags to types".into()),
+    };
+    entries
+        .iter()
+        .map(|(name, value)| {
+            let at = format!("tag_mappings.{name}");
+            let (kind, input) = match value {
+                Node::Map(_) => {
+                    check_keys(value, &at, &["type", "input"])?;
+                    let text = |key: &str| value.get(key).filter(|n| !n.is_null()).map(Node::text);
+                    (
+                        text("type").unwrap_or_else(|| "string".into()),
+                        text("input"),
+                    )
+                }
+                other => (other.text(), None),
+            };
+            let data_type = value::DataType::from_name(&kind)
+                .ok_or_else(|| format!("{at}: unknown type '{kind}'"))?;
+            let input = input.unwrap_or_else(|| name.clone());
+            Ok((name.clone(), TagMapping { input, data_type }))
+        })
+        .collect()
+}
+
 fn parse_sources(node: Option<&Node>, base: &Path) -> Result<Vec<SourceDef>, String> {
     let Some(Node::Map(entries)) = node else {
         return Err("the schema needs its sources, such as `osm: {type: osm}`".into());
@@ -502,13 +613,23 @@ fn parse_sources(node: Option<&Node>, base: &Path) -> Result<Vec<SourceDef>, Str
                 .get(key)
                 .is_some_and(|n| n.text().contains("water-polygons-split"))
         });
+        let mut relations = None;
         let (input, file) = match kind.as_str() {
             "osm" => {
                 check_keys(
                     definition,
                     &at,
-                    &["type", "url", "local_path", "projection"],
+                    &["type", "url", "local_path", "projection", "relations"],
                 )?;
+                if let Some(test) = definition.get("relations").filter(|n| !n.is_null()) {
+                    let test = Cond::parse(test).map_err(|e| format!("{at}.relations: {e}"))?;
+                    if !test.is_tag_test() {
+                        return Err(format!(
+                            "{at}.relations: test the relations' tags, without scripts"
+                        ));
+                    }
+                    relations = Some(test);
+                }
                 (SourceInput::Osm, None)
             }
             "shapefile" | "geopackage" if water => {
@@ -541,6 +662,7 @@ fn parse_sources(node: Option<&Node>, base: &Path) -> Result<Vec<SourceDef>, Str
             id: id.clone(),
             input,
             file,
+            relations,
         });
     }
     if sources.is_empty() {
@@ -554,6 +676,7 @@ fn parse_feature(
     layer: usize,
     buffer: Option<f64>,
     sources: &[SourceDef],
+    tag_mappings: &BTreeMap<String, TagMapping>,
 ) -> Result<FeatureDef, String> {
     check_keys(
         node,
@@ -571,6 +694,8 @@ fn parse_feature(
             "include_when",
             "exclude_when",
             "attributes",
+            "sort_key",
+            "sort_key_descending",
         ],
     )?;
     let source_ids = match node.get("source") {
@@ -599,7 +724,10 @@ fn parse_feature(
         let exclude = Cond::parse(exclude).map_err(|e| format!("exclude_when: {e}"))?;
         test = Cond::And(vec![test, Cond::Not(Box::new(exclude))]);
     }
-    let required_keys = test.required_keys();
+    let required_keys = test.required_keys().map(|keys| {
+        let tag = |key: String| tag_mappings.get(&key).map_or(key, |m| m.input.clone());
+        keys.into_iter().map(tag).collect()
+    });
     let expression = |key: &str, output| -> Result<Option<ValueExpr>, String> {
         match node.get(key) {
             None | Some(Node::Null) => Ok(None),
@@ -617,6 +745,11 @@ fn parse_feature(
             .collect::<Result<_, _>>()?,
         Some(_) => return Err("attributes must be a list".into()),
     };
+    let sort_key = expression("sort_key", Output::Any)?;
+    let descending = expression("sort_key_descending", Output::Any)?;
+    if sort_key.is_some() && descending.is_some() {
+        return Err("give sort_key or sort_key_descending, not both".into());
+    }
     Ok(FeatureDef {
         layer,
         sources: source_indexes,
@@ -632,6 +765,8 @@ fn parse_feature(
         tolerance: expression("tolerance", Output::Double)?,
         tolerance_at_max_zoom: expression("tolerance_at_max_zoom", Output::Double)?,
         buffer,
+        sort_descending: descending.is_some(),
+        sort_key: sort_key.or(descending),
     })
 }
 
@@ -662,6 +797,17 @@ fn parse_attribute(node: &Node) -> Result<AttributeDef, String> {
     if key.starts_with('_') {
         return Err(format!(
             "attribute key '{key}': keys starting with '_' are reserved for the compiler"
+        ));
+    }
+    let tag_text = node.get("tag_value").and_then(Node::as_str);
+    let per_language = languages::PerLanguage::parse(&key, tag_text)?;
+    if per_language.is_some()
+        && let Some(other) = ["value", "arg_value", "type", "coalesce", "else"]
+            .iter()
+            .find(|k| node.get(k).is_some())
+    {
+        return Err(format!(
+            "attribute key '{key}' takes each language's tag as it is, without '{other}'"
         ));
     }
     // As Planetiler: `type: match_key` and `type: match_value` set the value;
@@ -724,6 +870,7 @@ fn parse_attribute(node: &Node) -> Result<AttributeDef, String> {
     .filter(|_| node.get("include_when").is_some());
     Ok(AttributeDef {
         key,
+        per_language,
         value,
         test: Cond::And(vec![include, exclude]),
         fallback: node.get("else").map_or(Val::Null, Node::to_val),
@@ -743,7 +890,7 @@ mod tests {
         assert_eq!(schema.name(), "Shortbread");
         assert_eq!(schema.layers().len(), 26);
         assert!(schema.reads_water_polygons());
-        assert_eq!(schema.examples.len(), 67);
+        assert_eq!(schema.examples.len(), 96);
         assert!(schema.warnings.is_empty(), "{:?}", schema.warnings);
     }
 

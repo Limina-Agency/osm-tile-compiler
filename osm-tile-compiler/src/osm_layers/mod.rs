@@ -12,7 +12,7 @@ mod area;
 mod census;
 mod filter;
 mod routes;
-mod slots;
+pub(crate) mod slots;
 
 pub use census::{
     OsmKeyCount, OsmTagCensusReport, OsmTagCensusRequest, OsmValueCount, run_osm_tag_census,

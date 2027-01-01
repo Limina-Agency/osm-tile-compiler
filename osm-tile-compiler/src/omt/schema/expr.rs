@@ -57,6 +57,12 @@ pub(crate) enum BinOp {
 pub(crate) trait Scope {
     /// A tag of the feature, or `None` when it has none of that key.
     fn tag(&self, key: &str) -> Option<&str>;
+    /// The tag's value, typed as the schema's `tag_mappings` say; null when
+    /// the feature has none.
+    fn tag_val(&self, key: &str) -> Val {
+        self.tag(key)
+            .map_or(Val::Null, |value| Val::Str(value.into()))
+    }
     /// The feature's tags, for expressions that need all of them.
     fn tags(&self) -> BTreeMap<String, Val>;
     /// A property of the feature, such as `id` or `source` (`feature.<name>`).
@@ -461,7 +467,7 @@ impl Parser {
                 self.expect(")")?;
                 Ok(expr)
             }
-            Token::Punct("[") => Ok(Expr::List(self.arguments("]")?)),
+            Token::Punct("[") => Ok(constant_list(self.arguments("]")?)),
             Token::Punct("{") => {
                 let mut entries = Vec::new();
                 if !self.eat("}") {
@@ -479,13 +485,38 @@ impl Parser {
                         }
                     }
                 }
-                Ok(Expr::Map(entries))
+                Ok(constant_map(entries))
             }
             _ => Err(ParseError {
                 message: "expected a value".into(),
                 offset,
             }),
         }
+    }
+}
+
+/// A list, made once when its items are literals: schemas test tags against
+/// long lists, for every element of the extract.
+fn constant_list(items: Vec<Expr>) -> Expr {
+    let values = items.iter().map(|item| match item {
+        Expr::Lit(value) => Some(value.clone()),
+        _ => None,
+    });
+    match values.collect::<Option<Vec<_>>>() {
+        Some(values) => Expr::Lit(Val::List(values)),
+        None => Expr::List(items),
+    }
+}
+
+/// A map, made once when it holds literals only.
+fn constant_map(entries: Vec<(Expr, Expr)>) -> Expr {
+    let values = entries.iter().map(|entry| match entry {
+        (Expr::Lit(Val::Str(key)), Expr::Lit(value)) => Some((key.clone(), value.clone())),
+        _ => None,
+    });
+    match values.collect::<Option<BTreeMap<_, _>>>() {
+        Some(values) => Expr::Lit(Val::Map(values)),
+        None => Expr::Map(entries),
     }
 }
 
@@ -589,6 +620,14 @@ fn evaluate(expr: &Expr, scope: &dyn Scope, locals: &mut Locals) -> Eval<Val> {
                 _ => Err(Fail),
             }
         }
+        // A constant list is read in place, not copied.
+        Expr::Binary(BinOp::In, a, b) if matches!(&**b, Expr::Lit(Val::List(_))) => {
+            let left = evaluate(a, scope, locals)?;
+            let Expr::Lit(Val::List(items)) = &**b else {
+                unreachable!()
+            };
+            Ok(Val::Bool(items.iter().any(|item| equal(item, &left))))
+        }
         Expr::Binary(op, a, b) => {
             let left = evaluate(a, scope, locals)?;
             let right = evaluate(b, scope, locals)?;
@@ -633,9 +672,7 @@ fn lazy(expr: &Expr) -> Option<Lazy> {
 /// `feature.tags.<key>`: the tag, or null. CEL would fail on a missing key,
 /// which Planetiler turns into null anyway.
 fn tag_value(scope: &dyn Scope, key: &str) -> Val {
-    scope
-        .tag(key)
-        .map_or(Val::Null, |value| Val::Str(value.into()))
+    scope.tag_val(key)
 }
 
 fn member(target: &Val, name: &str) -> Eval<Val> {
@@ -734,6 +771,15 @@ fn call(
             }
             None => {}
         }
+        // Looking up in a constant map copies the value found only.
+        if let (Expr::Lit(Val::Map(map)), "get") = (target, name) {
+            let args = evaluate_all(args, scope, locals)?;
+            return match args.as_slice() {
+                [Val::Str(key)] => Ok(map.get(key).cloned().unwrap_or(Val::Null)),
+                [Val::Str(key), other] => Ok(map.get(key).unwrap_or(other).clone()),
+                _ => Err(Fail),
+            };
+        }
         let receiver = evaluate(target, scope, locals)?;
         let args = evaluate_all(args, scope, locals)?;
         return method(receiver, name, &args);
@@ -774,18 +820,15 @@ fn tags_method(scope: &dyn Scope, name: &str, args: &[Val]) -> Eval<Val> {
     };
     match (name, args.len()) {
         ("get", 1) => Ok(tag_value(scope, key(0)?)),
-        ("get", 2) => Ok(scope
-            .tag(key(0)?)
-            .map_or_else(|| args[1].clone(), |v| Val::Str(v.into()))),
+        ("get", 2) => Ok(match scope.tag_val(key(0)?) {
+            Val::Null => args[1].clone(),
+            value => value,
+        }),
         ("has", 1) => Ok(Val::Bool(scope.tag(key(0)?).is_some())),
         ("has", _) => {
-            let Some(value) = scope.tag(key(0)?) else {
-                return Ok(Val::Bool(false));
-            };
+            let value = scope.tag_val(key(0)?);
             Ok(Val::Bool(
-                args[1..]
-                    .iter()
-                    .any(|wanted| matches!(wanted, Val::Str(w) if w == value)),
+                value != Val::Null && args[1..].iter().any(|wanted| equal(wanted, &value)),
             ))
         }
         ("size", 0) => Ok(Val::Int(scope.tags().len() as i64)),

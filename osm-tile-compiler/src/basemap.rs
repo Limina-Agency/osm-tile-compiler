@@ -93,7 +93,8 @@ pub struct BasemapRequest {
     /// The `name:<lang>` languages to write, as [`resolve_languages`] takes
     /// them [default: all of [`OMT_LANGUAGES`]]. `name`, `name_en`,
     /// `name_de`, `name_int`, `name:latin` and `name:nonlatin` are written
-    /// regardless.
+    /// regardless. With another `schema`, the languages of its `{lang}`
+    /// attributes [default: the schema's own list, or all the data has].
     ///
     /// [`resolve_languages`]: crate::resolve_languages
     /// [`OMT_LANGUAGES`]: crate::OMT_LANGUAGES
@@ -154,10 +155,11 @@ pub struct BasemapRequest {
     /// archive, and the building levels.
     pub resume: bool,
     /// The schema the tiles follow [default: OpenMapTiles]. With another
-    /// schema, `layers` names that schema's layers; `sar`, `languages`, the
-    /// building levels, the search index and the merge cache, which go by
-    /// OpenMapTiles' layers, are refused; and only the supplemental datasets
-    /// the schema reads are used. See `docs/schemas.md`.
+    /// schema, `layers` names that schema's layers, and `languages` chooses
+    /// among its `{lang}` attributes; `sar`, the building levels and the
+    /// search index, which go by OpenMapTiles' layers, are refused; and only
+    /// the supplemental datasets the schema reads are used. See
+    /// `docs/schemas.md`.
     pub schema: crate::TileSchema,
     /// Layers of other vector data to compile with the basemap, each from a
     /// GeoJSON, CSV, Shapefile, GeoPackage, FlatGeobuf or GeoParquet file
@@ -277,12 +279,14 @@ impl BasemapRequest {
     fn check(&self) -> Result<Option<Vec<String>>, CompileError> {
         let invalid = CompileError::InvalidRequest;
         let layers = match self.schema.configured() {
-            None => self.layers.names(self.sar).map_err(invalid)?,
+            None => {
+                if let Some(languages) = &self.languages {
+                    omt::resolve_languages(languages).map_err(invalid)?;
+                }
+                self.layers.names(self.sar).map_err(invalid)?
+            }
             Some(schema) => self.check_schema(&schema)?,
         };
-        if let Some(languages) = &self.languages {
-            omt::resolve_languages(languages).map_err(invalid)?;
-        }
         if self.threads == 0 {
             return Err(invalid("threads must be positive".into()));
         }
@@ -427,17 +431,14 @@ impl BasemapRequest {
         if self.sar {
             return refuse("the sar layer and its tags");
         }
-        if self.languages.is_some() {
-            return refuse("languages");
-        }
+        schema
+            .languages_for(self.languages.as_deref())
+            .map_err(CompileError::InvalidRequest)?;
         if self.building_levels {
             return refuse("building levels");
         }
         if self.search_index {
             return refuse("search indexes");
-        }
-        if self.merge_cache.write || self.merge_cache.reuse_from.is_some() {
-            return refuse("merge caches");
         }
         schema.check_files().map_err(CompileError::InvalidRequest)?;
         let all = schema.layers();

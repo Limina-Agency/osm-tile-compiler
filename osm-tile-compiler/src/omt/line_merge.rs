@@ -836,9 +836,12 @@ pub(super) fn merge_graph_with_pruning(
         graph.degree_two_merge();
         graph.remove_short_stubs(minimum.min(8.));
     }
-    graph.simplify(tolerance, &mut scratch);
-    graph.remove_duplicates(&mut scratch);
-    graph.degree_two_merge();
+    // Negative for a merge without simplification, as LoopLineMerger.
+    if tolerance >= 0. {
+        graph.simplify(tolerance, &mut scratch);
+        graph.remove_duplicates(&mut scratch);
+        graph.degree_two_merge();
+    }
     graph.stroke_merge(&mut scratch);
     graph.degree_two_merge();
     if minimum > 0. {

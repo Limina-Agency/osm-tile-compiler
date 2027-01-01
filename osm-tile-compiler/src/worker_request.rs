@@ -32,7 +32,8 @@ struct CompilerProcessRequest {
     #[serde(default)]
     exclude_layers: Option<Vec<String>>,
     /// `name:<lang>` languages to write, as `--languages` takes them
-    /// [default: all the schema lists].
+    /// [default: all the schema lists, or for a schema without a list all
+    /// the data has].
     #[serde(default)]
     languages: Option<Vec<String>>,
     /// Supplemental datasets to compile without, by id (`water_polygons`,

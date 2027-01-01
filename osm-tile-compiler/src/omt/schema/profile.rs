@@ -2,10 +2,10 @@
 //! feature of every layer, in the schema's order, and each feature that
 //! matches makes one output feature.
 use super::matcher::MatchKeys;
-use super::value::{Val, number};
+use super::value::{Val, convert, number};
 use super::{AttributeDef, FeatureDef, GeometryKind, Schema, SourceInput};
 use crate::omt::interior_point;
-use crate::omt::profile::{FeatureFilter, NoContribution, Profile};
+use crate::omt::profile::{FeatureFilter, NoContribution, Profile, RelationTest};
 use crate::omt::types::{Feature, Source, SourceKind};
 use geo::{Centroid, CoordsIter};
 use geo_types::{Coord, Geometry, LineString, Point};
@@ -15,6 +15,8 @@ use std::sync::Arc;
 /// Evaluates a configured schema.
 pub(crate) struct SchemaProfile {
     schema: Arc<Schema>,
+    /// The languages `{lang}` attributes are written in.
+    languages: super::languages::Languages,
     /// The highest zoom written, which features end at by default.
     max_zoom: u8,
     /// Whether OSM coordinates are taken as Planetiler's node store packs
@@ -27,9 +29,15 @@ impl SchemaProfile {
     pub fn new(schema: Arc<Schema>, max_zoom: u8) -> Self {
         Self {
             schema,
+            languages: Default::default(),
             max_zoom,
             packed: true,
         }
+    }
+
+    /// The same profile, writing names in these languages.
+    pub fn with_languages(self, languages: super::languages::Languages) -> Self {
+        Self { languages, ..self }
     }
 
     /// For a schema's examples, whose geometries are taken as written.
@@ -104,7 +112,12 @@ impl SchemaProfile {
         let layer = &self.schema.layers[def.layer].id;
         let mut feature = make_geometry(def.geometry, source, layer, self.max_zoom, self.packed)?;
         for attribute in &def.attributes {
-            set_attribute(&mut feature, attribute, source, scope);
+            match &attribute.per_language {
+                None => set_attribute(&mut feature, attribute, source, scope),
+                Some(names) => {
+                    self.set_languages(&mut feature, attribute, names, source, scope);
+                }
+            }
         }
         let int = |expr: &Option<super::matcher::ValueExpr>| match expr.as_ref()?.eval(scope) {
             Val::Int(i) => Some(i),
@@ -137,7 +150,50 @@ impl SchemaProfile {
         if let Some(tolerance) = double(&def.tolerance_at_max_zoom) {
             feature.tolerance_at_max_zoom = tolerance;
         }
+        if let Some(key) = &def.sort_key {
+            // Rounded: the sort goes by whole numbers.
+            let value = number(&key.eval(scope)).map_or(0, |v| v.round() as i64);
+            feature.sort_key = if def.sort_descending {
+                value.saturating_neg()
+            } else {
+                value
+            };
+        }
         (feature.min_zoom <= feature.max_zoom).then_some(feature)
+    }
+
+    /// Writes an attribute for each language the source has the tag in.
+    fn set_languages(
+        &self,
+        feature: &mut Feature,
+        def: &AttributeDef,
+        names: &super::languages::PerLanguage,
+        source: &Source,
+        scope: &FeatureScope,
+    ) {
+        let mut tested = false;
+        for (tag, value) in source.tags.with_prefix(&names.tag.0) {
+            let Some(language) = names.language(tag) else {
+                continue;
+            };
+            if value.is_empty() || !self.languages.keeps(language) {
+                continue;
+            }
+            if !tested {
+                if !def.test.eval(scope, &mut Vec::new()) {
+                    return;
+                }
+                tested = true;
+            }
+            insert_attribute(
+                feature,
+                names.key_in(language),
+                def,
+                Val::Str(value.into()),
+                source,
+                scope,
+            );
+        }
     }
 }
 
@@ -155,6 +211,18 @@ fn set_attribute(feature: &mut Feature, def: &AttributeDef, source: &Source, sco
     if value == Val::Null {
         value = def.fallback.clone();
     }
+    insert_attribute(feature, def.key.clone(), def, value, source, scope);
+}
+
+/// Sets `key` to `value` from the attribute's minimum zoom.
+fn insert_attribute(
+    feature: &mut Feature,
+    key: String,
+    def: &AttributeDef,
+    value: Val,
+    source: &Source,
+    scope: &FeatureScope,
+) {
     let Some(attribute) = value.to_attribute() else {
         return;
     };
@@ -177,15 +245,15 @@ fn set_attribute(feature: &mut Feature, def: &AttributeDef, source: &Source, sco
             }
         };
     }
-    feature.attrs.insert(def.key.clone().into(), attribute);
     match min_zoom {
         Some(zoom) if zoom > 0 => {
-            feature.attr_minzoom.insert(def.key.clone().into(), zoom);
+            feature.attr_minzoom.insert(key.clone().into(), zoom);
         }
         _ => {
-            feature.attr_minzoom.remove(&*def.key);
+            feature.attr_minzoom.remove(&*key);
         }
     }
+    feature.attrs.insert(key.into(), attribute);
 }
 
 /// The zoom from which a polygon covers `share` of a tile: Planetiler's
@@ -218,6 +286,13 @@ impl Profile for SchemaProfile {
     }
 
     fn apply(&mut self, _: NoContribution) {}
+
+    fn relations(&self) -> Option<Arc<RelationTest>> {
+        let test = self.schema.relations().cloned();
+        Some(Arc::new(move |tags| {
+            test.as_ref().is_some_and(|test| test.eval_tags(tags))
+        }))
+    }
 
     /// The file sources' features follow the OSM elements'. A compile has
     /// read the files before the OSM extract, so they fail it early; read
@@ -592,16 +667,37 @@ pub(crate) struct FeatureScope<'a> {
 
 impl super::expr::Scope for FeatureScope<'_> {
     fn tag(&self, key: &str) -> Option<&str> {
-        self.source.tags.get(key)
+        // Most schemas map no tags.
+        let mappings = &self.schema.tag_mappings;
+        match mappings.is_empty() {
+            true => self.source.tags.get(key),
+            false => {
+                let key = mappings.get(key).map_or(key, |mapping| &mapping.input);
+                self.source.tags.get(key)
+            }
+        }
+    }
+
+    fn tag_val(&self, key: &str) -> Val {
+        let Some(text) = self.tag(key) else {
+            return Val::Null;
+        };
+        let text = Val::Str(text.to_owned());
+        match self.schema.tag_mappings.get(key) {
+            None => text,
+            Some(mapping) => convert(&text, mapping.data_type).unwrap_or(Val::Null),
+        }
     }
 
     fn tags(&self) -> BTreeMap<String, Val> {
-        self.source
-            .tags
-            .iter()
-            .filter(|(k, _)| !k.starts_with('_'))
-            .map(|(k, v)| (k.to_owned(), Val::Str(v.to_owned())))
-            .collect()
+        let mut tags = tag_map(&self.source.tags, false);
+        for name in self.schema.tag_mappings.keys() {
+            match self.tag_val(name) {
+                Val::Null => tags.remove(name),
+                value => tags.insert(name.clone(), value),
+            };
+        }
+        tags
     }
 
     fn feature(&self, name: &str) -> Option<Val> {
@@ -623,6 +719,13 @@ impl super::expr::Scope for FeatureScope<'_> {
                 SourceKind::Relation => Val::Str("relation".into()),
                 SourceKind::Supplement => Val::Null,
             },
+            "relations" => Val::List(
+                source
+                    .relations
+                    .iter()
+                    .map(|tags| Val::Map(tag_map(tags, true)))
+                    .collect(),
+            ),
             "min_lat" | "max_lat" | "min_lon" | "max_lon" => {
                 use geo::BoundingRect;
                 let rect = source.geometry.bounding_rect()?;
@@ -689,16 +792,21 @@ impl super::expr::Scope for FeatureScope<'_> {
     fn variable(&self, name: &str) -> Option<Val> {
         match name {
             "match_key" => Some(self.match_key.map_or(Val::Null, |k| Val::Str(k.into()))),
-            "match_value" => Some(
-                self.match_key
-                    .and_then(|key| self.source.tags.get(key))
-                    .map_or(Val::Null, |v| Val::Str(v.to_owned())),
-            ),
+            "match_value" => Some(self.match_key.map_or(Val::Null, |key| self.tag_val(key))),
             "value" => self.value.cloned(),
             "args" => Some(Val::Map(self.schema.args.clone())),
             _ => None,
         }
     }
+}
+
+/// Tags as a map of strings; the reader's own (`_id` and `_role` of a
+/// relation) only with `own`.
+fn tag_map(tags: &crate::omt::types::Tags, own: bool) -> BTreeMap<String, Val> {
+    tags.iter()
+        .filter(|(k, _)| own || !k.starts_with('_'))
+        .map(|(k, v)| (k.to_owned(), Val::Str(v.to_owned())))
+        .collect()
 }
 
 /// The root scope, where only `args` is defined: argument defaults.

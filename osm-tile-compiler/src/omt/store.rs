@@ -556,7 +556,7 @@ impl MetadataSummary {
     }
 }
 
-fn order(a: &Record, b: &Record) -> Ordering {
+pub(super) fn order(a: &Record, b: &Record) -> Ordering {
     a.tile_id
         .cmp(&b.tile_id)
         .then_with(|| layer_order(&a.layer, &b.layer))
@@ -1707,7 +1707,10 @@ impl Store {
         }
         drop(merge_phase);
         drop(merge_stage);
-        let omt_rules = header.schema.is_none();
+        let rules = match header.schema {
+            None => LayerRules::OpenMapTiles,
+            Some(schema) => LayerRules::Schema(schema),
+        };
         let metadata = metadata(
             header.layers,
             header.schema,
@@ -1780,7 +1783,7 @@ impl Store {
                                 _ => options.gzip_level,
                             },
                             options.tile_format,
-                            omt_rules,
+                            rules,
                             top,
                             control,
                         )
@@ -2747,6 +2750,25 @@ impl TileBody {
     }
 }
 
+/// How a tile's layers are post-processed: OpenMapTiles' rules go by its layer
+/// names, which another schema's layers may share.
+#[derive(Clone, Copy)]
+enum LayerRules<'a> {
+    OpenMapTiles,
+    Schema(&'a super::schema::Schema),
+}
+
+impl<'a> LayerRules<'a> {
+    /// What of the rules is not in the build's fingerprint, for the merge
+    /// cache.
+    fn digest(self) -> Option<&'a str> {
+        match self {
+            Self::OpenMapTiles => None,
+            Self::Schema(schema) => Some(&schema.digest),
+        }
+    }
+}
+
 /// Merges a layer's records and adds them to `tile` as its next layer field,
 /// or nothing when no feature is left.
 #[allow(clippy::too_many_arguments)]
@@ -2756,19 +2778,26 @@ fn encode_layer_records(
     mut records: Vec<Record>,
     timings: &mut EncodeTimings,
     tile_format: TileFormat,
-    omt_rules: bool,
+    rules: LayerRules,
     top: u8,
     control: &Control,
 ) -> Result<(), String> {
     control.check()?;
     records.sort_by(order);
-    // OpenMapTiles' post-processing goes by its layer names, which another
-    // schema's layers may share.
-    if omt_rules {
-        records = timings.density.measure(|| point_density(records));
-        records = timings
-            .geometry
-            .measure(|| merge_geometries_controlled(records, top, control))?;
+    match rules {
+        LayerRules::OpenMapTiles => {
+            records = timings.density.measure(|| point_density(records));
+            records = timings
+                .geometry
+                .measure(|| merge_geometries_controlled(records, top, control))?;
+        }
+        LayerRules::Schema(schema) => {
+            if let Some(rules) = schema.post_process(name) {
+                records = timings
+                    .geometry
+                    .measure(|| super::schema_merge::merge_layer(records, rules, control))?;
+            }
+        }
     }
     let failed = |e: fast_mvt::MvtError| format!("Failed to encode layer {name}: {e}");
     match tile_format {
@@ -2832,7 +2861,7 @@ fn encode_job(
     scratch: &mut EncoderScratch,
     gzip_level: u32,
     tile_format: TileFormat,
-    omt_rules: bool,
+    rules: LayerRules,
     top: u8,
     control: &Control,
 ) -> Result<(Option<EncodedTile>, Option<TileEntry>), String> {
@@ -2857,7 +2886,9 @@ fn encode_job(
         timings.hash.measure(|| {
             layers
                 .iter()
-                .map(|(layer, records)| merge_cache::layer_key(id, top, layer.name(), records))
+                .map(|(layer, records)| {
+                    merge_cache::layer_key(id, top, rules.digest(), layer.name(), records)
+                })
                 .collect::<Result<Vec<_>, _>>()
         })?
     } else {
@@ -2949,7 +2980,7 @@ fn encode_job(
                     records,
                     timings,
                     tile_format,
-                    omt_rules,
+                    rules,
                     top,
                     control,
                 )?;
@@ -3437,31 +3468,37 @@ fn merge_line_paths(paths: &mut Vec<Vec<TilePoint>>, scale_exp: u8, plan: &LineP
         } else {
             simplify_and_filter_lines(paths, tolerance, minimum * 16.);
         }
-        let (min, max) = (-buffer * 16., 4096. + buffer * 16.);
-        let mut kept = Vec::with_capacity(paths.len());
-        for path in paths.drain(..) {
-            // A line wholly inside the buffer comes out of
-            // remove_detail_outside as itself.
-            if path.len() >= 2
-                && path.iter().all(|p| {
-                    let (x, y) = (f64::from(p.x), f64::from(p.y));
-                    x >= min && x <= max && y >= min && y <= max
-                })
-            {
-                kept.push(path);
-            } else {
-                kept.extend(remove_detail_outside(&path, min, max));
-            }
-        }
-        *paths = kept;
+        drop_detail_outside(paths, buffer);
     }
+}
+
+/// Cuts the parts of lines that stay more than `buffer` pixels outside the
+/// tile.
+pub(super) fn drop_detail_outside(paths: &mut Vec<Vec<TilePoint>>, buffer: f64) {
+    let (min, max) = (-buffer * 16., 4096. + buffer * 16.);
+    let mut kept = Vec::with_capacity(paths.len());
+    for path in paths.drain(..) {
+        // A line wholly inside the buffer comes out of remove_detail_outside
+        // as itself.
+        if path.len() >= 2
+            && path.iter().all(|p| {
+                let (x, y) = (f64::from(p.x), f64::from(p.y));
+                x >= min && x <= max && y >= min && y <= max
+            })
+        {
+            kept.push(path);
+        } else {
+            kept.extend(remove_detail_outside(&path, min, max));
+        }
+    }
+    *paths = kept;
 }
 
 /// The distinct keys of a layer's merge groups, numbered as they come up: all
 /// in one buffer, as most groups of a large layer are one housenumber or road
 /// each and a key of its own would cost each an allocation or two.
 #[derive(Default)]
-struct GroupKeys {
+pub(super) struct GroupKeys {
     bytes: Vec<u8>,
     /// Where each group's key ends in `bytes`.
     ends: Vec<usize>,
@@ -3479,7 +3516,7 @@ impl GroupKeys {
 
     /// The group of `key`, which is the number of groups before when it is
     /// new.
-    fn group(&mut self, key: &[u8]) -> usize {
+    pub(super) fn group(&mut self, key: &[u8]) -> usize {
         let mut hasher = rustc_hash::FxHasher::default();
         hasher.write(key);
         let hash = hasher.finish();
@@ -3514,7 +3551,7 @@ impl GroupKeys {
 /// `(geometry_type_id, attrs, unique)`, which the test
 /// `scratch_group_keys_match_original_serialization_after_reuse` checks
 /// against bincode itself.
-fn write_group_key(scratch: &mut Vec<u8>, record: &Record, unique: Option<u64>) {
+pub(super) fn write_group_key(scratch: &mut Vec<u8>, record: &Record, unique: Option<u64>) {
     fn length(out: &mut Vec<u8>, len: usize) {
         out.extend_from_slice(&(len as u64).to_le_bytes());
     }
@@ -3704,7 +3741,7 @@ fn fill_square(area: f64, ring: &[TilePoint]) -> Option<Vec<TilePoint>> {
 /// `FeatureMerge.mergeNearbyPolygons` over a group's members, in tile units:
 /// members within `distance` pixels of each other become one, and polygons and
 /// holes below the areas, in square pixels, are dropped.
-fn dissolve_members(
+pub(super) fn dissolve_members(
     mut members: Vec<Vec<TileRingGroup>>,
     distance: f64,
     min_area: f64,
@@ -3917,7 +3954,7 @@ fn line_merge_policy(layer: &str, zoom: u8, attrs: &AttrMap) -> Option<(f64, f64
     }
 }
 
-fn snap_line_paths(paths: &mut Vec<Vec<TilePoint>>, scale_exp: u8) {
+pub(super) fn snap_line_paths(paths: &mut Vec<Vec<TilePoint>>, scale_exp: u8) {
     for path in paths.iter_mut() {
         if scale_exp != 0 {
             // JTS PrecisionModel rounds half ties toward positive infinity:
@@ -6580,7 +6617,7 @@ mod tests {
                 scratch,
                 6,
                 TileFormat::Mvt,
-                true,
+                LayerRules::OpenMapTiles,
                 14,
                 &Control::detached(),
             )
