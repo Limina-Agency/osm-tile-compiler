@@ -55,6 +55,15 @@ def test_compile_writes_building_levels_beside_the_archive(tmp_path):
     assert Path(levels).is_file()
 
 
+def test_compile_in_shards_writes_the_same_archive(tmp_path):
+    whole = compile_monaco(tmp_path, "whole.pmtiles")
+    sharded = compile_monaco(tmp_path, "sharded.pmtiles", shards=3)
+    assert "shards" not in whole["result"]
+    assert sharded["result"]["shards"]["count"] == 3
+    archives = [Path(result["archive"]).read_bytes() for result in (whole, sharded)]
+    assert archives[0] == archives[1]
+
+
 def test_compile_writes_mlt_tiles_with_their_side_files(tmp_path):
     result = compile_monaco(
         tmp_path, tile_format="mlt", building_levels=True, search_index=True
@@ -68,6 +77,8 @@ def test_compile_writes_mlt_tiles_with_their_side_files(tmp_path):
 @pytest.mark.parametrize(
     "options, message",
     [
+        ({"shards": 1}, "auto or 2 to 64"),
+        ({"shards": "many"}, "auto or 2 to 64"),
         ({"layers": ["roads"]}, "roads"),
         ({"layers": ["water"], "exclude_layers": ["poi"]}, "not both"),
         ({"min_zoom": 9, "max_zoom": 3}, "zooms must satisfy"),

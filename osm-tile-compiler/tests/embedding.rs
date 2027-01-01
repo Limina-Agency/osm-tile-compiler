@@ -9,7 +9,7 @@ mod mvt;
 
 use common::{monaco_pbf, synthetic_sources};
 use osm_tile_compiler::{
-    BasemapRequest, CompileError, CompileProgress, CompileStage, SourcesPolicy,
+    BasemapRequest, CompileError, CompileProgress, CompileStage, Shards, SourcesPolicy,
     SupplementalDataset, archive::ArchiveReader, building_levels_path, compile_basemap,
     search_index_path,
 };
@@ -96,8 +96,10 @@ fn compiles_monaco_reporting_every_stage() {
     let mut request = request(temp.path(), &sources, 2);
     // Every dataset is present, so nothing is downloaded, but the stage runs.
     request.sources_policy = SourcesPolicy::FetchMissing;
-    // A second extract, the same one, so that the merge runs too.
+    // A second extract, the same one, so that the merge runs too, and the
+    // split after it.
     request.extra_inputs = vec![monaco_pbf()];
+    request.shards = Some(Shards::Count(2));
     request.search_index = true;
     let reports = RefCell::new(Vec::<CompileProgress>::new());
     let output = compile_basemap(
@@ -167,6 +169,7 @@ fn cancelling_at_each_stage_stops_at_once_and_leaves_nothing() {
         let mut request = request(&dir, &sources, 2);
         request.sources_policy = SourcesPolicy::FetchMissing;
         request.extra_inputs = vec![monaco_pbf()];
+        request.shards = Some(Shards::Count(2));
         request.search_index = true;
         let asked = Cell::new(None::<Instant>);
         let seen = RefCell::new(Vec::new());

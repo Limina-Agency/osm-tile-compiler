@@ -48,7 +48,9 @@ use crate::{ArchiveCenter, CompileArea, CompileBounds, archive::ArchiveOptions};
 pub use merge_cache::{MergeCacheOptions, MergeCacheStats, merge_cache_path};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 pub use labels::LANGUAGES;
 pub use sar::{LAYER as SAR_LAYER, SCHEMA_VERSION as SAR_SCHEMA_VERSION};
@@ -129,6 +131,8 @@ pub(crate) struct OpenMapTilesRequest {
     /// The memory plan's budget, to resize the sort's share once the extract
     /// is indexed; `None` keeps `sort_memory` throughout.
     pub memory_budget: Option<crate::resources::Budget>,
+    /// The shards the extract was split into, read instead of `input_pbf`.
+    pub shards: Option<crate::shards::ShardSet>,
     /// The archive format to write.
     pub format: crate::OutputFormat,
     /// The merge cache to write and reuse.
@@ -327,6 +331,10 @@ pub struct CompileResult {
     /// (`BasemapRequest::features`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features: Option<crate::features::FeatureExportReport>,
+    /// The shards the extract was read in, when it was split
+    /// (`BasemapRequest::shards`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shards: Option<crate::ShardsReport>,
 }
 
 /// The OpenMapTiles profile's state. Supplements fill it serially;
@@ -705,6 +713,7 @@ pub(crate) fn compile(
         osm_data,
         data_layers,
         features,
+        shards,
         ..
     } = rendered;
     let finish_start = Instant::now();
@@ -806,7 +815,8 @@ pub(crate) fn compile(
         supplement_seconds,
         osm_seconds,
         sort_encode_write_seconds: finish_start.elapsed().as_secs_f64(),
-        total_seconds: start.elapsed().as_secs_f64(),
+        total_seconds: start.elapsed().as_secs_f64()
+            + (request.shards.as_ref()).map_or(0.0, |shards| shards.report().split_seconds),
         warnings,
         tile_stats,
         omitted_sources: omitted_sources.into_iter().map(String::from).collect(),
@@ -814,6 +824,7 @@ pub(crate) fn compile(
         osm_data,
         data_layers,
         features,
+        shards,
     })
 }
 
@@ -901,12 +912,13 @@ fn render<P: profile::Profile>(
         pipeline::sort_budget(
             request.threads,
             request.sort_memory,
-            shard_input_bytes().or_else(|| {
-                input_bytes(
+            match &request.shards {
+                Some(shards) => Some(shards.bytes()),
+                None => input_bytes(
                     &request.input_pbf,
                     Some(&input_area::InputArea::new(bounds, request.max_zoom)),
-                )
-            }),
+                ),
+            },
         ),
         region,
         (request.min_zoom, request.max_zoom),
@@ -984,62 +996,22 @@ fn render<P: profile::Profile>(
     // Workers assemble and evaluate OSM sources against the now read-only
     // profile, then everything they accumulated is replayed in source order.
     let profile = Arc::new(profile);
-    // Experiment (spatial sharding): OTC_SHARDS="path|west,south,east,north;…"
-    // reads each shard extract in turn into the same sort; each renders only
-    // the objects anchored in its box. The contributions of every shard are
-    // replayed together below, so the profile finishes once, globally.
-    // A shard is `path|w,s,e,n`, or `path|poly:file.poly` for an extract
-    // that owns its polygon less the polygons of the shards before it.
-    let shards = std::env::var("OTC_SHARDS")
-        .ok()
-        .map(
-            |spec| -> Result<Vec<(PathBuf, ingest::Ownership)>, String> {
-                let mut earlier: Vec<Arc<ingest::AreaPoly>> = Vec::new();
-                let rendered = Arc::default();
-                let deferred = Arc::default();
-                spec.split(';')
-                    .filter(|s| !s.is_empty())
-                    .map(|shard| {
-                        let (path, area) = shard.split_once('|').ok_or("path|w,s,e,n")?;
-                        let own = if let Some(poly) = area.strip_prefix("poly:") {
-                            let polygon = Arc::new(ingest::AreaPoly::read_poly(poly.as_ref())?);
-                            let own = ingest::Ownership {
-                                west: 0.0,
-                                south: 0.0,
-                                east: 0.0,
-                                north: 0.0,
-                                polygon: Some(polygon.clone()),
-                                earlier: earlier.clone(),
-                                rendered: Arc::clone(&rendered),
-                                deferred: Arc::clone(&deferred),
-                            };
-                            earlier.push(polygon);
-                            own
-                        } else {
-                            let v = area
-                                .split(',')
-                                .map(|x| x.parse::<f64>().map_err(|e| e.to_string()))
-                                .collect::<Result<Vec<_>, _>>()?;
-                            ingest::Ownership {
-                                west: v[0],
-                                south: v[1],
-                                east: v[2],
-                                north: v[3],
-                                polygon: None,
-                                earlier: Vec::new(),
-                                rendered: Arc::default(),
-                                deferred: Arc::default(),
-                            }
-                        };
-                        Ok((PathBuf::from(path), own))
-                    })
-                    .collect()
-            },
-        )
-        .transpose()?;
-    let split = crate::split_extract::SplitExtract::open(&request.input_pbf)?;
-    let osm_header = match shards {
-        None if let Some(split) = &split => read_split(
+    let split = match &request.shards {
+        Some(_) => None,
+        None => crate::split_extract::SplitExtract::open(&request.input_pbf)?,
+    };
+    let osm_header = if let Some(shards) = &request.shards {
+        read_shards(
+            request,
+            shards,
+            &mut pipeline,
+            &profile,
+            control,
+            &mut progress,
+            warnings,
+        )?
+    } else if let Some(split) = &split {
+        read_split(
             request,
             split,
             &input_area::InputArea::new(bounds, request.max_zoom),
@@ -1048,8 +1020,9 @@ fn render<P: profile::Profile>(
             control,
             &mut progress,
             warnings,
-        )?,
-        None => ingest::read_osm(
+        )?
+    } else {
+        let read = ingest::read_osm(
             &request.input_pbf,
             &request.temp_dir,
             request.threads,
@@ -1063,159 +1036,9 @@ fn render<P: profile::Profile>(
             None,
             None,
             &mut progress,
-            warnings,
-        )?,
-        Some(shards) => {
-            // OTC_GLOBAL_RELATIONS: the input's relations alone, such as
-            // `osmium cat -t relation`, for the membership order.
-            let global = std::env::var("OTC_GLOBAL_RELATIONS")
-                .ok()
-                .map(|path| ingest::global_membership_keys(path.as_ref(), &request.temp_dir))
-                .transpose()?
-                .map(|keys| ingest::GlobalOrder::Keys(Arc::new(keys)));
-            let size = |path: &PathBuf| std::fs::metadata(path).map_or(0, |m| m.len());
-            let total: u64 = shards.iter().map(|(path, _)| size(path)).sum();
-            // OTC_SHARDS_DELETE=1: each shard is deleted once it has been
-            // read, so that the shards' disk goes to the sort runs and the
-            // archive instead (Europe: 35 GiB of shards). The input named on
-            // the command line stays, even when it is a shard: the archive's
-            // header is read from it, and a resumable compile's fingerprint
-            // names it. A read stage cut short can't be run again, since the
-            // shards before are gone; a checkpoint after it still resumes.
-            let delete = std::env::var_os("OTC_SHARDS_DELETE").is_some_and(|v| v == "1");
-            let input = std::fs::canonicalize(&request.input_pbf).ok();
-            // The next shard's pass 1 runs while this shard's workers finish
-            // its ways and render its relations (OTC_SHARDS_PIPELINE=0 turns
-            // that off), and a thread reads the next shard into the page
-            // cache while this one renders (OTC_SHARDS_PREFETCH=0). Neither
-            // changes what is rendered: pass 1 reads only its own shard, and
-            // the ordinals come from OSM IDs.
-            let enabled = |name: &str| std::env::var_os(name).is_none_or(|v| v != "0");
-            let pipelined = enabled("OTC_SHARDS_PIPELINE");
-            let prefetch = enabled("OTC_SHARDS_PREFETCH");
-            // Two node stores can exist at once, so each shard's goes in one
-            // of two directories, in turn.
-            let shard_temp = |number: usize| {
-                if pipelined {
-                    request.temp_dir.join(format!("shard-index-{}", number % 2))
-                } else {
-                    request.temp_dir.clone()
-                }
-            };
-            // Stops a pass 1 ahead that is no longer wanted, after an error.
-            let abandon = std::sync::atomic::AtomicBool::new(false);
-            let abandoned = || abandon.load(std::sync::atomic::Ordering::Relaxed);
-            let index = |number: usize, report: bool| -> Result<(ingest::Indexed, f64), String> {
-                let start = Instant::now();
-                let temp = shard_temp(number);
-                std::fs::create_dir_all(&temp)
-                    .map_err(|error| format!("could not create {}: {error}", temp.display()))?;
-                let indexed = ingest::index_osm(
-                    &shards[number].0,
-                    &temp,
-                    request.threads,
-                    control,
-                    None,
-                    report,
-                    &abandoned,
-                )?;
-                Ok((indexed, start.elapsed().as_secs_f64()))
-            };
-            let read = std::thread::scope(|scope| -> Result<(), String> {
-                let mut ahead: Option<std::thread::ScopedJoinHandle<'_, _>> = None;
-                let result = (|| -> Result<(), String> {
-                    for (number, (path, own)) in shards.iter().enumerate() {
-                        let shard_start = Instant::now();
-                        // Each shard's pass 2 adds only its share of the input's.
-                        let budget = request
-                            .memory_budget
-                            .map(|budget| budget.for_shard(size(path), total));
-                        // Resets the peak resident size, so each shard reports its own.
-                        let _ = std::fs::write("/proc/self/clear_refs", "5");
-                        let (indexed, index_seconds) = match ahead.take() {
-                            Some(handle) => handle
-                                .join()
-                                .map_err(|_| "the next shard's pass 1 panicked".to_string())??,
-                            None => index(number, true)?,
-                        };
-                        let index_wait = shard_start.elapsed().as_secs_f64();
-                        let next = shards.get(number + 1).map(|(next, _)| next);
-                        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                        let prefetcher = next.filter(|_| prefetch).map(|next| {
-                            let stop = Arc::clone(&stop);
-                            scope.spawn(move || prefetch_file(next, &stop))
-                        });
-                        ingest::render_osm(
-                            path,
-                            indexed,
-                            request.threads,
-                            &mut pipeline,
-                            &profile,
-                            control,
-                            None,
-                            budget.as_ref(),
-                            Some(ingest::Share::Shard(own.clone())),
-                            global.clone(),
-                            &mut progress,
-                            &mut || {
-                                if pipelined && next.is_some() {
-                                    ahead = Some(scope.spawn(move || index(number + 1, false)));
-                                }
-                            },
-                            warnings,
-                        )?;
-                        pipeline.sync()?;
-                        // The next shard's pass 1 is reading it by now.
-                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                        let prefetched = prefetcher.and_then(|handle| handle.join().ok());
-                        if delete
-                            && std::fs::canonicalize(path).ok() != input
-                            && let Err(error) = std::fs::remove_file(path)
-                        {
-                            warnings.push(format!(
-                                "could not delete shard {}: {error}",
-                                path.display()
-                            ));
-                        }
-                        eprintln!(
-                            "{}",
-                            serde_json::json!({"shard": number, "path": path,
-                                "seconds": shard_start.elapsed().as_secs_f64(),
-                                "index_seconds": index_seconds,
-                                "index_wait_seconds": index_wait,
-                                "prefetched_bytes": prefetched,
-                                "rss_hwm_kib": shard_hwm_kib()})
-                        );
-                    }
-                    Ok(())
-                })();
-                if result.is_err() {
-                    abandon.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                result
-            });
-            if pipelined {
-                for number in 0..2 {
-                    let _ = std::fs::remove_dir(shard_temp(number));
-                }
-            }
-            read?;
-            if let Some((_, own)) = shards.first()
-                && own.polygon.is_some()
-            {
-                let rendered = own.rendered.lock().expect("rendered");
-                let deferred = own.deferred.lock().expect("deferred");
-                let nowhere = deferred.iter().filter(|id| !rendered.contains(id)).count();
-                eprintln!(
-                    "{}",
-                    serde_json::json!({"area_relations_rendered": rendered.len(),
-                        "held_incomplete": deferred.len(), "complete_nowhere": nowhere})
-                );
-            }
-            osm_pbf_ingest::blob_index::PbfBlobIndex::scan(&request.input_pbf)
-                .ok()
-                .map(|index| index.header().clone())
-        }
+        )?;
+        warnings.extend(read.incomplete.warning());
+        read.header
     };
     let mut profile = Arc::into_inner(profile).ok_or("Render workers still hold the profile")?;
     for (_, contribution) in pipeline.take_contributions() {
@@ -1256,6 +1079,7 @@ fn render<P: profile::Profile>(
             .unwrap_or_default(),
         data_layers,
         features,
+        shards: request.shards.as_ref().map(|shards| shards.report()),
     })
 }
 
@@ -1287,12 +1111,12 @@ fn read_split<P: profile::Profile>(
     progress: &mut dyn FnMut(&str),
     warnings: &mut Vec<String>,
 ) -> Result<Option<osm_pbf_ingest::blob_index::PbfFileHeader>, String> {
-    let order = ingest::GlobalOrder::Hits(Arc::new(split.route_order()?));
+    let order = Arc::new(split.route_order()?);
     let (mut files, boxes): (Vec<_>, Vec<_>) = split.parts(area).into_iter().unzip();
     files.push(split.wide());
     let boxes = Arc::new(boxes);
     let relations = Arc::default();
-    let incomplete = Arc::new(std::sync::Mutex::new(ingest::Incomplete::default()));
+    let mut incomplete = ingest::Incomplete::default();
     let size = |path: &PathBuf| std::fs::metadata(path).map_or(0, |m| m.len());
     let total = files.iter().map(size).sum::<u64>();
     let mut header = None;
@@ -1309,7 +1133,6 @@ fn read_split<P: profile::Profile>(
             boxes: Arc::clone(&boxes),
             number,
             relations: Arc::clone(&relations),
-            incomplete: Arc::clone(&incomplete),
         };
         let budget = request
             .memory_budget
@@ -1326,7 +1149,6 @@ fn read_split<P: profile::Profile>(
             Some(ingest::Share::Part(own)),
             Some(order.clone()),
             progress,
-            warnings,
         )
         .map_err(|error| {
             if control.is_cancelled() {
@@ -1336,53 +1158,144 @@ fn read_split<P: profile::Profile>(
             }
         })?;
         pipeline.sync()?;
-        header = header.or(found);
+        header = header.or(found.header);
+        incomplete += found.incomplete;
     }
-    let incomplete = *incomplete.lock().unwrap_or_else(|e| e.into_inner());
     warnings.extend(incomplete.warning());
     Ok(header)
 }
 
-/// Experiment (spatial sharding): the shards' bytes together, which the sort
-/// spills in proportion to; the input named on the command line is then only
-/// one shard (or an extract the shards came from).
-fn shard_input_bytes() -> Option<u64> {
-    let spec = std::env::var("OTC_SHARDS").ok()?;
-    let total = spec
-        .split(';')
-        .filter_map(|shard| shard.split_once('|'))
-        .filter_map(|(path, _)| std::fs::metadata(path).ok())
-        .map(|metadata| metadata.len())
-        .sum::<u64>();
-    (total > 0).then_some(total)
+/// Reads the shards one after the other into the one sort, each rendering the
+/// objects anchored in its box with the ordinals their OSM IDs give, so that
+/// the tiles are those of one read of the whole extract. What the shards add
+/// to the profile is replayed together at the end, as for one read.
+///
+/// The next shard's pass 1 runs while the workers finish a shard's ways and
+/// render its relations, and a thread reads it into the page cache meanwhile.
+/// Neither changes what is rendered: pass 1 needs only its own shard.
+fn read_shards<P: profile::Profile>(
+    request: &OpenMapTilesRequest,
+    shards: &crate::shards::ShardSet,
+    pipeline: &mut pipeline::Pipeline<P>,
+    profile: &Arc<P>,
+    control: &Control,
+    progress: &mut dyn FnMut(&str),
+    warnings: &mut Vec<String>,
+) -> Result<Option<osm_pbf_ingest::blob_index::PbfFileHeader>, String> {
+    let order = shards.route_order()?;
+    let files = shards.files();
+    let total = shards.bytes().max(1);
+    // Two node stores can exist at once, so each shard's goes in one of two
+    // directories, in turn.
+    let index_dir = |number: usize| request.temp_dir.join(format!("shard-index-{}", number % 2));
+    // Stops a pass 1 ahead that is no longer wanted, after an error.
+    let abandon = AtomicBool::new(false);
+    let index = |number: usize, report: bool| -> Result<ingest::Indexed, String> {
+        let temp = index_dir(number);
+        std::fs::create_dir_all(&temp)
+            .map_err(|e| format!("Failed to create {}: {e}", temp.display()))?;
+        ingest::index_osm(
+            &files[number].0,
+            &temp,
+            request.threads,
+            control,
+            None,
+            report,
+            &|| abandon.load(Ordering::Relaxed),
+        )
+    };
+    let mut header = None;
+    let unanchored = Arc::default();
+    let mut incomplete = ingest::Incomplete::default();
+    let read = std::thread::scope(|scope| {
+        let mut ahead: Option<std::thread::ScopedJoinHandle<'_, _>> = None;
+        let mut before = 0;
+        let mut read_shard = |number: usize| -> Result<(), String> {
+            let (path, bytes, area) = &files[number];
+            let indexed = match ahead.take() {
+                Some(handle) => handle
+                    .join()
+                    .map_err(|_| "indexing a shard panicked".to_string())??,
+                None => index(number, true)?,
+            };
+            let done = |bytes: u64| bytes as f64 / total as f64;
+            control.set_span(done(before), done(before + bytes));
+            before += bytes;
+            let next = files.get(number + 1).map(|(next, ..)| next);
+            let stop = Arc::new(AtomicBool::new(false));
+            let prefetcher = next.map(|next| {
+                let stop = Arc::clone(&stop);
+                scope.spawn(move || prefetch_file(next, &stop))
+            });
+            let found = ingest::render_osm(
+                path,
+                indexed,
+                request.threads,
+                pipeline,
+                profile,
+                control,
+                None,
+                request
+                    .memory_budget
+                    .map(|budget| budget.for_shard(*bytes, total))
+                    .as_ref(),
+                Some(ingest::Share::Shard(ingest::ShardOwnership {
+                    area: *area,
+                    unanchored: Arc::clone(&unanchored),
+                })),
+                Some(Arc::clone(&order)),
+                &format!("Reading shard {} of {}", number + 1, files.len()),
+                progress,
+                &mut || {
+                    if next.is_some() {
+                        let index = &index;
+                        ahead = Some(scope.spawn(move || index(number + 1, false)));
+                    }
+                },
+            );
+            // The next shard's pass 1 is reading it by now.
+            stop.store(true, Ordering::Relaxed);
+            let found = found?;
+            pipeline.sync()?;
+            header = header.take().or(found.header);
+            incomplete += found.incomplete;
+            if let Some(prefetcher) = prefetcher {
+                let _ = prefetcher.join();
+            }
+            // Its disk goes to the sort's runs, which grow as the shards go.
+            if !shards.keep {
+                std::fs::remove_file(path)
+                    .map_err(|e| format!("Failed to remove {}: {e}", path.display()))?;
+            }
+            Ok(())
+        };
+        let result = (0..files.len()).try_for_each(&mut read_shard);
+        if result.is_err() {
+            abandon.store(true, Ordering::Relaxed);
+        }
+        result
+    });
+    control.set_span(0.0, 1.0);
+    for number in 0..2 {
+        let _ = std::fs::remove_dir(index_dir(number));
+    }
+    read?;
+    if !shards.keep {
+        shards.remove();
+    }
+    warnings.extend(incomplete.warning());
+    Ok(header)
 }
 
-/// Experiment (spatial sharding): reads `path` into the page cache in 8 MiB
-/// blocks until it ends or `stop` is set, so that the next shard's passes
-/// find it there; returns the bytes read.
-fn prefetch_file(path: &std::path::Path, stop: &std::sync::atomic::AtomicBool) -> u64 {
+/// Reads `path` into the page cache in 8 MiB blocks until it ends or `stop`
+/// is set.
+fn prefetch_file(path: &std::path::Path, stop: &AtomicBool) {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(path) else {
-        return 0;
+        return;
     };
     let mut buffer = vec![0; 8 << 20];
-    let mut read = 0;
-    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-        match file.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(bytes) => read += bytes as u64,
-        }
-    }
-    read
-}
-
-/// Experiment: the peak resident set size since the last reset, in KiB.
-fn shard_hwm_kib() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))
-        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+    while !stop.load(Ordering::Relaxed) && file.read(&mut buffer).is_ok_and(|bytes| bytes > 0) {}
 }
 
 /// How many features of a data layer travel to the renderers together.

@@ -6,6 +6,7 @@ use crate::control::{self, CompileError, CompileProgress, CompileStage, Control,
 use crate::omt::{self, CompileResult, OpenMapTilesRequest};
 use crate::request::{Area, LayerSelection, ReadScope, ZoomRange};
 use crate::resume::{Checkpoints, ResumePoint};
+use crate::shards::ShardSet;
 use crate::sources::{self, CachedInput, FetchEvent, FetchMode, SupplementalDataset};
 use crate::split_extract::SplitExtract;
 use crate::{ArchiveCenter, CompileBounds, OutputFormat, archive::ArchiveOptions};
@@ -148,11 +149,25 @@ pub struct BasemapRequest {
     /// succeeds; [`discard_checkpoint`] removes one no longer wanted.
     ///
     /// The checkpoints are the merged extracts (with `extra_inputs`), the
-    /// sorted tile features once every source is read (the end of
+    /// shards (with [`shards`](Self::shards)), the sorted tile features once every source is read (the end of
     /// [`CompileStage::ReadOsm`], so resuming then starts at
     /// [`CompileStage::WriteTiles`]), each pass of the sort's merge, the
     /// archive, and the building levels.
     pub resume: bool,
+    /// Shard mode, for an extract too large to read whole in the memory at
+    /// hand, such as a country's or a continent's [default: off]. The extract
+    /// is split by place into shards in the scratch directory (the
+    /// `SplitExtract` stage), which are then read one after the other, so that
+    /// the read stage needs the memory of one of them. The archive is the
+    /// same, byte for byte, as without it.
+    ///
+    /// The extract must be sorted by type then id, as Geofabrik's are. The
+    /// shards take about as much scratch space as the extract; each is removed
+    /// once it is read, unless the compile is [`resume`](Self::resume)able,
+    /// which keeps them until all are. Not with a split extract or
+    /// [`ReadScope::NearArea`], which read only what an area needs.
+    /// [`ResourcePlan`](crate::ResourcePlan) says what it would take.
+    pub shards: Option<crate::Shards>,
     /// The schema the tiles follow [default: OpenMapTiles]. With another
     /// schema, `layers` names that schema's layers; `sar`, `languages`, the
     /// building levels, the search index and the merge cache, which go by
@@ -234,6 +249,7 @@ impl BasemapRequest {
             memory: None,
             merge_cache: crate::MergeCacheOptions::default(),
             resume: false,
+            shards: None,
             schema: crate::TileSchema::OpenMapTiles,
             data_layers: Vec::new(),
             features: None,
@@ -366,6 +382,16 @@ impl BasemapRequest {
             return Err(invalid(
                 "reading only near the area needs bounds or a polygon".into(),
             ));
+        }
+        if let Some(shards) = self.shards {
+            shards.check().map_err(invalid)?;
+            if self.area.read == ReadScope::NearArea || self.input_pbf.is_dir() {
+                return Err(invalid(
+                    "shards are for reading an extract whole, and this compile reads only what \
+                     its area needs: leave the shards out"
+                        .into(),
+                ));
+            }
         }
         let split = |input: &&Path| input.is_dir();
         if let Some(split) = self.inputs().into_iter().find(split) {
@@ -653,6 +679,7 @@ fn compile(
         area_only: request.area.read == ReadScope::NearArea || request.input_pbf.is_dir(),
         sort_memory: request.sort_memory,
         memory_budget: None,
+        shards: None,
         format: request.output_format(),
         merge_cache: request.merge_cache.clone(),
         schema: request.schema.configured(),
@@ -719,17 +746,25 @@ fn compile(
         }
     }
     compile_request.temp_dir = scratch.path.clone();
+    let mut shard_count = None;
     if matches!(resumed, None | Some(ResumePoint::ReadSources)) {
+        compile_request.shards = checkpoints.as_ref().and_then(Checkpoints::shards);
         let plan = crate::ResourcePlan::for_request(request, Some(request.threads));
-        if let Some(error) = plan.disk_error() {
-            return Err(error);
+        // Shards already there have taken most of the space they need.
+        if compile_request.shards.is_none() {
+            if let Some(error) = plan.disk_error() {
+                return Err(error);
+            }
+            shard_count = plan.shard_count();
         }
         if compile_request.sort_memory.is_none() {
             compile_request.sort_memory = plan.sort;
         }
         compile_request.memory_budget = plan.budget(request.input_bytes());
     }
-    if !request.extra_inputs.is_empty() && matches!(resumed, None | Some(ResumePoint::ReadSources))
+    if !request.extra_inputs.is_empty()
+        && matches!(resumed, None | Some(ResumePoint::ReadSources))
+        && compile_request.shards.is_none()
     {
         compile_request.input_pbf = match checkpoints.as_ref().and_then(Checkpoints::merged_extract)
         {
@@ -761,6 +796,21 @@ fn compile(
                 Ok(()) => e,
             })?;
         control.check()?;
+    }
+    if let Some(count) = shard_count {
+        let shards = ShardSet::split(&compile_request.input_pbf, count, &scratch.path, control)?;
+        match &checkpoints {
+            Some(checkpoints) => checkpoints.commit_shards(&shards)?,
+            None if !request.extra_inputs.is_empty() => {
+                // The merged extract, in the scratch directory.
+                let _ = std::fs::remove_file(&compile_request.input_pbf);
+            }
+            None => {}
+        }
+        compile_request.shards = Some(shards);
+    }
+    if let Some(shards) = &mut compile_request.shards {
+        shards.keep = request.resume;
     }
     // The archive is moved into place only when complete; it and the
     // levels are removed again if a later step fails or is cancelled,

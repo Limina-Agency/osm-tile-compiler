@@ -852,6 +852,7 @@ mod tests {
                     osm_data: Default::default(),
                     data_layers: vec![],
                     features: None,
+                    shards: None,
                 })
                 .unwrap();
             store.interrupt_merge_pass(groups_done);

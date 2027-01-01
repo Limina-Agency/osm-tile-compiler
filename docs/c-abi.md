@@ -142,6 +142,7 @@ fault of the library. `stage` is set for `failed`. Messages are fit to show.
   "buildingLevels": false,
   "sar": false,
   "resume": false,
+  "shards": "auto",
   "features": "/…/monaco-features",
   "schema": "openmaptiles",
   "dataLayers": [
@@ -168,7 +169,13 @@ PMTiles. `sar` also writes the search-and-rescue layer
 naming `sar` writes it too. `resume` makes the compile resumable
 (`BasemapRequest::resume`): when the app is killed or the job cancelled, its
 checkpoints stay in `tempDir`, and starting the same request again continues
-from the last stage completed, with the same archive. `schema` is
+from the last stage completed, with the same archive. `shards`, `"auto"` or 2
+to 64, splits a large extract into that many pieces in `tempDir` and reads
+them one after the other, so that memory follows a piece's size; the archive
+is the same. `"auto"` splits only an extract that memory can't hold whole.
+Without `shards` the extract is read whole, and `near_area` refuses them. A
+compile that split its extract says so in `result.shards` (`count`,
+`split_seconds`). `schema` is
 `openmaptiles` (the default), `shortbread`, the path of a YAML schema, or
 `{"yaml": "..."}` holding the schema's text ([schemas.md](schemas.md)); with
 another schema, `layers` names its layers, and `sar`, `languages` and

@@ -28,6 +28,7 @@ pub(crate) struct Command {
     pub options: &'static [(&'static str, Value)],
 }
 
+const SHARDS: &[&str] = &["auto"];
 const FORMATS: &[&str] = &["pmtiles", "mbtiles"];
 const TILE_FORMATS: &[&str] = &["mvt", "mlt"];
 const TILE_COMPRESSIONS: &[&str] = &["gzip", "none"];
@@ -96,6 +97,7 @@ pub(crate) const COMMANDS: &[Command] = &[
             ("--merge-cache", Flag),
             ("--reuse-from", File),
             ("--resume", Flag),
+            ("--shards", Words(SHARDS)),
             ("--data", Text),
             ("--data-layers", File),
         ],

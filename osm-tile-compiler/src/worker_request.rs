@@ -51,6 +51,10 @@ struct CompilerProcessRequest {
     /// from them on the next request for the same output [default: no].
     #[serde(default)]
     resume: bool,
+    /// The pieces to read the extract in, `"auto"` or 2 to 64, as `--shards`
+    /// takes them [default: the extract is read whole].
+    #[serde(default)]
+    shards: Option<osm_tile_compiler::Shards>,
     /// The tiles' encoding, `mvt` or `mlt` [default: mvt].
     #[serde(default)]
     tile_format: osm_tile_compiler::TileFormat,
@@ -129,6 +133,7 @@ pub fn parse(bytes: &[u8], path: &Path) -> Result<(BasemapRequest, PathBuf), Str
     compile.building_levels = request.building_levels;
     compile.sar = request.sar;
     compile.resume = request.resume;
+    compile.shards = request.shards;
     compile.archive.tile_format = request.tile_format;
     if let Some(name) = request.schema {
         compile.schema = osm_tile_compiler::TileSchema::from_name_or_path(&name)?;

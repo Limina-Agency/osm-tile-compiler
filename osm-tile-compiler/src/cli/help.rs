@@ -275,6 +275,14 @@ Compile options:
                         continue from the last stage done; the archive is the
                         same as an uninterrupted compile's. Not with --changes
                         or --replication
+  --shards <N|auto>     For countries and continents: split the extract into N
+                        pieces by place (2 to 64) in the scratch space and
+                        read one after the other, so that memory follows a
+                        piece's size, not the extract's. The archive is the
+                        same. auto splits only an extract that memory can't
+                        hold whole, into as many as it takes; --plan shows the
+                        number and the disk space. Not with --area-only or a
+                        directory of pbf-split
   --fetch               Download any supplemental dataset missing from --sources
   --building-levels     Also write the building levels beside the archive, as
                         <NAME>-buildings.pmtiles

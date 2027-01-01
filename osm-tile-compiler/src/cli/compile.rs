@@ -8,8 +8,8 @@ use super::{Command, NAME, data_layers, search};
 use crate::interrupt;
 use osm_tile_compiler::{
     ArchiveCenter, Area, BasemapRequest, ClipTo, CompileBounds, CompileError, CompileStage,
-    ExtractEvent, LayerSelection, OutputFormat, ReadScope, SourcesPolicy, SupplementalDataset,
-    ZoomRange,
+    ExtractEvent, LayerSelection, OutputFormat, ReadScope, Shards, SourcesPolicy,
+    SupplementalDataset, ZoomRange,
     archive::{self, ArchiveOptions, SecretKey},
     building_levels_path, compile_basemap, fetch_extract_from, kib, resolve_languages,
 };
@@ -50,6 +50,7 @@ pub(super) struct CompileArgs {
     fetch: bool,
     /// Keep checkpoints when interrupted, and continue from them.
     resume: bool,
+    shards: Option<Shards>,
     building_levels: bool,
     search_index: bool,
     sar: bool,
@@ -144,6 +145,7 @@ pub(super) fn parse_compile(args: &[OsString]) -> Result<Command, String> {
     let mut temp_dir = None;
     let mut fetch = false;
     let mut resume = false;
+    let mut shards = None;
     let mut building_levels = false;
     let mut search_index = false;
     let mut sar = false;
@@ -259,6 +261,13 @@ pub(super) fn parse_compile(args: &[OsString]) -> Result<Command, String> {
             "--plan" => plan = true,
             "--fetch" => fetch = true,
             "--resume" => resume = true,
+            "--shards" => {
+                let text = value(&mut args, &flag)?.to_string_lossy().into_owned();
+                shards = Some(
+                    text.parse::<Shards>()
+                        .map_err(|e| format!("--shards: {e}"))?,
+                );
+            }
             "--building-levels" => building_levels = true,
             "--search-index" => search_index = true,
             "--features" => features = Some(PathBuf::from(value(&mut args, &flag)?)),
@@ -336,6 +345,13 @@ pub(super) fn parse_compile(args: &[OsString]) -> Result<Command, String> {
     }
     if area_only && bounds.is_none() && polygon.is_none() {
         return Err("--area-only needs --bounds or --polygon".into());
+    }
+    if area_only && shards.is_some() {
+        return Err(
+            "--shards reads the whole extract in pieces, and --area-only reads only what the \
+             area needs; give one of them"
+                .into(),
+        );
     }
     changes.check("compile")?;
     if input.is_some() && area.is_some() {
@@ -436,6 +452,7 @@ pub(super) fn parse_compile(args: &[OsString]) -> Result<Command, String> {
         temp_dir,
         fetch,
         resume,
+        shards,
         building_levels,
         search_index,
         sar,
@@ -794,6 +811,7 @@ pub(super) fn compile(args: CompileArgs) -> Result<(), String> {
     request.merge_cache = args.merge_cache;
     request.schema = args.schema;
     request.resume = args.resume;
+    request.shards = args.shards;
     request.data_layers = args.data_layers;
     request.features = args
         .features
@@ -804,6 +822,16 @@ pub(super) fn compile(args: CompileArgs) -> Result<(), String> {
     let plan = osm_tile_compiler::ResourcePlan::for_request(&request, args.threads);
     let threads = plan.threads;
     request.threads = threads;
+    // The compile works its plan out again; it keeps to the shards shown.
+    request.shards = plan.shard_count().map(Shards::Count);
+    if args.shards == Some(Shards::Auto) && request.shards.is_none() {
+        status.line(if plan.memory.is_some() {
+            "Shards: none needed, the extract fits in memory whole"
+        } else {
+            "warning: --shards auto needs to know the memory, which this system doesn't say: \
+             reading the extract whole; give --memory, or a number of shards"
+        });
+    }
     if args.plan {
         for line in plan.lines() {
             status.line(&line);
@@ -901,6 +929,7 @@ fn run_compile(
 ) -> Result<osm_tile_compiler::BasemapOutput, CompileError> {
     let start = Instant::now();
     let mut stage = None;
+    let mut message = String::new();
     compile_basemap(
         request,
         |progress| {
@@ -910,7 +939,10 @@ fn run_compile(
                     .map(|f| format!(" {:.0}%", f * 100.0))
                     .unwrap_or_default();
                 status.update(&format!("{}{percent}", progress.message));
-            } else if stage != Some(progress.stage) {
+            } else if stage != Some(progress.stage)
+                // Each shard is a line of its own.
+                || (progress.stage == CompileStage::ReadOsm && message != progress.message)
+            {
                 status.line(&format!(
                     "[{:>7.1}s] {}",
                     start.elapsed().as_secs_f64(),
@@ -918,6 +950,7 @@ fn run_compile(
                 ));
             }
             stage = Some(progress.stage);
+            message.clone_from(&progress.message);
         },
         interrupt::requested,
     )
@@ -934,6 +967,12 @@ fn report_compile(status: &mut Status, output: &osm_tile_compiler::BasemapOutput
         result.profile_features,
         result.total_seconds
     ));
+    if let Some(shards) = &result.shards {
+        status.line(&format!(
+            "Read in {} shards, split in {:.1} s",
+            shards.count, shards.split_seconds
+        ));
+    }
     if let Some(time) = result.osm_data.timestamp_rfc3339() {
         status.line(&format!("OSM data as of {time}"));
     }

@@ -9,14 +9,14 @@ use super::{Job, ingest_error, run_job};
 use crate::CompileError;
 use crate::control::RemoveOnDrop;
 use crate::omt::input_area::Extent;
-use crate::omt::{global_membership_keys, is_area_relation, read_stage_relation, route_order};
+use crate::omt::{is_area_relation, read_stage_relation};
 use crate::split_extract::{
-    MANIFEST, Manifest, Part, PartBox, ROUTE_ORDER, WIDE, WORLD, box_holds, degrees,
+    Cut, MANIFEST, Manifest, NOT_SORTED, PartBox, RELATIONS, WIDE, box_holds, cut, degrees,
 };
 use osm_pbf_ingest::blob_index::{ObjectKind, PbfBlobIndex};
 use osm_pbf_ingest::changes::{
     ApplyOptions, BaseIndex, ChangeAction, ChangeSet, MAX_SHARDS, OsmNode, OsmObject, OsmRelation,
-    OsmWay, SplitCompression, SplitLayout, SplitOptions, apply_changes, split_pbf,
+    OsmWay, SplitCompression, apply_changes,
 };
 use osm_pbf_ingest::extract::{ExtractOptions, extract_pbf};
 use osm_pbf_ingest::node_store::NodeLocationStore;
@@ -35,12 +35,6 @@ use std::time::Instant;
 /// Extract bytes per part unless the request says otherwise: a part of this
 /// size is read in well under a second.
 const PART_BYTES: u64 = 32 << 20;
-/// Every how many node blocks the splitter samples to balance the parts.
-const STRIDE: usize = 8;
-
-const NOT_SORTED: &str =
-    "not sorted by type then id, which splitting needs; `osmium sort` sorts it";
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PbfSplitRequest {
@@ -138,55 +132,22 @@ fn split(
     job: &Job,
 ) -> Result<PbfSplitReport, String> {
     let check = || job.check().map_err(|e| e.to_string());
-    // Some extracts are sorted without saying so: those are read to see.
-    if !index.header().sorted_type_then_id() {
-        job.report("split", "Checking that the extract is sorted", None);
-        if !BaseIndex::scan(&request.input, false)?.is_sorted() {
-            return Err(NOT_SORTED.into());
-        }
-        check()?;
-    }
-    let options = SplitOptions {
-        layout: SplitLayout::Balanced {
-            shards,
-            stride: STRIDE,
-        },
-        compression: SplitCompression::Zlib(6),
-        relations_file: true,
-        dry_run: false,
-    };
-    let written = split_pbf(&request.input, directory, &options, |pass| {
-        job.report("split", format!("Splitting: {pass}"), None);
-    })?;
-    check()?;
-    let mut parts = Vec::with_capacity(shards);
-    for ((path, area), shard) in written
-        .paths
-        .iter()
-        .zip(&written.boxes)
-        .zip(&written.shards)
-    {
-        let area: PartBox = area.map(|edge| (edge * 1e7).round() as i32);
-        // A tiny extract can have fewer places to cut at than parts.
-        if shards > 1 && area == WORLD && shard.nodes_own == 0 {
-            std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            continue;
-        }
-        parts.push(Part {
-            file: file_name(path)?,
-            bytes: file_len(path)?,
-            area,
-        });
-    }
-
-    // Every relation, which only the membership order needs.
-    let relations = directory.join("relations.osm.pbf");
+    let Cut {
+        report: written,
+        parts,
+    } = cut(
+        &request.input,
+        index,
+        directory,
+        shards,
+        SplitCompression::Zlib(6),
+        &check,
+        &mut |pass| job.report("split", format!("Splitting: {pass}"), None),
+    )?;
+    let relations = directory.join(RELATIONS);
     let scratch = directory.join("scratch");
     std::fs::create_dir_all(&scratch)
         .map_err(|e| format!("Failed to create {}: {e}", scratch.display()))?;
-    let keys = global_membership_keys(&relations, &scratch)?;
-    route_order(&keys).write(&directory.join(ROUTE_ORDER))?;
-    drop(keys);
 
     let boxes: Vec<PartBox> = parts.iter().map(|part| part.area).collect();
     let mut wide = Wide::default();

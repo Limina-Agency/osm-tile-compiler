@@ -25,12 +25,27 @@
 
 use crate::CompileBounds;
 use crate::omt::input_area::InputArea;
+use crate::omt::{global_membership_keys, route_order};
+use osm_pbf_ingest::blob_index::PbfBlobIndex;
+use osm_pbf_ingest::changes::{
+    BaseIndex, SplitCompression, SplitLayout, SplitOptions, SplitReport, split_pbf,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub(crate) const MANIFEST: &str = "split.json";
 pub(crate) const WIDE: &str = "wide.osm.pbf";
 pub(crate) const ROUTE_ORDER: &str = "route-order.bin";
+/// Every relation of the extract, as the splitter writes them; only splitting
+/// needs it.
+pub(crate) const RELATIONS: &str = "relations.osm.pbf";
+
+/// Every how many node blocks the splitter samples to balance the parts.
+const STRIDE: usize = 8;
+
+/// What [`cut`] says of an extract it can't cut.
+pub(crate) const NOT_SORTED: &str =
+    "not sorted by type then id, which splitting needs; `osmium sort` sorts it";
 
 /// Raised when the files change meaning, or when the relations and ways the
 /// read stage uses change: the wide file and the route order hold only those.
@@ -181,6 +196,75 @@ pub(crate) fn identity(input: &Path) -> PathBuf {
     }
 }
 
+/// What cutting an extract gave: the splitter's report, and the parts in
+/// `directory` in its order.
+pub(crate) struct Cut {
+    pub report: SplitReport,
+    pub parts: Vec<Part>,
+}
+
+/// Cuts the extract `input`, whose blobs `index` lists, into at most `count`
+/// parts of about as many nodes each in `directory`. Writes the route order
+/// beside them, and leaves every relation in `relations.osm.pbf`.
+pub(crate) fn cut(
+    input: &Path,
+    index: &PbfBlobIndex,
+    directory: &Path,
+    count: usize,
+    compression: SplitCompression,
+    check: &dyn Fn() -> Result<(), String>,
+    progress: &mut dyn FnMut(&str),
+) -> Result<Cut, String> {
+    // Some extracts are sorted without saying so: those are read to see.
+    if !index.header().sorted_type_then_id() {
+        progress("checking that it is sorted");
+        if !BaseIndex::scan(input, false)?.is_sorted() {
+            return Err(NOT_SORTED.into());
+        }
+        check()?;
+    }
+    let options = SplitOptions {
+        layout: SplitLayout::Balanced {
+            shards: count,
+            stride: STRIDE,
+        },
+        compression,
+        relations_file: true,
+        dry_run: false,
+    };
+    let report = split_pbf(input, directory, &options, |pass| progress(pass))?;
+    check()?;
+    let mut parts = Vec::with_capacity(count);
+    for ((path, area), shard) in report.paths.iter().zip(&report.boxes).zip(&report.shards) {
+        let area: PartBox = area.map(|edge| (edge * 1e7).round() as i32);
+        // A tiny extract can have fewer places to cut at than parts.
+        if count > 1 && area == WORLD && shard.nodes_own == 0 {
+            std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            continue;
+        }
+        parts.push(Part {
+            file: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .ok_or_else(|| format!("{} is not a file", path.display()))?,
+            bytes: std::fs::metadata(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .len(),
+            area,
+        });
+    }
+    // Every relation, as the membership order needs.
+    progress("relations: order");
+    let scratch = directory.join("scratch");
+    std::fs::create_dir_all(&scratch)
+        .map_err(|e| format!("Failed to create {}: {e}", scratch.display()))?;
+    let keys = global_membership_keys(&directory.join(RELATIONS), &scratch)?;
+    std::fs::remove_dir_all(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
+    route_order(&keys).write(&directory.join(ROUTE_ORDER))?;
+    check()?;
+    Ok(Cut { report, parts })
+}
+
 /// For each way in several relations, where among its memberships the search
 /// for it lands in the whole extract's list. The ways whose search lands on
 /// their first are left out.
@@ -219,7 +303,7 @@ impl RouteOrder {
         std::fs::write(path, bytes).map_err(|e| format!("Failed to write {}: {e}", path.display()))
     }
 
-    fn read(path: &Path) -> Result<Self, String> {
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
         let bytes =
             std::fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
         let (entries, rest) = bytes.as_chunks::<12>();

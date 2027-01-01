@@ -12,7 +12,7 @@ use osm_tile_compiler::archive::{self, ArchiveReport, ExtractRequest};
 use osm_tile_compiler::{
     ArchiveCenter, Area, AreaPolygon, BasemapOutput, BasemapRequest, ClipTo, CompileArea,
     CompileBounds, CompileError, CompileProgress, LayerSelection, OutputFormat, ReadScope,
-    Replication, SourcesPolicy, SupplementalDataset, UpdateEvent, UpdateRequest, ZoomRange,
+    Replication, Shards, SourcesPolicy, SupplementalDataset, UpdateEvent, UpdateRequest, ZoomRange,
 };
 mod raster;
 
@@ -366,6 +366,14 @@ struct CompileOptions {
     schema: Option<String>,
     data_layers: Vec<osm_tile_compiler::DataLayer>,
     features: Option<PathBuf>,
+    shards: Option<ShardsArgument>,
+}
+
+/// `compile`'s `shards`: a number or `"auto"`.
+#[derive(FromPyObject)]
+enum ShardsArgument {
+    Count(usize),
+    Name(String),
 }
 
 fn basemap_request(
@@ -473,6 +481,11 @@ fn basemap_request(
     request.features = options
         .features
         .map(osm_tile_compiler::features::FeatureExport::new);
+    request.shards = match options.shards {
+        Some(ShardsArgument::Count(count)) => Some(Shards::Count(count)),
+        Some(ShardsArgument::Name(name)) => Some(name.parse().map_err(invalid)?),
+        None => None,
+    };
     request.validate()?;
     Ok(request)
 }
@@ -503,7 +516,7 @@ fn compile_output(output: &BasemapOutput) -> Value {
     attribution = None, gzip_level = None, min_zoom = None, max_zoom = None, threads = None,
     layers = None, exclude_layers = None, languages = None, building_levels = false,
     search_index = false, tile_format = "mvt".to_string(), sar = false, sort_memory = None, schema = None,
-    data_layers = None, features = None, progress = None, cancel = None,
+    data_layers = None, features = None, shards = None, progress = None, cancel = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn compile(
@@ -538,6 +551,7 @@ fn compile(
     schema: Option<String>,
     data_layers: Option<Bound<'_, PyAny>>,
     features: Option<PathBuf>,
+    shards: Option<ShardsArgument>,
     progress: Option<Bound<'_, PyAny>>,
     cancel: Option<Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
@@ -574,6 +588,7 @@ fn compile(
         schema,
         data_layers,
         features,
+        shards,
     };
     let request = basemap_request(input_pbf, output, sources, temp_dir, options)
         .map_err(|error| to_py_err(py, &error))?;

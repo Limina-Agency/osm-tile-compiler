@@ -68,6 +68,9 @@ A compile runs in stages, each reported as progress:
    object once. That takes about as much scratch space as the extracts.
    Without `--bounds` the area is the box around both extracts. Change files
    apply to one extract, so update each one first.
+   With `--shards`, the extract is then split into pieces
+   (`split_extract`), and stages 2 and 3 run for each in turn (see
+   [Countries and continents](#countries-and-continents)).
 1. **Supplemental datasets** (`read_sources`). OpenMapTiles takes the sea
    from OSM's water polygons, and low zooms and label ranks from Natural
    Earth; lake labels follow lake centerlines. `fetch-sources` downloads these
@@ -299,6 +302,31 @@ osm-tile-compiler compile poland-parts --output krakow.pmtiles --sources sources
 area, always as `--area-only` does, and the tiles are the same. This box of
 central Kraków takes 2.3 s and 250 MiB of memory instead of 27 s and 2.1 GiB.
 See [docs/pbf-tools.md](docs/pbf-tools.md#pbf-split).
+
+### Countries and continents
+
+An ordinary compile holds more memory the larger its extract is. `--shards
+auto` compiles extracts that don't fit:
+
+```sh
+osm-tile-compiler compile europe-latest.osm.pbf --output europe.pmtiles \
+  --sources sources/ --shards auto --resume
+```
+
+It splits the extract into pieces by place in the scratch directory, reads
+one after the other, and writes one archive, the same byte for byte as an
+ordinary compile's. `auto` takes as many pieces as it needs for each to fit
+in memory, and reads an extract that fits whole without splitting it;
+`--shards 16` sets the number, from 2 to 64. `--plan` shows the number, the
+memory and the disk space before anything runs.
+
+Each piece is removed once it is read. With `--resume` they stay until all
+are read, which takes about the extract's size more disk, and a compile that
+is stopped continues without splitting again. The extract must be sorted by
+type and ID, as Geofabrik's are. `--shards` reads the whole extract, so it
+cannot be combined with `--area-only` or a `pbf-split` directory; those are
+for many small areas from one extract. Ctrl-C during the split stops the
+compile when the split ends; a second Ctrl-C stops it at once.
 
 Viewers open the archive at the middle of the area, zoomed to show all of
 it, unless you pass `--center LON LAT ZOOM`. `--min-zoom` and `--max-zoom`

@@ -212,9 +212,16 @@ fn a_killed_cli_compile_resumes_with_the_same_command() {
     let result = cli(&compile_args(&inputs, &reference, &sources, false), None);
     assert!(result.status.success(), "{result:?}");
     let reference_levels = temp.path().join("reference-buildings.pmtiles");
-    for checkpoint in ["merged_extract", "rendered", "archive", "levels"] {
+    for (checkpoint, shards) in [
+        ("merged_extract", None),
+        ("rendered", None),
+        ("archive", None),
+        ("levels", None),
+        ("shards", Some("3")),
+    ] {
         let output = temp.path().join(format!("{checkpoint}.pmtiles"));
-        let args = compile_args(&inputs, &output, &sources, true);
+        let mut args = compile_args(&inputs, &output, &sources, true);
+        args.extend(shards.iter().flat_map(|n| ["--shards".into(), n.into()]));
         let killed = cli(&args, Some(checkpoint));
         assert!(!killed.status.success(), "{checkpoint}: {killed:?}");
         // An abort is a signal on Unix; on Windows it is the fast-fail exit

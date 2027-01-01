@@ -9,6 +9,7 @@
 //! done and what they left:
 //!
 //! - the merged extract, when the request gives several (`MergeExtracts`);
+//! - the shards, when the extract is read in shards (`SplitExtract`);
 //! - the tile sort's runs, its layer metadata and the counts of the compile
 //!   so far, once every OSM and supplemental source is rendered (the end of
 //!   `ReadOsm`), and again after each pass of the sort's intermediate merge;
@@ -29,6 +30,7 @@ use crate::basemap::BasemapRequest;
 use crate::building_levels::BuildingLevelsReport;
 use crate::control::CompileStage;
 use crate::omt::{CompileResult, OpenMapTilesRequest, OsmDataInfo};
+use crate::shards::ShardSet;
 use crate::sources::SupplementalDataset;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -51,7 +53,7 @@ pub(crate) const MERGED_EXTRACT: &str = "merged.osm.pbf";
 const SORT_DIRECTORY: &str = "omt-tile-sort";
 
 /// Test hook: a process with this variable set to a checkpoint's name
-/// (`merged_extract`, `rendered`, `merge_pass`, `archive`,
+/// (`merged_extract`, `shards`, `rendered`, `merge_pass`, `archive`,
 /// `levels`) aborts right after
 /// committing it, as a kill would end it: no destructor runs. Only debug
 /// builds (the tests') read it, so that no release build of the library,
@@ -80,6 +82,9 @@ struct Manifest {
     /// The merged extract's size, once it is complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merged_extract: Option<u64>,
+    /// The shards, once all are complete and until all are read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shards: Option<ShardSet>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rendered: Option<Rendered>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +110,9 @@ pub(crate) struct Rendered {
     /// takes no feature export, so it is never recorded.
     #[serde(skip)]
     pub features: Option<crate::features::FeatureExportReport>,
+    /// The shards the extract was read in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shards: Option<crate::ShardsReport>,
 }
 
 /// The tile sort's runs and layer metadata, in the sort directory.
@@ -160,7 +168,8 @@ impl FileIdentity {
 /// What a resumable compile found, and the stage it continued from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResumePoint {
-    /// After merging the extracts: the compile reads them next.
+    /// After merging the extracts, or splitting the extract into shards: the
+    /// compile reads them next.
     ReadSources,
     /// After rendering, or partway through the sort's merge.
     WriteTiles,
@@ -301,6 +310,11 @@ impl Checkpoints {
         if manifest.rendered.is_some() {
             return Some(ResumePoint::WriteTiles);
         }
+        if let Some(shards) = &manifest.shards
+            && shards.clone().recorded(&self.inner.directory).is_some()
+        {
+            return Some(ResumePoint::ReadSources);
+        }
         let merged = self.inner.directory.join(MERGED_EXTRACT);
         if manifest.merged_extract.is_some()
             && manifest.merged_extract == fs::metadata(merged).ok().map(|m| m.len())
@@ -327,15 +341,37 @@ impl Checkpoints {
         })
     }
 
+    /// The shards, if a checkpoint holds them complete.
+    pub(crate) fn shards(&self) -> Option<ShardSet> {
+        let shards = self.manifest().shards.clone()?;
+        shards.recorded(&self.inner.directory)
+    }
+
+    /// Records the shards, and removes the merged extract they came from.
+    pub(crate) fn commit_shards(&self, shards: &ShardSet) -> Result<(), String> {
+        shards.sync()?;
+        self.update("shards", |manifest| {
+            manifest.shards = Some(shards.clone());
+            manifest.merged_extract = None;
+        })?;
+        let _ = fs::remove_file(self.inner.directory.join(MERGED_EXTRACT));
+        Ok(())
+    }
+
     /// The rendered state, once checkpointed.
     pub(crate) fn rendered(&self) -> Option<Rendered> {
         self.manifest().rendered.clone()
     }
 
-    /// Records the rendered state. The sort's runs must already be on disk
-    /// (see `Store::checkpoint`).
+    /// Records the rendered state, and removes the shards it came from. The
+    /// sort's runs must already be on disk (see `Store::checkpoint`).
     pub(crate) fn commit_rendered(&self, rendered: Rendered) -> Result<(), String> {
-        self.update("rendered", |manifest| manifest.rendered = Some(rendered))
+        self.update("rendered", |manifest| {
+            manifest.rendered = Some(rendered);
+            manifest.shards = None;
+        })?;
+        let _ = fs::remove_dir_all(crate::shards::directory(&self.inner.directory));
+        Ok(())
     }
 
     /// Records the sort's runs after, or before, a pass of its merge.

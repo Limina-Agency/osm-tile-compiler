@@ -79,6 +79,7 @@ def compile(
     schema: str | None = None,
     data_layers: Sequence[Mapping[str, Any]] | None = None,
     features: _Path | None = None,
+    shards: int | Literal["auto"] | None = None,
     progress: Callable[[Progress], object] | None = None,
     cancel: _Cancel = None,
 ) -> _Report: ...

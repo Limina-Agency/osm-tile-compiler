@@ -11,6 +11,7 @@ use super::{
     types::{Source, SourceKind, Tags},
 };
 use crate::control::{CompileStage, Control};
+use crate::split_extract::{PartBox, RouteOrder, box_holds};
 use geo::coordinate_position::CoordPos;
 use geo::{Area, BoundingRect, Contains, CoordinatePosition, Intersects};
 use geo_types::{Coord, Geometry, Line, LineString, MultiPolygon, Point, Polygon, Rect};
@@ -144,21 +145,9 @@ struct ProfileMembershipIndex {
     way_ids: Vec<i64>,
     entries: Vec<ProfileMembership>,
     /// Where Java's binary search lands in the whole input's array, when this
-    /// read holds only some of its relations.
-    global: Option<GlobalOrder>,
-}
-
-/// What a read of part of an input knows of the whole input's membership
-/// array. Java's binary search lands on a position in the whole array, so a
-/// part holding fewer relations would order a way's memberships differently
-/// without it.
-#[derive(Debug, Clone)]
-pub(crate) enum GlobalOrder {
-    /// Experiment (spatial sharding): the way IDs of every profile membership
-    /// in the whole input, sorted.
-    Keys(Arc<Vec<i64>>),
-    /// A split extract's: where the search lands, for each way.
-    Hits(Arc<crate::split_extract::RouteOrder>),
+    /// read holds only some of its relations: a part holding fewer would order
+    /// a way's memberships differently without it.
+    whole: Option<Arc<RouteOrder>>,
 }
 
 // Java Arrays.binarySearch returns the first midpoint it hits in the full
@@ -211,11 +200,11 @@ impl ProfileMembershipIndex {
         Self {
             way_ids,
             entries,
-            global: None,
+            whole: None,
         }
     }
 
-    /// Experiment: the sorted way IDs of `relations`' profile memberships.
+    /// The sorted way IDs of `relations`' profile memberships.
     fn keys<'a>(relations: impl IntoIterator<Item = &'a NormalizedRelation>) -> Vec<i64> {
         let mut keys = relations
             .into_iter()
@@ -246,26 +235,13 @@ impl ProfileMembershipIndex {
             Some(next) => gallop(&self.way_ids, lower, next),
             None => self.way_ids.len(),
         };
-        let hit = match &self.global {
-            // The run of this way's memberships is the same in the shard as in
+        let hit = match &self.whole {
+            // The run of this way's memberships is the same in the part as in
             // the whole input; only its position in the array differs.
-            Some(GlobalOrder::Hits(order)) => {
+            Some(order) => {
                 (upper > lower).then(|| lower + order.hit(way_id).min(upper - lower - 1))
             }
-            Some(GlobalOrder::Keys(global)) if upper > lower => {
-                let global_lower = global.partition_point(|id| *id < way_id);
-                let global_upper = global.partition_point(|id| *id <= way_id);
-                if global_upper - global_lower != upper - lower {
-                    panic!(
-                        "way {way_id}: {} memberships in the shard, {} in the input",
-                        upper - lower,
-                        global_upper - global_lower
-                    );
-                }
-                java_duplicate_key_hit(global.len(), global_lower, global_upper)
-                    .map(|hit| lower + (hit - global_lower))
-            }
-            _ => java_duplicate_key_hit(self.entries.len(), lower, upper),
+            None => java_duplicate_key_hit(self.entries.len(), lower, upper),
         };
         let Some(hit) = hit else {
             return Vec::new();
@@ -371,8 +347,8 @@ fn way_views(mut source: Source, closed: bool) -> [Option<Source>; 2] {
 /// ordinals (plain counters below 2^32).
 const JOB_SHIFT: u32 = 32;
 
-/// Experiment (spatial sharding): ordinals that depend only on the object, so
-/// that sources read from several shard extracts sort exactly as a single read
+/// Ordinals that depend only on the object, so that sources read from several
+/// shards or parts of an extract sort exactly as a single read
 /// of the whole extract would emit them: nodes, then ways (two views each),
 /// then motorway junctions, then relations, each by ID, all above the
 /// supplement ordinals (below 2^32) and below the deferred features
@@ -402,28 +378,16 @@ pub(super) fn ordinal_of_feature_id(id: u64) -> Option<u64> {
     }
 }
 
-/// Experiment (spatial sharding): the part of the world whose objects this
-/// read renders, west and south inclusive, east and north exclusive. An
-/// object belongs to the shard holding its anchor: a node's location, a way's
-/// first node, a relation's first member way's first node. Objects of other
-/// shards are still read, for relations and junctions, but not rendered.
+/// The part of the world whose objects a shard renders, of those its file
+/// holds. An object belongs to the shard holding its anchor: a node's
+/// location, a way's first node, a relation's first member way's first node.
+/// Objects of other shards are still read, for relations and junctions.
 #[derive(Debug, Clone)]
-pub(crate) struct Ownership {
-    pub west: f64,
-    pub south: f64,
-    pub east: f64,
-    pub north: f64,
-    /// Experiment (extracts as shards): the extract's polygon, which then
-    /// replaces the box; objects inside an earlier shard's polygon belong to
-    /// that shard.
-    pub polygon: Option<Arc<AreaPoly>>,
-    pub earlier: Vec<Arc<AreaPoly>>,
-    /// Extracts as shards: an extract holds a relation that crosses its
-    /// polygon with only the member ways inside, so an area relation goes to
-    /// the first shard that holds it complete; these are the ones rendered so
-    /// far and the ones some shard held incomplete.
-    pub rendered: Arc<Mutex<HashSet<i64>>>,
-    pub deferred: Arc<Mutex<HashSet<i64>>>,
+pub(crate) struct ShardOwnership {
+    pub area: PartBox,
+    /// The ways and relations without an anchor that the shards read so far
+    /// held, by their ordinals. They render nothing, but are reported, once.
+    pub unanchored: Arc<Mutex<HashSet<u64>>>,
 }
 
 /// Which objects one file of a split extract renders, of those that several
@@ -431,15 +395,13 @@ pub(crate) struct Ownership {
 #[derive(Debug, Clone)]
 pub(crate) struct PartOwnership {
     /// The boxes of the parts this compile reads, in the order read.
-    pub boxes: Arc<Vec<crate::split_extract::PartBox>>,
+    pub boxes: Arc<Vec<PartBox>>,
     /// The part's position among them; for the wide file, read last, their
     /// number.
     pub number: usize,
     /// The area relations rendered so far. Each file that holds one holds it
     /// complete, so the first renders it.
     pub relations: Arc<Mutex<HashSet<i64>>>,
-    /// The ways and relations skipped so far, for one warning at the end.
-    pub incomplete: Arc<Mutex<Incomplete>>,
 }
 
 /// How many objects a read skipped because the extract lacks parts of them.
@@ -447,6 +409,13 @@ pub(crate) struct PartOwnership {
 pub(crate) struct Incomplete {
     pub ways: usize,
     pub relations: usize,
+}
+
+impl std::ops::AddAssign for Incomplete {
+    fn add_assign(&mut self, other: Self) {
+        self.ways += other.ways;
+        self.relations += other.relations;
+    }
 }
 
 impl Incomplete {
@@ -467,18 +436,17 @@ impl PartOwnership {
     fn owns_node(&self, lat: f64, lng: f64) -> bool {
         self.boxes
             .get(self.number)
-            .is_some_and(|area| crate::split_extract::box_holds(area, lat, lng))
+            .is_some_and(|area| box_holds(area, lat, lng))
     }
 
     /// A way belongs to the first part read that has one of its nodes, or
     /// else to the wide file. A file can hold a way without either, to
     /// complete an area relation, but not all of the way's relations then.
     fn owns_way(&self, coords: &[Coord<f64>]) -> bool {
-        let first = self.boxes.iter().position(|area| {
-            coords
-                .iter()
-                .any(|c| crate::split_extract::box_holds(area, c.y, c.x))
-        });
+        let first = self
+            .boxes
+            .iter()
+            .position(|area| coords.iter().any(|c| box_holds(area, c.y, c.x)));
         first.unwrap_or(self.boxes.len()) == self.number
     }
 }
@@ -486,93 +454,26 @@ impl PartOwnership {
 /// The share of the input's objects a read renders.
 #[derive(Debug, Clone)]
 pub(crate) enum Share {
-    Shard(Ownership),
+    Shard(ShardOwnership),
     Part(PartOwnership),
 }
 
-impl Ownership {
+impl ShardOwnership {
     fn owns(&self, lat: f64, lng: f64) -> bool {
-        match &self.polygon {
-            Some(polygon) => {
-                polygon.contains(lng, lat) && !self.earlier.iter().any(|p| p.contains(lng, lat))
-            }
-            None => lng >= self.west && lng < self.east && lat >= self.south && lat < self.north,
-        }
+        box_holds(&self.area, lat, lng)
+    }
+
+    /// Whether this is the first shard to hold this object without an anchor.
+    fn first_to_hold(&self, ordinal: u64) -> bool {
+        lock(&self.unanchored).insert(ordinal)
     }
 }
 
-/// Experiment (extracts as shards): an Osmosis `.poly` area: outer rings
-/// and holes, in degrees as (lng, lat).
-#[derive(Debug)]
-pub(crate) struct AreaPoly {
-    outers: Vec<Vec<(f64, f64)>>,
-    holes: Vec<Vec<(f64, f64)>>,
-    bbox: [f64; 4],
-}
-
-impl AreaPoly {
-    pub(crate) fn read_poly(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-        lines.next(); // the area's name
-        let (mut outers, mut holes) = (Vec::new(), Vec::new());
-        while let Some(header) = lines.next() {
-            if header == "END" {
-                break;
-            }
-            let mut ring = Vec::new();
-            for line in lines.by_ref() {
-                if line == "END" {
-                    break;
-                }
-                let mut parts = line.split_whitespace().map(|v| v.parse::<f64>());
-                if let (Some(Ok(lng)), Some(Ok(lat))) = (parts.next(), parts.next()) {
-                    ring.push((lng, lat));
-                }
-            }
-            if header.starts_with('!') {
-                holes.push(ring);
-            } else {
-                outers.push(ring);
-            }
-        }
-        let mut bbox = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-        for (lng, lat) in outers.iter().flatten() {
-            bbox = [
-                bbox[0].min(*lng),
-                bbox[1].min(*lat),
-                bbox[2].max(*lng),
-                bbox[3].max(*lat),
-            ];
-        }
-        Ok(Self {
-            outers,
-            holes,
-            bbox,
-        })
-    }
-
-    fn contains(&self, lng: f64, lat: f64) -> bool {
-        if lng < self.bbox[0] || lng > self.bbox[2] || lat < self.bbox[1] || lat > self.bbox[3] {
-            return false;
-        }
-        fn inside(ring: &[(f64, f64)], x: f64, y: f64) -> bool {
-            let mut inside = false;
-            let mut j = ring.len().wrapping_sub(1);
-            for i in 0..ring.len() {
-                let (xi, yi) = ring[i];
-                let (xj, yj) = ring[j];
-                if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
-                    inside = !inside;
-                }
-                j = i;
-            }
-            inside
-        }
-        self.outers.iter().any(|r| inside(r, lng, lat))
-            && !self.holes.iter().any(|r| inside(r, lng, lat))
-    }
+/// What a read found besides the sources it rendered.
+pub(crate) struct OsmRead {
+    /// The PBF's header, which says how current the data is.
+    pub header: Option<PbfFileHeader>,
+    pub incomplete: Incomplete,
 }
 
 /// Relations are queued in runs of about this many members: relation cost
@@ -604,8 +505,6 @@ pub(super) struct Index {
     area_boxes: Vec<DecimicroBox>,
     /// The share of the objects this read renders, or `None` for all.
     own: Option<Share>,
-    /// Sources not rendered because they are in another read's share.
-    foreign: AtomicUsize,
 }
 
 /// A unit of source assembly that runs on a render worker.
@@ -637,6 +536,8 @@ const STAGE_UNITS: u64 = 1000;
 /// Share of pass 2 given to its node blocks, which go fast. While they are
 /// read their count is unknown, so their part only nears it.
 const NODES_SHARE: f64 = 0.1;
+
+const READ_MESSAGE: &str = "Reading OSM and preparing vector tiles";
 
 /// Pass 1 of [`read_osm`]: an extract's node store and relations, ready for
 /// [`render_osm`]. Building one needs neither the pipeline nor the profile,
@@ -732,10 +633,9 @@ pub fn read_osm<P: Profile>(
     area: Option<InputArea>,
     budget: Option<&crate::resources::Budget>,
     own: Option<Share>,
-    global_memberships: Option<GlobalOrder>,
+    whole_order: Option<Arc<RouteOrder>>,
     progress: &mut dyn FnMut(&str),
-    warnings: &mut Vec<String>,
-) -> Result<Option<PbfFileHeader>, String> {
+) -> Result<OsmRead, String> {
     let indexed = index_osm(pbf, temp, workers, control, area.as_ref(), true, &|| false)?;
     render_osm(
         pbf,
@@ -747,10 +647,10 @@ pub fn read_osm<P: Profile>(
         area,
         budget,
         own,
-        global_memberships,
+        whole_order,
+        READ_MESSAGE,
         progress,
         &mut || {},
-        warnings,
     )
 }
 
@@ -768,11 +668,11 @@ pub(crate) fn render_osm<P: Profile>(
     area: Option<InputArea>,
     budget: Option<&crate::resources::Budget>,
     own: Option<Share>,
-    global_memberships: Option<GlobalOrder>,
+    whole_order: Option<Arc<RouteOrder>>,
+    message: &str,
     progress: &mut dyn FnMut(&str),
     on_tail: &mut dyn FnMut(),
-    warnings: &mut Vec<String>,
-) -> Result<Option<PbfFileHeader>, String> {
+) -> Result<OsmRead, String> {
     let Indexed {
         mut prepared,
         node_store_dir,
@@ -790,7 +690,6 @@ pub(crate) fn render_osm<P: Profile>(
         pipeline.resize_sort_memory(sort);
     }
     let area_nodes = std::mem::take(&mut prepared.tagged_nodes);
-    let message = "Reading OSM and preparing vector tiles";
     progress(message);
     control.stage(CompileStage::ReadOsm, message)?;
     control.set_total(STAGE_UNITS);
@@ -809,7 +708,7 @@ pub(crate) fn render_osm<P: Profile>(
             .filter_map(|id| relations.get(id).copied())
             .map(|index| (index, &prepared.supported_relations[index])),
     );
-    profile_memberships.global = global_memberships;
+    profile_memberships.whole = whole_order;
     let mut boundary_relations = relations
         .iter()
         .filter(|&(_, &r)| {
@@ -835,7 +734,6 @@ pub(crate) fn render_osm<P: Profile>(
         area_boxes,
         area,
         own,
-        foreign: AtomicUsize::new(0),
     });
     let mut sink = SourceSink {
         pipeline: &mut *pipeline,
@@ -911,33 +809,19 @@ pub(crate) fn render_osm<P: Profile>(
         "outside_ways":index.outside_ways.load(Ordering::Relaxed),
         "skipped_node_references":index.skipped_node_references.load(Ordering::Relaxed)})
     );
-    if matches!(index.own, Some(Share::Shard(_))) {
-        eprintln!(
-            "{}",
-            serde_json::json!({"shard_foreign_sources": index.foreign.load(Ordering::Relaxed)})
-        );
-    }
     let incomplete = Incomplete {
         ways: index.missing_ways.load(Ordering::Relaxed),
         relations: index.missing_relations.load(Ordering::Relaxed),
     };
-    match &index.own {
-        Some(Share::Part(own)) => {
-            let mut all = lock(&own.incomplete);
-            all.ways += incomplete.ways;
-            all.relations += incomplete.relations;
-        }
-        _ => warnings.extend(incomplete.warning()),
-    }
     // Every job has finished, so this was the last reference: the node store
     // goes now, not when the compile ends. It is the extract's biggest scratch
     // file (about 2× the extract) and nothing after this stage reads it.
     drop(index);
     drop(node_store_dir);
-    Ok(header)
+    Ok(OsmRead { header, incomplete })
 }
 
-/// Experiment (spatial sharding): the sorted way IDs of every profile
+/// The sorted way IDs of every profile
 /// membership in `pbf`, which need hold only the input's relations.
 pub(crate) fn global_membership_keys(pbf: &Path, temp: &Path) -> Result<Vec<i64>, String> {
     let prepared = prepare_ingest_index_with_options(
@@ -956,7 +840,7 @@ pub(crate) fn global_membership_keys(pbf: &Path, temp: &Path) -> Result<Vec<i64>
 /// Where Java's binary search over the sorted `keys` of
 /// [`global_membership_keys`] lands among each way's memberships, for the
 /// ways with several.
-pub(crate) fn route_order(keys: &[i64]) -> crate::split_extract::RouteOrder {
+pub(crate) fn route_order(keys: &[i64]) -> RouteOrder {
     let mut hits = Vec::new();
     let mut lower = 0;
     for run in keys.chunk_by(|a, b| a == b) {
@@ -969,7 +853,7 @@ pub(crate) fn route_order(keys: &[i64]) -> crate::split_extract::RouteOrder {
         }
         lower = upper;
     }
-    crate::split_extract::RouteOrder::new(hits)
+    RouteOrder::new(hits)
 }
 
 /// The directory under the scratch directory where `osm_pbf_ingest` keeps a
@@ -1154,26 +1038,32 @@ impl Index {
     /// Whether this read renders a node here, or for a shard, any object
     /// anchored here.
     fn owns(&self, lat: f64, lng: f64) -> bool {
-        self.tally(match &self.own {
+        match &self.own {
             None => true,
             Some(Share::Shard(own)) => own.owns(lat, lng),
             Some(Share::Part(own)) => own.owns_node(lat, lng),
-        })
+        }
     }
 
     /// Whether this read renders a way.
     fn owns_way(&self, coords: &[Coord<f64>]) -> bool {
         match &self.own {
-            Some(Share::Part(own)) => self.tally(own.owns_way(coords)),
+            Some(Share::Part(own)) => own.owns_way(coords),
             _ => self.owns(coords[0].y, coords[0].x),
         }
     }
 
-    fn tally(&self, owned: bool) -> bool {
-        if !owned {
-            self.foreign.fetch_add(1, Ordering::Relaxed);
+    /// Whether this read reports a way with nodes missing from the extract:
+    /// every shard with one of its other nodes holds it, and the one with the
+    /// first of them does.
+    fn reports_incomplete(&self, ordinal: u64, located: &[Option<(f64, f64)>]) -> bool {
+        match &self.own {
+            Some(Share::Shard(own)) => match located.iter().flatten().next() {
+                Some(&(lat, lng)) => own.owns(lat, lng),
+                None => own.first_to_hold(ordinal),
+            },
+            _ => true,
         }
-        owned
     }
 
     /// Whether this read renders `relation`. A part renders what no file read
@@ -1186,28 +1076,11 @@ impl Index {
             Some(Share::Part(own)) => {
                 return self.relation_way_ids(relation).is_some_and(|way_ids| {
                     self.relation_in_area(&way_ids, member_ways)
-                        && self.tally(lock(&own.relations).insert(relation.relation_id))
+                        && lock(&own.relations).insert(relation.relation_id)
                 });
             }
             Some(Share::Shard(own)) => own,
         };
-        let area = relation
-            .tags
-            .get("type")
-            .is_some_and(|t| t == "multipolygon" || t == "boundary");
-        if own.polygon.is_some() && area {
-            let id = relation.relation_id;
-            let complete = relation
-                .members
-                .iter()
-                .filter(|m| m.member_type == RelationMemberType::Way)
-                .all(|m| member_ways.contains(m.member_id));
-            if !complete {
-                own.deferred.lock().expect("deferred").insert(id);
-                return false;
-            }
-            return own.rendered.lock().expect("rendered").insert(id);
-        }
         let mut nodes = self.prepared.node_store.cursor();
         let anchor = relation
             .members
@@ -1216,9 +1089,9 @@ impl Index {
             .filter_map(|m| member_ways.first_node(m.member_id))
             .find_map(|id| nodes.get(id));
         match anchor {
-            Some((lat, lng)) => self.owns(lat, lng),
+            Some((lat, lng)) => own.owns(lat, lng),
             // Not an area this read can assemble; `relation` skips it.
-            None => true,
+            None => own.first_to_hold(relation_ordinal(relation.relation_id)),
         }
     }
 
@@ -1369,7 +1242,7 @@ impl Index {
             let member = polygon_member || self.has_boundary_parent(parents);
             let located = &locations[start..start + way.node_ids.len()];
             let Some(coords) = way_coordinates(located) else {
-                missing += 1;
+                missing += usize::from(self.reports_incomplete(ordinal, located));
                 continue;
             };
             if coords.len() < 2 {

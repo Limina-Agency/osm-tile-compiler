@@ -17,7 +17,7 @@ use osm_tile_compiler::{
     Area, BasemapRequest, CompileArea, CompileBounds, CompileError, PbfSplitReport,
     PbfSplitRequest, ReadScope, SupplementalDataset, archive, compile_basemap, run_pbf_split,
 };
-use pbf::{Tags, write_pbf};
+use pbf::write_wide_extract;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -138,106 +138,11 @@ fn areas_of_monaco_compile_the_same_from_its_parts() {
     assert_same_tiles(&monaco_pbf(), &parts, dir.path(), area);
 }
 
-/// A 5 by 5 grid of cafes a tenth of a degree apart, which the parts are
-/// balanced by, and over it: a road from edge to edge with a node at either
-/// end only, a forest (a closed way) and a lake (two ways) around the middle,
-/// and roads in several routes, among relations that move the binary search
-/// deciding the routes' order.
-fn write_extract(path: &Path) {
-    const CAFE: Tags = &[("amenity", "cafe"), ("name", "Cafe")];
-    let mut nodes: Vec<(i64, f64, f64, Tags)> = Vec::new();
-    for column in 0..5 {
-        for row in 0..5 {
-            let id = 1 + column * 5 + row;
-            let at = |step: i64| step as f64 / 10.0;
-            nodes.push((id, 20.0 + at(column), 50.0 + at(row), CAFE));
-        }
-    }
-    nodes.extend([
-        (100, 19.99, 50.201, &[] as Tags),
-        (101, 20.41, 50.203, &[]),
-        (110, 20.01, 50.01, &[]),
-        (111, 20.39, 50.01, &[]),
-        (112, 20.39, 50.39, &[]),
-        (113, 20.01, 50.39, &[]),
-        (120, 20.02, 50.02, &[]),
-        (121, 20.38, 50.02, &[]),
-        (122, 20.38, 50.38, &[]),
-        (123, 20.02, 50.38, &[]),
-    ]);
-    // Short roads near every cafe, each in two or three hiking routes.
-    let roads: Vec<[i64; 2]> = (0..25).map(|n| [200 + 2 * n, 201 + 2 * n]).collect();
-    for (at, road) in roads.iter().enumerate() {
-        let (_, longitude, latitude, _) = nodes[at];
-        nodes.push((road[0], longitude + 0.001, latitude + 0.001, &[]));
-        nodes.push((road[1], longitude + 0.004, latitude + 0.002, &[]));
-    }
-    let mut ways: Vec<(i64, &[i64], Tags)> = vec![
-        (
-            1,
-            &[100, 101],
-            &[("highway", "primary"), ("name", "Long Road")],
-        ),
-        (2, &[110, 111, 112, 113, 110], &[("landuse", "forest")]),
-        (3, &[120, 121, 122], &[]),
-        (4, &[122, 123, 120], &[]),
-    ];
-    for (at, road) in roads.iter().enumerate() {
-        ways.push((
-            10 + at as i64,
-            road,
-            &[("highway", "path"), ("name", "Path")],
-        ));
-    }
-    let members = |keep: &dyn Fn(i64) -> bool| -> Vec<(i64, &str)> {
-        (0..25)
-            .filter(|n| keep(*n))
-            .map(|n| (10 + n, ""))
-            .chain([(1, "")])
-            .collect()
-    };
-    let (all, even, third) = (
-        members(&|_| true),
-        members(&|n| n % 2 == 0),
-        members(&|n| n % 3 != 0),
-    );
-    // Without a ref, only the membership search orders them.
-    let route = |name: &'static str| {
-        [
-            ("type", "route"),
-            ("route", "hiking"),
-            ("network", "lwn"),
-            ("name", name),
-        ]
-    };
-    let (a, b, c) = (route("A"), route("B"), route("C"));
-    write_pbf(
-        path,
-        [19.9, 49.9, 20.5, 50.5],
-        &nodes,
-        &ways,
-        &[
-            (
-                1,
-                &[(3, "outer"), (4, "outer")],
-                &[
-                    ("type", "multipolygon"),
-                    ("natural", "water"),
-                    ("name", "Big Lake"),
-                ],
-            ),
-            (2, &all, &a),
-            (3, &even, &b),
-            (4, &third, &c),
-        ],
-    );
-}
-
 #[test]
 fn objects_reaching_over_a_part_are_in_its_tiles() {
     let dir = tempfile::tempdir().unwrap();
     let pbf = dir.path().join("wide.osm.pbf");
-    write_extract(&pbf);
+    write_wide_extract(&pbf);
     let parts = dir.path().join("wide");
     let report = split(&pbf, &parts, 16).unwrap();
     // The road, the forest, and the lake with each of its shores.

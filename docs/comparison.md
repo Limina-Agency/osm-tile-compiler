@@ -31,7 +31,7 @@ not offer it.
 
 ## Only in osm-tile-compiler
 
-These 0.4.0 features have no counterpart in the other tools' READMEs or
+These features have no counterpart in the other tools' READMEs or
 release notes:
 
 - **Offline search index** beside the archive (`compile --search-index`):
@@ -41,6 +41,10 @@ release notes:
 - **Resumable compiles** (`compile --resume`): a killed or cancelled compile
   continues from its last completed stage and writes the same archive byte
   for byte.
+- **Shard mode for countries and continents** (`compile --shards auto`): one
+  command splits an extract that memory can't hold, compiles the pieces and
+  removes them, and the archive is the same byte for byte
+  ([performance.md](performance.md#shard-mode)).
 - **Signed deltas and archives**, so a device can check an update came from
   a key it trusts before applying it.
 - **Progress, cancel and clean-up under the app's control**, from Rust, C and

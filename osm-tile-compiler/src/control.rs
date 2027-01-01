@@ -145,15 +145,23 @@ pub enum CompileStage {
     ///
     /// [`BasemapRequest::extra_inputs`]: crate::BasemapRequest::extra_inputs
     MergeExtracts,
+    /// Splitting the extract into shards, when the compile reads it in shards
+    /// ([`BasemapRequest::shards`]). Its fraction counts the splitter's
+    /// passes; like `FetchSources`, it is not part of `overall`.
+    ///
+    /// [`BasemapRequest::shards`]: crate::BasemapRequest::shards
+    SplitExtract,
     /// Extracting (once; later compiles reuse it) and reading the
     /// supplemental datasets. Its fraction counts the datasets read.
     ReadSources,
     /// The PBF's first pass: node locations and relations. Its fraction
-    /// counts the PBF blocks read.
+    /// counts the PBF blocks read. In shards, it is the first shard's; the
+    /// others' run within `ReadOsm`.
     IndexOsm,
     /// The PBF's second pass: assembling ways and relations into features
     /// and cutting them into tiles. Its fraction is estimated from the ways
-    /// read, then the relations.
+    /// read, then the relations. In shards, each is reported as it starts,
+    /// with its number in the message, and the fraction runs over all of them.
     ReadOsm,
     /// Sorting the tiles' features, encoding the tiles and writing the
     /// archive. Its fraction counts the bytes merged.
@@ -169,9 +177,10 @@ pub enum CompileStage {
 
 impl CompileStage {
     /// Every stage, in order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::FetchSources,
         Self::MergeExtracts,
+        Self::SplitExtract,
         Self::ReadSources,
         Self::IndexOsm,
         Self::ReadOsm,
@@ -181,12 +190,13 @@ impl CompileStage {
     ];
 
     /// A stable identifier: `fetch_sources`, `merge_extracts`,
-    /// `read_sources`, `index_osm`, `read_osm`, `write_tiles`,
-    /// `building_levels` or `search_index`.
+    /// `split_extract`, `read_sources`, `index_osm`, `read_osm`,
+    /// `write_tiles`, `building_levels` or `search_index`.
     pub fn id(self) -> &'static str {
         match self {
             Self::FetchSources => "fetch_sources",
             Self::MergeExtracts => "merge_extracts",
+            Self::SplitExtract => "split_extract",
             Self::ReadSources => "read_sources",
             Self::IndexOsm => "index_osm",
             Self::ReadOsm => "read_osm",
@@ -197,12 +207,13 @@ impl CompileStage {
     }
 
     /// The share of a compile's time the stage typically takes, without
-    /// downloads or merging; the weights of all but `FetchSources` and
-    /// `MergeExtracts` add up to 1. Set from a Małopolskie compile (200 MB of
+    /// downloads, merging or splitting; the weights of the others add up to 1. Set from a Małopolskie compile (200 MB of
     /// PBF) on 4 threads.
     pub fn weight(self) -> f64 {
         match self {
-            Self::FetchSources | Self::MergeExtracts | Self::SearchIndex => 0.0,
+            Self::FetchSources | Self::MergeExtracts | Self::SplitExtract | Self::SearchIndex => {
+                0.0
+            }
             Self::ReadSources => 0.05,
             Self::IndexOsm => 0.05,
             Self::ReadOsm => 0.47,
@@ -275,6 +286,9 @@ pub(crate) struct Control {
     stage: AtomicU8,
     done: AtomicU64,
     total: AtomicU64,
+    /// The part of the stage's fraction that `done` of `total` covers, for a
+    /// stage done in several goes.
+    span: Mutex<(f64, f64)>,
     /// The stage's number, counting from 1, and its message.
     message: Mutex<(u64, String)>,
     /// The thread that runs the monitor, if there is one.
@@ -292,6 +306,7 @@ impl Control {
             stage: AtomicU8::new(0),
             done: AtomicU64::new(0),
             total: AtomicU64::new(0),
+            span: Mutex::new((0.0, 1.0)),
             message: Mutex::new((0, String::new())),
             monitor,
             reported: Mutex::new(0),
@@ -372,6 +387,12 @@ impl Control {
         self.done.store(done, Ordering::Relaxed);
     }
 
+    /// Has the counters cover only `start` to `end` of a stage's fraction
+    /// from now on, over the stages started after this too.
+    pub(crate) fn set_span(&self, start: f64, end: f64) {
+        *lock(&self.span) = (start, end);
+    }
+
     pub(crate) fn add_done(&self, done: u64) {
         self.done.fetch_add(done, Ordering::Relaxed);
     }
@@ -379,8 +400,15 @@ impl Control {
     fn snapshot(&self) -> (u64, CompileProgress) {
         let (number, message) = lock(&self.message).clone();
         let total = self.total.load(Ordering::Relaxed);
-        let fraction = (total > 0)
-            .then(|| (self.done.load(Ordering::Relaxed) as f64 / total as f64).clamp(0.0, 1.0));
+        let (start, end) = *lock(&self.span);
+        let fraction = match total {
+            // Nothing to count yet, but the goes before this one are done.
+            0 => (start > 0.0).then_some(start),
+            _ => {
+                let done = self.done.load(Ordering::Relaxed) as f64 / total as f64;
+                Some(start + (end - start) * done.clamp(0.0, 1.0))
+            }
+        };
         let stage = CompileStage::from_index(self.stage.load(Ordering::Relaxed));
         (
             number,

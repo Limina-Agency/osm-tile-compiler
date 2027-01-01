@@ -117,10 +117,6 @@ impl Packed {
 pub(super) struct MemberWays(Packed);
 
 impl MemberWays {
-    pub(super) fn contains(&self, way_id: i64) -> bool {
-        self.0.entries.contains_key(&way_id)
-    }
-
     /// The way's node IDs, in order.
     pub(super) fn nodes(&self, way_id: i64) -> Option<Vec<i64>> {
         let entry = self.0.entries.get(&way_id)?;
@@ -212,9 +208,7 @@ mod tests {
         for (id, nodes) in ways.iter().enumerate() {
             assert_eq!(member_ways.nodes(id as i64).as_ref(), Some(nodes));
             assert_eq!(member_ways.first_node(id as i64), nodes.first().copied());
-            assert!(member_ways.contains(id as i64));
         }
-        assert!(!member_ways.contains(9));
         assert_eq!(member_ways.nodes(9), None);
         assert!(member_ways.extent(0).is_none());
     }

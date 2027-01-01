@@ -352,6 +352,9 @@ struct CompileBasemapJson {
     /// from them (`BasemapRequest::resume`).
     #[serde(default)]
     resume: bool,
+    /// The pieces to read the extract in, `"auto"` or a number
+    /// (`BasemapRequest::shards`).
+    shards: Option<crate::Shards>,
     /// Layers of other vector data (`BasemapRequest::data_layers`): each
     /// with a `layer`, a `source` (`path`, and optionally `format`, `table`,
     /// `crs`, `csv`, `idAttribute`), and optionally `minZoom`, `maxZoom`,
@@ -443,6 +446,7 @@ fn compile_basemap_request(request: Value) -> Result<BasemapRequest, JobError> {
     request.building_levels = json.building_levels;
     request.sar = json.sar;
     request.resume = json.resume;
+    request.shards = json.shards;
     request.data_layers = json.data_layers;
     request.features = json.features.map(crate::features::FeatureExport::new);
     request.schema = match json.schema {
@@ -652,6 +656,25 @@ mod tests {
         assert!(request.building_levels);
         assert!(request.sar);
         assert_eq!(request.archive.tile_format, crate::TileFormat::Mlt);
+        assert_eq!(request.shards, None);
+    }
+
+    #[test]
+    fn compile_basemap_requests_take_shards() {
+        let shards = |value: Value| {
+            compile_basemap_request(json!({
+                "inputPbf": "/in.osm.pbf",
+                "output": "/out.pmtiles",
+                "sources": "/sources",
+                "tempDir": "/tmp",
+                "shards": value,
+            }))
+            .map(|request| request.shards)
+        };
+        assert_eq!(shards(json!("auto")).unwrap(), Some(crate::Shards::Auto));
+        assert_eq!(shards(json!(16)).unwrap(), Some(crate::Shards::Count(16)));
+        let error = shards(json!(65)).unwrap_err().message;
+        assert!(error.contains("auto or 2 to 64"), "{error}");
     }
 
     #[test]

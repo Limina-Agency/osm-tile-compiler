@@ -125,6 +125,7 @@ mod resources;
 mod resume;
 mod search;
 mod serve;
+mod shards;
 mod sources;
 mod split_extract;
 pub mod stage_profile;
@@ -199,6 +200,7 @@ pub use search::{
     write_search_index_beside, write_search_index_cancellable,
 };
 pub use serve::{ServeRequest, ServedArchive, TileServer};
+pub use shards::{Shards, ShardsReport};
 pub use sources::{CachedInput, FetchEvent, FetchMode, SupplementalDataset, fetch_sources};
 pub use style::{StyleFormat, StyleReport, StyleRequest, StyleSchema, run_style};
 pub use style_pack::{
