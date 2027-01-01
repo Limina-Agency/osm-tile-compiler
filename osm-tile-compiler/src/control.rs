@@ -207,8 +207,8 @@ impl CompileStage {
     }
 
     /// The share of a compile's time the stage typically takes, without
-    /// downloads, merging or splitting; the weights of the others add up to 1. Set from a Małopolskie compile (200 MB of
-    /// PBF) on 4 threads.
+    /// downloads, merging or splitting; the weights of the others add up to
+    /// 1. Set from a Małopolskie compile (200 MB of PBF) on 4 threads.
     pub fn weight(self) -> f64 {
         match self {
             Self::FetchSources | Self::MergeExtracts | Self::SplitExtract | Self::SearchIndex => {

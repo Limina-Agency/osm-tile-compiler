@@ -149,10 +149,10 @@ pub struct BasemapRequest {
     /// succeeds; [`discard_checkpoint`] removes one no longer wanted.
     ///
     /// The checkpoints are the merged extracts (with `extra_inputs`), the
-    /// shards (with [`shards`](Self::shards)), the sorted tile features once every source is read (the end of
-    /// [`CompileStage::ReadOsm`], so resuming then starts at
-    /// [`CompileStage::WriteTiles`]), each pass of the sort's merge, the
-    /// archive, and the building levels.
+    /// shards (with [`shards`](Self::shards)), the sorted tile features once
+    /// every source is read (the end of [`CompileStage::ReadOsm`], so resuming
+    /// then starts at [`CompileStage::WriteTiles`]), each pass of the sort's
+    /// merge, the archive, and the building levels.
     pub resume: bool,
     /// Shard mode, for an extract too large to read whole in the memory at
     /// hand, such as a country's or a continent's [default: off]. The extract

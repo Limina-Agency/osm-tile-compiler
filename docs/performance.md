@@ -366,6 +366,41 @@ sampled every 0.1 s. Every archive is byte-identical to main's.
   288 runs aimed for.
 - A compile of Europe itself has not been measured yet.
 
+## Shard mode
+
+`compile --shards <N|auto>` (`BasemapRequest::shards`) splits the extract
+into pieces of about as many nodes each, in the scratch directory, and reads
+them one after the other into the one tile sort. The read stage's memory and
+its node store, the largest thing a compile reads at random, are then one
+piece's. An object that several pieces hold is rendered from the piece its
+anchor is in (a node's place, a way's first node, a relation's first member
+way's), and its order in the sort comes from its OSM ID, so the archive is the
+same byte for byte.
+
+`auto` reads the extract whole when memory holds its read stage and at least
+60% of its node store, and otherwise takes the fewest pieces whose node store
+stays in page cache. While one piece is rendered the next one's first pass
+runs, so the pieces after the first cost little more than their own objects.
+
+Measured on 2027-01-01 in a cloud container (4 vCPU, 15 GiB, Linux),
+openstreetmap.fr Poland (2.45 GB), `--omit-sources all`, 4 threads, page cache
+dropped before each run, one run each. "Limit" is `--memory`, with the compile
+in a cgroup of 7% more, which charges page cache too. Every archive is
+byte-identical.
+
+| Limit | Mode | Split | Read stage | Compile | Peak anonymous | Scratch |
+|---|---|---|---|---|---|---|
+| none | whole | – | 83 s | 146 s | 615 MiB | 3.2 GiB |
+| 2 GiB | whole | – | 115 s | 169 s | 610 MiB | 3.2 GiB |
+| | `auto`, 5 shards | 32 s | 74 s | 161 s | 859 MiB | 2.8 GiB |
+| 1.5 GB | whole | – | 161 s | 232 s | 551 MiB | 3.2 GiB |
+| | `auto`, 10 shards | 33 s | 79 s | 168 s | 728 MiB | 2.5 GiB |
+
+- A split costs about what the read stage gains at 2 GiB, and pays below it.
+  With memory to spare it only costs, which is why `auto` leaves it out.
+- The shards' time hardly changes with the memory: each piece's node store
+  fits either way.
+
 ## Cost in an app's process
 
 Measured once on 2026-11-04 on a laptop: AMD Ryzen 7 5800H (8 cores, 16
